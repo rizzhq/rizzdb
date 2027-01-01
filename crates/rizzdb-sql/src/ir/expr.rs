@@ -1014,21 +1014,21 @@ impl TypedExpr {
                 ExprType::Known(DataType::Interval)
             }
             "ENUM_FIRST" | "ENUM_LAST" => match args.first() {
-                Some(Self::Literal(Value::Int64(id), _)) => {
-                    u32::try_from(*id).ok().map_or(ExprType::Unknown, |raw| {
-                        ExprType::Known(DataType::Enum(rizzdb_core::EnumTypeId::new(raw)))
-                    })
-                }
+                Some(Self::Literal(Value::Int64(id), _)) => u32::try_from(*id)
+                    .ok()
+                    .and_then(rizzdb_core::EnumTypeId::try_new)
+                    .map_or(ExprType::Unknown, |eid| {
+                        ExprType::Known(DataType::Enum(eid))
+                    }),
                 _ => ExprType::Unknown,
             },
             "ENUM_RANGE" | "ENUM_RANGE_ALL" => match args.first() {
-                Some(Self::Literal(Value::Int64(id), _)) => {
-                    u32::try_from(*id).ok().map_or(ExprType::Unknown, |raw| {
-                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Enum(
-                            rizzdb_core::EnumTypeId::new(raw),
-                        )))
-                    })
-                }
+                Some(Self::Literal(Value::Int64(id), _)) => u32::try_from(*id)
+                    .ok()
+                    .and_then(rizzdb_core::EnumTypeId::try_new)
+                    .map_or(ExprType::Unknown, |eid| {
+                        ExprType::Known(DataType::Array(rizzdb_core::ArrayElemType::Enum(eid)))
+                    }),
                 _ => ExprType::Unknown,
             },
             "COALESCE" | "MOD" | "GREATEST" | "LEAST" => {

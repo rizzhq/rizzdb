@@ -2609,6 +2609,114 @@ mod unit_tests {
         assert_eq!(decode_record(&plain_fk_bytes).unwrap(), plain_fk_rec);
     }
 
+    #[test]
+    fn enum_type_id_out_of_range_rejected_across_all_codec_paths() {
+        use rizzdb_core::EnumTypeId;
+
+        let bad_id = EnumTypeId::MAX_RAW + 1;
+
+        // 1. ValueTag::Enum (tag 23).
+        let mut w_val = Writer::new();
+        w_val.u8(23);
+        w_val.u32(bad_id);
+        w_val.i64(0);
+        let val_bytes = w_val.into_bytes();
+        assert!(matches!(
+            get_value(&mut Reader::new(&val_bytes)),
+            Err(CodecError::Corrupt(_))
+        ));
+
+        // 2. CatalogChange::DropEnum (tag 35, kind_version 13).
+        let drop_ok = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(700),
+            catalog_version: CatalogVersion::new(50),
+            change: CatalogChange::DropEnum {
+                id: EnumTypeId::new(1),
+                name: "mood".to_owned(),
+            },
+        });
+        let mut drop_bad = encode_record(&drop_ok);
+        // Header (3) + commit_ts (8) + catalog_version (8) + tag (1) = offset 20 for u32 id.
+        let id_pos = drop_bad
+            .windows(4)
+            .rposition(|w| w == 1u32.to_le_bytes())
+            .expect("encoded enum id");
+        drop_bad[id_pos..id_pos + 4].copy_from_slice(&bad_id.to_le_bytes());
+        assert!(matches!(
+            decode_record(&drop_bad),
+            Err(CodecError::Corrupt(_))
+        ));
+
+        // 3. CatalogChange::SetComment targeting CommentTarget::Enum (tag 36 -> target tag 6).
+        let comment_ok = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(701),
+            catalog_version: CatalogVersion::new(51),
+            change: CatalogChange::SetComment {
+                target: rizzdb_core::CommentTarget::Enum(EnumTypeId::new(42)),
+                comment: Some("ok".to_owned()),
+            },
+        });
+        let mut comment_bad = encode_record(&comment_ok);
+        let cid_pos = comment_bad
+            .windows(4)
+            .rposition(|w| w == 42u32.to_le_bytes())
+            .expect("encoded comment enum id");
+        comment_bad[cid_pos..cid_pos + 4].copy_from_slice(&bad_id.to_le_bytes());
+        assert!(matches!(
+            decode_record(&comment_bad),
+            Err(CodecError::Corrupt(_))
+        ));
+
+        // 4. CatalogChange::CreateEnum (tag 33) with out-of-range EnumTypeId.
+        let create_ok = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(702),
+            catalog_version: CatalogVersion::new(52),
+            change: CatalogChange::CreateEnum(
+                rizzdb_core::EnumDef::new(EnumTypeId::new(77), "mood".to_owned(), &["a"]).unwrap(),
+            ),
+        });
+        let mut create_bad = encode_record(&create_ok);
+        let cr_pos = create_bad
+            .windows(4)
+            .position(|w| w == 77u32.to_le_bytes())
+            .expect("encoded create enum id");
+        create_bad[cr_pos..cr_pos + 4].copy_from_slice(&bad_id.to_le_bytes());
+        assert!(matches!(
+            decode_record(&create_bad),
+            Err(CodecError::Corrupt(_))
+        ));
+
+        // 5. DataType::Enum (tag 17) inside CreateTable.
+        let tbl_ok = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(703),
+            catalog_version: CatalogVersion::new(53),
+            change: CatalogChange::CreateTable(TableDef {
+                id: TableId::new(9),
+                name: "t_enum".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "c".to_owned(),
+                    data_type: DataType::Enum(EnumTypeId::new(88)),
+                    nullable: false,
+                }],
+                primary_key: vec![ColumnId::new(0)],
+                primary_key_index: None,
+                storage: TableStorage::Reference,
+                evolution: Default::default(),
+                constraints: Default::default(),
+            }),
+        });
+        let mut tbl_bad = encode_record(&tbl_ok);
+        let dt_pos = tbl_bad
+            .windows(4)
+            .position(|w| w == 88u32.to_le_bytes())
+            .expect("encoded data type enum id");
+        tbl_bad[dt_pos..dt_pos + 4].copy_from_slice(&bad_id.to_le_bytes());
+        assert!(matches!(
+            decode_record(&tbl_bad),
+            Err(CodecError::Corrupt(_))
+        ));
+    }
+
     proptest! {
         #![proptest_config(rizzdb_seed::proptest_config())]
 

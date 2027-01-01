@@ -7,11 +7,10 @@ use rizzdb_core::{ArrayElemType, ArrayVal, EnumTypeId, EnumVal, Error, Result, V
 use super::invalid;
 
 fn resolve_enum_id(arg: &Value) -> Result<EnumTypeId> {
-    let raw = arg
-        .as_i64()
+    arg.as_i64()
         .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| invalid("enum introspection function requires a valid enum type id"))?;
-    Ok(EnumTypeId::new(raw))
+        .and_then(EnumTypeId::try_new)
+        .ok_or_else(|| invalid("enum introspection function requires a valid enum type id"))
 }
 
 fn lookup_enum(rc: &dyn Resources, id: EnumTypeId) -> Result<std::sync::Arc<rizzdb_core::EnumDef>> {

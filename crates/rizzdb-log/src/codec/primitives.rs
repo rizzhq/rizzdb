@@ -536,7 +536,8 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             Value::interval(months, days, micros)
         }
         ValueTag::Enum => {
-            let type_id = rizzdb_core::EnumTypeId::new(r.u32()?);
+            let type_id = rizzdb_core::EnumTypeId::try_new(r.u32()?)
+                .ok_or(CodecError::Corrupt("enum type id out of range"))?;
             let sort_order = r.i64()?;
             Value::enum_val(type_id, sort_order)
         }

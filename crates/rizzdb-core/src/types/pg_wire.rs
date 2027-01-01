@@ -59,7 +59,9 @@ impl DataType {
             Self::Interval => 1186,       // INTERVALOID
             Self::Decimal { .. } => 1700, // NUMERICOID
             Self::Uuid => 2950,           // UUIDOID
-            Self::Enum(id) => super::ENUM_OID_BASE + (id.get() as i32) * 2,
+            Self::Enum(id) => id
+                .checked_pg_oid()
+                .expect("EnumTypeId is bounded by MAX_RAW"),
             Self::Array(elem) => match elem {
                 ArrayElemType::Bool => 1000,           // _bool
                 ArrayElemType::Bytes => 1001,          // _bytea
@@ -77,7 +79,9 @@ impl DataType {
                 ArrayElemType::Decimal { .. } => 1231, // _numeric
                 ArrayElemType::Uuid => 2951,           // _uuid
                 ArrayElemType::Json => 199,            // _json
-                ArrayElemType::Enum(id) => super::ENUM_OID_BASE + (id.get() as i32) * 2 + 1,
+                ArrayElemType::Enum(id) => id
+                    .checked_pg_array_oid()
+                    .expect("EnumTypeId is bounded by MAX_RAW"),
             },
         }
     }
@@ -86,7 +90,7 @@ impl DataType {
     pub fn from_pg_oid(oid: i32) -> Option<Self> {
         if oid >= super::ENUM_OID_BASE {
             let offset = (oid - super::ENUM_OID_BASE) as u32;
-            let id = crate::ids::EnumTypeId::new(offset / 2);
+            let id = crate::ids::EnumTypeId::try_new(offset / 2)?;
             return Some(if offset.is_multiple_of(2) {
                 Self::Enum(id)
             } else {
@@ -805,79 +809,16 @@ impl DataType {
         }
     }
 
-    /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
+    /// PostgreSQL 3-tier type-coercion check (`parse_coerce.c`; `docs/internals/sql-and-types.md`).
+    ///
+    /// Derived directly from [`lookup_scalar_cast`] so static bind-time checks and
+    /// [`crate::semantics::CastRegistry`] runtime dispatch cannot diverge.
     ///
     /// Note that untyped string literals (`unknown`) are parsed at bind time before this check;
     /// `from` here is always a concrete expression [`DataType`].
     #[must_use]
     pub fn can_coerce(from: DataType, to: DataType, ctx: CoercionContext) -> bool {
-        if from == to {
-            return true;
-        }
-        match ctx {
-            CoercionContext::Implicit => match (from, to) {
-                (DataType::Array(a), DataType::Array(b)) => a == b,
-                (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-                | (DataType::Timestamp, DataType::Timestamptz)
-                | (DataType::Timestamptz, DataType::Timestamp)
-                | (DataType::Time, DataType::Interval) => true,
-                (a, b) if a.is_numeric() && b.is_numeric() => a.common_type(b) == Some(b),
-                _ => false,
-            },
-            CoercionContext::Assignment => match (from, to) {
-                (DataType::Array(a), DataType::Array(b)) => Self::can_coerce(
-                    a.to_data_type(),
-                    b.to_data_type(),
-                    CoercionContext::Assignment,
-                ),
-                (
-                    DataType::Int16 | DataType::Int32 | DataType::Int64,
-                    DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::Decimal { .. }
-                    | DataType::Float32
-                    | DataType::Float64,
-                )
-                | (
-                    DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
-                    DataType::Decimal { .. } | DataType::Float32 | DataType::Float64,
-                )
-                | (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-                | (DataType::Timestamp, DataType::Timestamptz | DataType::Time)
-                | (DataType::Timestamptz, DataType::Timestamp | DataType::Time)
-                | (DataType::Time, DataType::Interval)
-                | (DataType::Interval, DataType::Time)
-                | (DataType::Enum(_), DataType::Text) => true,
-                _ => false,
-            },
-            CoercionContext::Explicit => match (from, to) {
-                (DataType::Uuid, DataType::Text) | (DataType::Text, DataType::Uuid) => true,
-                (DataType::Uuid, _) | (_, DataType::Uuid) => false,
-                (DataType::Enum(_), DataType::Text | DataType::Json)
-                | (DataType::Text | DataType::Json, DataType::Enum(_)) => true,
-                (DataType::Enum(_), _) | (_, DataType::Enum(_)) => false,
-                (DataType::Array(_), DataType::Text) | (DataType::Text, DataType::Array(_)) => true,
-                (DataType::Array(a), DataType::Array(b)) => Self::can_coerce(
-                    a.to_data_type(),
-                    b.to_data_type(),
-                    CoercionContext::Explicit,
-                ),
-                (DataType::Array(_), _) | (_, DataType::Array(_)) => false,
-                (DataType::Text, _) | (_, DataType::Text) => true,
-                (a, b) if a.is_numeric() && b.is_numeric() => true,
-                (DataType::Bool, b) if b.is_integer() => true,
-                (a, DataType::Bool) if a.is_integer() => true,
-                (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
-                | (DataType::Timestamp | DataType::Timestamptz, DataType::Date | DataType::Time)
-                | (DataType::Timestamp, DataType::Timestamptz)
-                | (DataType::Timestamptz, DataType::Timestamp)
-                | (DataType::Time, DataType::Interval)
-                | (DataType::Interval, DataType::Time) => true,
-                (DataType::Json, _) | (_, DataType::Json) => true,
-                _ => false,
-            },
-        }
+        lookup_scalar_cast(from, to).is_some_and(|desc| ctx.allows(desc.min_context))
     }
 
     /// Returns whether `ALTER TABLE ... ALTER COLUMN col TYPE target` is accepted without an
@@ -904,10 +845,26 @@ impl DataType {
     }
 
     /// Checks whether an explicit `CAST(from AS target)` is legal at bind time (`docs/internals/sql-and-types.md`).
+    ///
+    /// Recurses structurally on [`crate::semantics::CastTarget`] without stripping
+    /// [`crate::ColumnTypeBound`], matching [`crate::semantics::CastRegistry::cast`] exactly.
     #[must_use]
     pub fn can_cast_to(from: DataType, target: &crate::semantics::CastTarget) -> bool {
         use crate::semantics::CastTarget;
         match target {
+            CastTarget::Scalar {
+                data_type: DataType::Array(elem),
+                ..
+            } => match from {
+                DataType::Text => {
+                    Self::can_cast_to(DataType::Text, &CastTarget::scalar(elem.to_data_type()))
+                }
+                DataType::Array(src_elem) => Self::can_cast_to(
+                    src_elem.to_data_type(),
+                    &CastTarget::scalar(elem.to_data_type()),
+                ),
+                _ => false,
+            },
             CastTarget::Scalar {
                 data_type: DataType::Text,
                 bound: Some(_),
@@ -918,8 +875,19 @@ impl DataType {
             CastTarget::UnboundedNumeric => {
                 from.is_numeric() || matches!(from, DataType::Text | DataType::Json)
             }
-            CastTarget::Array(_) => {
-                Self::can_coerce(from, target.output_data_type(), CoercionContext::Explicit)
+            CastTarget::Array(inner) => {
+                let mut leaf = inner.as_ref();
+                while let CastTarget::Array(next) = leaf {
+                    leaf = next.as_ref();
+                }
+                if matches!(leaf.output_data_type(), DataType::Array(_)) {
+                    return false;
+                }
+                match from {
+                    DataType::Text => Self::can_cast_to(DataType::Text, leaf),
+                    DataType::Array(src_elem) => Self::can_cast_to(src_elem.to_data_type(), leaf),
+                    _ => false,
+                }
             }
         }
     }
@@ -1305,5 +1273,163 @@ impl DataType {
             },
             _ => TargetCmp::Unusable,
         }
+    }
+}
+
+/// Canonical runtime execution pathway for a legal scalar/array SQL cast
+/// (`docs/internals/sql-and-types.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarCastPath {
+    /// Source and target have the same concrete [`DataType`] (no-op).
+    Identity,
+    /// Numeric-to-numeric conversion (`Int16`/`Int32`/`Int64`/`Float32`/`Float64`/`Decimal`).
+    Numeric,
+    /// Explicit `Bool <-> {Int16, Int32, Int64}` conversion.
+    BoolInt,
+    /// Temporal conversions (`Date`/`Timestamp`/`Timestamptz`/`Time`/`Interval`).
+    Temporal,
+    /// Formatting any non-`Text` value to `Text` (including `Bytes -> Text` hex and `Enum -> Text`).
+    ToText,
+    /// Parsing `Text` into any target type.
+    FromText,
+    /// Explicit `{Int16, Int32, Int64, Float32, Float64, Bool} -> Json`.
+    ToJson,
+    /// Explicit `Json -> {Int16, Int32, Int64, Float32, Float64, Decimal, Bool}`.
+    FromJson,
+    /// Element-wise `Array(A) -> Array(B)` cast.
+    ArrayElem,
+}
+
+/// Single-authority cast descriptor shared by static bind checks (`DataType::can_coerce`,
+/// `DataType::can_cast_to`) and runtime execution (`CastRegistry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CastDescriptor {
+    /// Runtime execution pathway.
+    pub path: ScalarCastPath,
+    /// Minimum coercion context required for this cast (`Implicit` <= `Assignment` <= `Explicit`).
+    pub min_context: CoercionContext,
+}
+
+/// Single source of truth for all scalar and array-element SQL casts (`docs/internals/sql-and-types.md`).
+///
+/// Both [`DataType::can_coerce`] / [`DataType::can_cast_to`] and [`crate::semantics::CastRegistry`]
+/// derive directly from this table so static bind-time validation and runtime execution cannot
+/// diverge.
+#[must_use]
+pub fn lookup_scalar_cast(from: DataType, to: DataType) -> Option<CastDescriptor> {
+    let desc = |path, min_context| Some(CastDescriptor { path, min_context });
+
+    // `ArrayVal` stores per-element decimal scale without a fixed `(precision, scale)` header, so
+    // `Array(Decimal) -> Array(Decimal)` must always run element-wise rounding rather than no-op.
+    if let (
+        DataType::Array(ArrayElemType::Decimal { .. }),
+        DataType::Array(ArrayElemType::Decimal { .. }),
+    ) = (from, to)
+    {
+        let min_ctx = if from == to {
+            CoercionContext::Implicit
+        } else {
+            CoercionContext::Assignment
+        };
+        return desc(ScalarCastPath::ArrayElem, min_ctx);
+    }
+
+    if from == to {
+        return desc(ScalarCastPath::Identity, CoercionContext::Implicit);
+    }
+
+    match (from, to) {
+        (DataType::Array(a), DataType::Array(b)) => {
+            let elem_desc = lookup_scalar_cast(a.to_data_type(), b.to_data_type())?;
+            let min_ctx = match elem_desc.min_context {
+                CoercionContext::Implicit | CoercionContext::Assignment => {
+                    CoercionContext::Assignment
+                }
+                CoercionContext::Explicit => CoercionContext::Explicit,
+            };
+            desc(ScalarCastPath::ArrayElem, min_ctx)
+        }
+        (DataType::Enum(_), DataType::Text) => {
+            desc(ScalarCastPath::ToText, CoercionContext::Assignment)
+        }
+        (_, DataType::Text) => desc(ScalarCastPath::ToText, CoercionContext::Explicit),
+        (DataType::Text, _) => desc(ScalarCastPath::FromText, CoercionContext::Explicit),
+        (a, b) if a.is_numeric() && b.is_numeric() => {
+            let min_ctx = if a.common_type(b) == Some(b) {
+                CoercionContext::Implicit
+            } else if a.is_integer() || !b.is_integer() {
+                CoercionContext::Assignment
+            } else {
+                CoercionContext::Explicit
+            };
+            desc(ScalarCastPath::Numeric, min_ctx)
+        }
+        (DataType::Bool, b) if b.is_integer() => {
+            desc(ScalarCastPath::BoolInt, CoercionContext::Explicit)
+        }
+        (a, DataType::Bool) if a.is_integer() => {
+            desc(ScalarCastPath::BoolInt, CoercionContext::Explicit)
+        }
+        (DataType::Date, DataType::Timestamp | DataType::Timestamptz)
+        | (DataType::Timestamp, DataType::Timestamptz)
+        | (DataType::Timestamptz, DataType::Timestamp)
+        | (DataType::Time, DataType::Interval) => {
+            desc(ScalarCastPath::Temporal, CoercionContext::Implicit)
+        }
+        (DataType::Timestamp | DataType::Timestamptz, DataType::Time)
+        | (DataType::Interval, DataType::Time) => {
+            desc(ScalarCastPath::Temporal, CoercionContext::Assignment)
+        }
+        (DataType::Timestamp | DataType::Timestamptz, DataType::Date) => {
+            desc(ScalarCastPath::Temporal, CoercionContext::Explicit)
+        }
+        (
+            DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Bool,
+            DataType::Json,
+        ) => desc(ScalarCastPath::ToJson, CoercionContext::Explicit),
+        (
+            DataType::Json,
+            DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal { .. }
+            | DataType::Bool,
+        ) => desc(ScalarCastPath::FromJson, CoercionContext::Explicit),
+        _ => None,
+    }
+}
+
+/// Casts a JSON scalar value to a fixed `DataType::Decimal { precision, scale }` target inside the
+/// `types/` single type-dispatch point (`docs/internals/sql-and-types.md`).
+pub(crate) fn cast_json_to_decimal(j: &Json, target: DataType) -> Result<Value> {
+    let DataType::Decimal { precision, scale } = target else {
+        unreachable!("cast_json_to_decimal requires DataType::Decimal");
+    };
+    match crate::json::json_to_scalar(j)? {
+        Some(Value::Null) => Ok(Value::Null),
+        Some(Value::Int64(n)) => Value::Int64(n)
+            .coerce_to_type(target)
+            .map_err(|_| crate::Error::NumericOverflow),
+        Some(Value::Float64(f)) => {
+            let text = f.get().to_string();
+            Decimal::parse_rounded(&text, precision, scale).map(Value::Decimal)
+        }
+        Some(Value::Text(s)) => {
+            Decimal::parse_rounded(s.trim(), precision, scale).map(Value::Decimal)
+        }
+        _ => Err(crate::Error::InvalidParameterValue {
+            message: format!(
+                "cannot cast json value {} to {}",
+                j.as_str(),
+                target.pg_type_name()
+            ),
+        }),
     }
 }

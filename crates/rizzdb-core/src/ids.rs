@@ -78,10 +78,89 @@ id_newtype! {
     ColumnId(u16)
 }
 
-id_newtype! {
-    /// User-defined ENUM type identifier, assigned monotonically from 0 and never reused
-    /// after `DROP TYPE` (`docs/internals/sql-and-types.md`).
-    EnumTypeId(u32)
+/// User-defined ENUM type identifier, assigned monotonically from 0 and never reused
+/// after `DROP TYPE` (`docs/internals/sql-and-types.md`).
+///
+/// Raw values are bounded by [`Self::MAX_RAW`] so both scalar (`ENUM_OID_BASE + id * 2`)
+/// and array (`ENUM_OID_BASE + id * 2 + 1`) PostgreSQL wire OIDs stay strictly within
+/// `ENUM_OID_BASE..=i32::MAX` without overflow or collision with built-in OIDs.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct EnumTypeId(u32);
+
+impl EnumTypeId {
+    /// The zero value.
+    pub const ZERO: Self = Self(0);
+
+    /// Largest valid raw enum type ID whose scalar and array PostgreSQL wire OIDs fit
+    /// within `i32::MAX` (`ENUM_OID_BASE + MAX_RAW * 2 + 1 <= i32::MAX`).
+    pub const MAX_RAW: u32 = ((i32::MAX - crate::types::ENUM_OID_BASE - 1) / 2) as u32;
+
+    /// Creates an [`EnumTypeId`] if `raw <= Self::MAX_RAW`, returning `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub const fn try_new(raw: u32) -> Option<Self> {
+        if raw <= Self::MAX_RAW {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Creates the identifier from its raw value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `raw > Self::MAX_RAW`.
+    #[inline]
+    #[must_use]
+    pub const fn new(raw: u32) -> Self {
+        assert!(raw <= Self::MAX_RAW, "EnumTypeId exceeds MAX_RAW");
+        Self(raw)
+    }
+
+    /// Returns the raw value.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Returns the PostgreSQL scalar wire OID (`ENUM_OID_BASE + id * 2`) using checked
+    /// `i32` arithmetic.
+    #[inline]
+    #[must_use]
+    pub const fn checked_pg_oid(self) -> Option<i32> {
+        if self.0 > Self::MAX_RAW {
+            return None;
+        }
+        let Some(offset) = (self.0 as i32).checked_mul(2) else {
+            return None;
+        };
+        crate::types::ENUM_OID_BASE.checked_add(offset)
+    }
+
+    /// Returns the PostgreSQL array wire OID (`ENUM_OID_BASE + id * 2 + 1`) using checked
+    /// `i32` arithmetic.
+    #[inline]
+    #[must_use]
+    pub const fn checked_pg_array_oid(self) -> Option<i32> {
+        match self.checked_pg_oid() {
+            Some(base) => base.checked_add(1),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Debug for EnumTypeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EnumTypeId({})", self.0)
+    }
+}
+
+impl fmt::Display for EnumTypeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
 }
 
 impl Timestamp {

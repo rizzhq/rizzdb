@@ -138,7 +138,10 @@ pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
         14 => DataType::Timestamptz,
         15 => DataType::Interval,
         16 => DataType::Time,
-        17 => DataType::Enum(rizzdb_core::EnumTypeId::new(r.u32()?)),
+        17 => DataType::Enum(
+            rizzdb_core::EnumTypeId::try_new(r.u32()?)
+                .ok_or(CodecError::Corrupt("enum type id out of range"))?,
+        ),
         t => {
             return Err(CodecError::InvalidTag {
                 what: "data type tag",

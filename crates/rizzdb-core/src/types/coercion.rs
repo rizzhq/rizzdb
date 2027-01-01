@@ -1077,16 +1077,18 @@ impl Value {
             Value::Text(s) => Decimal::parse_untyped(s.trim()).map(Value::Decimal),
             Value::Json(j) => match crate::json::json_to_scalar(j)? {
                 Some(Value::Null) => Ok(Value::Null),
-                Some(other) => other.cast_unbounded_numeric(),
-                None => Err(invalid_value(format!(
-                    "cannot cast JSON {} to NUMERIC",
-                    j.as_str()
-                ))),
+                Some(other @ (Value::Int64(_) | Value::Float64(_) | Value::Text(_))) => {
+                    other.cast_unbounded_numeric()
+                }
+                _ => Err(Error::InvalidParameterValue {
+                    message: format!("cannot cast json value {} to numeric", j.as_str()),
+                }),
             },
-            other => Err(Error::InvalidQuery {
-                kind: crate::QueryErrorKind::DatatypeMismatch,
-                message: format!("cannot CAST {:?} to NUMERIC", DataType::of_literal(other)),
-            }),
+            other => Err(crate::semantics::cannot_cast_error(
+                DataType::of_literal(other).unwrap_or(DataType::Text),
+                &crate::semantics::CastTarget::UnboundedNumeric,
+                None,
+            )),
         }
     }
 
@@ -1146,8 +1148,9 @@ impl Value {
             (Value::Float32(f), DataType::Decimal { precision, scale }) => {
                 if !f.get().is_finite() {
                     return Some(Err(invalid_value(format!(
-                        "cannot cast non-finite float {} to {target:?}",
-                        f.get()
+                        "cannot cast non-finite float {} to {}",
+                        f.get(),
+                        target.display_sql()
                     ))));
                 }
                 let text = f.get().to_string();
@@ -1156,8 +1159,9 @@ impl Value {
             (Value::Float64(f), DataType::Decimal { precision, scale }) => {
                 if !f.get().is_finite() {
                     return Some(Err(invalid_value(format!(
-                        "cannot cast non-finite float {} to {target:?}",
-                        f.get()
+                        "cannot cast non-finite float {} to {}",
+                        f.get(),
+                        target.display_sql()
                     ))));
                 }
                 let text = f.get().to_string();

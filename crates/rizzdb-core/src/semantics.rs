@@ -12,7 +12,8 @@ use core::hash::{Hash, Hasher};
 use crate::error::{Error, Result};
 use crate::json::json_to_scalar;
 use crate::schema::ColumnTypeBound;
-use crate::types::DataType;
+use crate::types::{ArrayElemType, DataType};
+pub use crate::types::{CastDescriptor, ScalarCastPath, lookup_scalar_cast};
 use crate::value::{F64, Json, Value};
 
 /// Maximum output byte length permitted by [`CastRegistry`] when formatting array casts if a
@@ -145,6 +146,20 @@ impl BinaryTypeCoercer {
     pub fn comparison_type(lhs: DataType, rhs: DataType) -> Option<DataType> {
         if lhs == rhs {
             return Some(lhs);
+        }
+        if let (DataType::Array(a), DataType::Array(b)) = (lhs, rhs)
+            && matches!(
+                (a, b),
+                (
+                    ArrayElemType::Timestamptz,
+                    ArrayElemType::Date | ArrayElemType::Timestamp
+                ) | (
+                    ArrayElemType::Date | ArrayElemType::Timestamp,
+                    ArrayElemType::Timestamptz
+                )
+            )
+        {
+            return None;
         }
         if DataType::is_mixed_comparable(lhs, rhs) || lhs.kind() == rhs.kind() {
             return lhs.common_type(rhs);
@@ -402,6 +417,81 @@ impl<'a> CastContext<'a> {
     }
 }
 
+fn format_data_type_sql(dt: DataType, enums: Option<crate::ctx::EnumLookup<'_>>) -> String {
+    match enums {
+        Some(lookup) => dt.pg_type_display_with_enums(lookup),
+        None => dt.pg_type_name().to_owned(),
+    }
+}
+
+fn format_cast_target_sql(
+    target: &CastTarget,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
+) -> String {
+    match target {
+        CastTarget::Scalar {
+            data_type,
+            bound: None,
+        } => format_data_type_sql(*data_type, enums),
+        CastTarget::Scalar {
+            bound: Some(bound), ..
+        } => match bound {
+            ColumnTypeBound::Varchar(n) => format!("character varying({n})"),
+            ColumnTypeBound::Char(n) => format!("character({n})"),
+        },
+        CastTarget::UnboundedNumeric => "numeric".to_owned(),
+        CastTarget::Array(inner) => format!("{}[]", format_cast_target_sql(inner, enums)),
+    }
+}
+
+/// Constructs a PostgreSQL `42846` (`cannot_coerce`) error formatting SQL type names.
+#[must_use]
+pub(crate) fn cannot_cast_error(
+    from: DataType,
+    target: &CastTarget,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
+) -> Error {
+    Error::InvalidQuery {
+        kind: crate::QueryErrorKind::CannotCoerce,
+        message: format!(
+            "cannot cast type {} to {}",
+            format_data_type_sql(from, enums),
+            format_cast_target_sql(target, enums)
+        ),
+    }
+}
+
+/// Constructs a PostgreSQL `42846` (`cannot_coerce`) error for a scalar target [`DataType`].
+#[must_use]
+pub(crate) fn cannot_cast_scalar_error(
+    from: DataType,
+    target: DataType,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
+) -> Error {
+    Error::InvalidQuery {
+        kind: crate::QueryErrorKind::CannotCoerce,
+        message: format!(
+            "cannot cast type {} to {}",
+            format_data_type_sql(from, enums),
+            format_data_type_sql(target, enums)
+        ),
+    }
+}
+
+fn invalid_json_cast_error(
+    j: &Json,
+    target: DataType,
+    enums: Option<crate::ctx::EnumLookup<'_>>,
+) -> Error {
+    Error::InvalidParameterValue {
+        message: format!(
+            "cannot cast json value {} to {}",
+            j.as_str(),
+            format_data_type_sql(target, enums)
+        ),
+    }
+}
+
 /// Single canonical SQL cast registry handling scalar conversions, type bounds, unbounded
 /// `NUMERIC`, and recursive `ARRAY` element casts.
 pub struct CastRegistry;
@@ -411,8 +501,8 @@ impl CastRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], [`Error::NumericOverflow`],
-    /// [`Error::MemoryBudgetExceeded`], or [`Error::QueryCancelled`].
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], [`Error::InvalidParameterValue`],
+    /// [`Error::NumericOverflow`], [`Error::MemoryBudgetExceeded`], or [`Error::QueryCancelled`].
     pub fn cast(value: Value, target: &CastTarget, ctx: &mut CastContext<'_>) -> Result<Value> {
         if value == Value::Null {
             return Ok(Value::Null);
@@ -427,10 +517,7 @@ impl CastRegistry {
                     && *data_type == DataType::Text
                     && bound.is_some()
                 {
-                    return Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::DatatypeMismatch,
-                        message: "cannot cast type uuid to character varying/character".to_owned(),
-                    });
+                    return Err(cannot_cast_error(DataType::Uuid, target, ctx.enum_lookup));
                 }
                 let casted = Self::cast_scalar_with_enums(
                     value,
@@ -444,7 +531,13 @@ impl CastRegistry {
                     Ok(casted)
                 }
             }
-            CastTarget::UnboundedNumeric => value.cast_unbounded_numeric(),
+            CastTarget::UnboundedNumeric => {
+                let src_dt = DataType::of_literal(&value).unwrap_or(DataType::Text);
+                if !DataType::can_cast_to(src_dt, target) {
+                    return Err(cannot_cast_error(src_dt, target, ctx.enum_lookup));
+                }
+                value.cast_unbounded_numeric()
+            }
             CastTarget::Array(elem_target) => Self::cast_array(value, elem_target, ctx),
         }
     }
@@ -453,7 +546,8 @@ impl CastRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], [`Error::InvalidParameterValue`],
+    /// or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar(v: Value, target: DataType) -> Result<Value> {
         Self::cast_scalar_with_enums(v, target, &crate::TimeZone::UTC, None)
@@ -464,7 +558,8 @@ impl CastRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], [`Error::InvalidParameterValue`],
+    /// or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar_in_tz(v: Value, target: DataType, tz: &crate::TimeZone) -> Result<Value> {
         Self::cast_scalar_with_enums(v, target, tz, None)
@@ -475,7 +570,8 @@ impl CastRegistry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], or [`Error::NumericOverflow`].
+    /// Returns [`Error::InvalidQuery`], [`Error::InvalidValue`], [`Error::InvalidParameterValue`],
+    /// or [`Error::NumericOverflow`].
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn cast_scalar_with_enums(
         v: Value,
@@ -483,23 +579,63 @@ impl CastRegistry {
         tz: &crate::TimeZone,
         enums: Option<crate::ctx::EnumLookup<'_>>,
     ) -> Result<Value> {
-        if v == Value::Null {
+        let Some(src_dt) = DataType::of_literal(&v) else {
             return Ok(Value::Null);
-        }
-        if let Some(res) = v.try_cast_special_in_tz(target, tz) {
-            return res;
-        }
-        match target {
-            DataType::Text => match v {
+        };
+        let Some(desc) = lookup_scalar_cast(src_dt, target) else {
+            return Err(cannot_cast_scalar_error(src_dt, target, enums));
+        };
+        match desc.path {
+            ScalarCastPath::Identity => Ok(v),
+            ScalarCastPath::Numeric => Self::cast_numeric(v, target, tz),
+            ScalarCastPath::BoolInt => Self::cast_bool_int(v, target),
+            ScalarCastPath::Temporal => v
+                .try_cast_special_in_tz(target, tz)
+                .unwrap_or_else(|| Err(cannot_cast_scalar_error(src_dt, target, enums))),
+            ScalarCastPath::ToText => match v {
                 Value::Text(s) => Ok(Value::Text(s)),
+                Value::Bytes(_) => Ok(Value::text(&v.pg_text().expect("non-null Bytes"))),
                 other => {
                     let lookup = enums.unwrap_or(&|_| None);
                     match other.try_format_text_with_enums(tz, lookup)? {
                         Some(s) => Ok(Value::text(&s)),
-                        None => Err(invalid_cast(&other, "Text")),
+                        None => Err(cannot_cast_scalar_error(src_dt, target, enums)),
                     }
                 }
             },
+            ScalarCastPath::FromText => {
+                let Value::Text(s) = v else {
+                    unreachable!("ScalarCastPath::FromText only matches Value::Text")
+                };
+                Self::cast_from_text(s, target, tz, enums)
+            }
+            ScalarCastPath::ToJson => Self::cast_to_json(v),
+            ScalarCastPath::FromJson => {
+                let Value::Json(j) = v else {
+                    unreachable!("ScalarCastPath::FromJson only matches Value::Json")
+                };
+                Self::cast_from_json(&j, target, enums)
+            }
+            ScalarCastPath::ArrayElem => {
+                let DataType::Array(elem) = target else {
+                    unreachable!("ScalarCastPath::ArrayElem only matches DataType::Array")
+                };
+                let elem_target = CastTarget::scalar(elem.to_data_type());
+                let mut ctx = CastContext::unbounded().with_time_zone(tz);
+                if let Some(lookup) = enums {
+                    ctx = ctx.with_enum_lookup(lookup);
+                }
+                Self::cast_array(v, &elem_target, &mut ctx)
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn cast_numeric(v: Value, target: DataType, tz: &crate::TimeZone) -> Result<Value> {
+        if let Some(res) = v.try_cast_special_in_tz(target, tz) {
+            return res;
+        }
+        match target {
             DataType::Int16 => match v {
                 Value::Int16(n) => Ok(Value::Int16(n)),
                 Value::Int32(n) => i16::try_from(n)
@@ -508,30 +644,9 @@ impl CastRegistry {
                 Value::Int64(n) => i16::try_from(n)
                     .map(Value::Int16)
                     .map_err(|_| Error::NumericOverflow),
-                Value::Bool(b) => Ok(Value::Int16(i16::from(b))),
                 Value::Float32(f) => round_f64_to_i16(f64::from(f.get())),
                 Value::Float64(f) => round_f64_to_i16(f.get()),
-                Value::Text(s) => DataType::parse_pg_int(&s).and_then(|n| {
-                    i16::try_from(n)
-                        .map(Value::Int16)
-                        .map_err(|_| Error::NumericOverflow)
-                }),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => i16::try_from(n)
-                        .map(Value::Int16)
-                        .map_err(|_| Error::NumericOverflow),
-                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
-                        i16::try_from(n)
-                            .map(Value::Int16)
-                            .map_err(|_| Error::NumericOverflow)
-                    }),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to SMALLINT", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "SMALLINT")),
+                _ => unreachable!("lookup_scalar_cast guarantees numeric source"),
             },
             DataType::Int32 => match v {
                 Value::Int16(n) => Ok(Value::Int32(i32::from(n))),
@@ -539,49 +654,17 @@ impl CastRegistry {
                 Value::Int64(n) => i32::try_from(n)
                     .map(Value::Int32)
                     .map_err(|_| Error::NumericOverflow),
-                Value::Bool(b) => Ok(Value::Int32(i32::from(b))),
                 Value::Float32(f) => round_f64_to_i32(f64::from(f.get())),
                 Value::Float64(f) => round_f64_to_i32(f.get()),
-                Value::Text(s) => DataType::parse_pg_int(&s).and_then(|n| {
-                    i32::try_from(n)
-                        .map(Value::Int32)
-                        .map_err(|_| Error::NumericOverflow)
-                }),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => i32::try_from(n)
-                        .map(Value::Int32)
-                        .map_err(|_| Error::NumericOverflow),
-                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
-                        i32::try_from(n)
-                            .map(Value::Int32)
-                            .map_err(|_| Error::NumericOverflow)
-                    }),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to INT", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "INT")),
+                _ => unreachable!("lookup_scalar_cast guarantees numeric source"),
             },
             DataType::Int64 => match v {
                 Value::Int16(n) => Ok(Value::Int64(i64::from(n))),
                 Value::Int32(n) => Ok(Value::Int64(i64::from(n))),
                 Value::Int64(n) => Ok(Value::Int64(n)),
-                Value::Bool(b) => Ok(Value::Int64(i64::from(b))),
                 Value::Float32(f) => round_f64_to_i64(f64::from(f.get())),
                 Value::Float64(f) => round_f64_to_i64(f.get()),
-                Value::Text(s) => DataType::parse_pg_int(&s).map(Value::Int64),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => Ok(Value::Int64(n)),
-                    Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to BIGINT", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "BIGINT")),
+                _ => unreachable!("lookup_scalar_cast guarantees numeric source"),
             },
             DataType::Float32 => match v {
                 Value::Float32(f) => Ok(Value::Float32(f)),
@@ -596,25 +679,7 @@ impl CastRegistry {
                 Value::Int16(n) => Ok(Value::float32(f32::from(n))),
                 Value::Int32(n) => Ok(Value::float32(n as f32)),
                 Value::Int64(n) => Ok(Value::float32(n as f32)),
-                Value::Text(s) => DataType::parse_pg_float32(&s).map(Value::float32),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => Ok(Value::float32(n as f32)),
-                    Some(Value::Float64(f)) => {
-                        let x = f.get();
-                        let y = x as f32;
-                        if x.is_finite() && !y.is_finite() {
-                            return Err(Error::NumericOverflow);
-                        }
-                        Ok(Value::float32(y))
-                    }
-                    Some(Value::Text(s)) => DataType::parse_pg_float32(&s).map(Value::float32),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to REAL", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "REAL")),
+                _ => unreachable!("lookup_scalar_cast guarantees numeric source"),
             },
             DataType::Float64 => match v {
                 Value::Float64(f) => Ok(Value::Float64(f)),
@@ -622,88 +687,147 @@ impl CastRegistry {
                 Value::Int16(n) => Ok(Value::float(f64::from(n))),
                 Value::Int32(n) => Ok(Value::float(f64::from(n))),
                 Value::Int64(n) => Ok(Value::float(n as f64)),
-                Value::Text(s) => DataType::parse_pg_float(&s).map(Value::float),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Int64(n)) => Ok(Value::float(n as f64)),
-                    Some(Value::Float64(f)) => Ok(Value::Float64(f)),
-                    Some(Value::Text(s)) => DataType::parse_pg_float(&s).map(Value::float),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to FLOAT", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "FLOAT")),
+                _ => unreachable!("lookup_scalar_cast guarantees numeric source"),
             },
-            DataType::Bool => match v {
-                Value::Bool(b) => Ok(Value::Bool(b)),
-                Value::Int16(n) => Ok(Value::Bool(n != 0)),
-                Value::Int32(n) => Ok(Value::Bool(n != 0)),
-                Value::Int64(n) => Ok(Value::Bool(n != 0)),
-                Value::Text(s) => DataType::parse_pg_bool(&s).map(Value::Bool),
-                Value::Json(j) => match json_to_scalar(&j)? {
-                    Some(Value::Null) => Ok(Value::Null),
-                    Some(Value::Bool(b)) => Ok(Value::Bool(b)),
-                    _ => Err(Error::InvalidQuery {
-                        kind: crate::QueryErrorKind::Syntax,
-                        message: format!("cannot CAST JSON {} to BOOL", j.as_str()),
-                    }),
-                },
-                other => Err(invalid_cast(&other, "BOOL")),
-            },
-            DataType::Json => match v {
-                Value::Json(j) => Ok(Value::Json(j)),
-                Value::Text(s) => Ok(Value::Json(Json::parse(&s)?)),
-                Value::Int16(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
-                Value::Int32(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
-                Value::Int64(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
-                Value::Float32(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
-                Value::Float64(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
-                Value::Bool(b) => Ok(Value::Json(Json::parse(if b { "true" } else { "false" })?)),
-                other => Err(invalid_cast(&other, "JSON")),
-            },
-            DataType::Bytes => match v {
-                Value::Bytes(b) => Ok(Value::Bytes(b)),
-                Value::Text(s) => DataType::parse_pg_bytea(&s),
-                other => Err(invalid_cast(&other, "BLOB")),
-            },
-            DataType::Uuid => match v {
-                Value::Uuid(b) => Ok(Value::Uuid(b)),
-                Value::Text(s) => crate::types::parse_uuid_bytes(s.trim()).map(Value::Uuid),
-                other => Err(invalid_cast(&other, "UUID")),
-            },
-            DataType::Enum(id) => match v {
-                Value::Enum(ev) if ev.type_id == id => Ok(v),
-                Value::Text(s) => {
-                    let def =
-                        enums
-                            .and_then(|lookup| lookup(id))
-                            .ok_or_else(|| Error::InvalidValue {
-                                message: format!("unknown enum type id {}", id.get()),
-                            })?;
-                    def.parse_value(&s)
-                }
-                other => Err(invalid_cast(&other, "enum")),
-            },
+            _ => unreachable!("lookup_scalar_cast guarantees numeric target"),
+        }
+    }
+
+    fn cast_bool_int(v: Value, target: DataType) -> Result<Value> {
+        match (v, target) {
+            (Value::Bool(b), DataType::Int16) => Ok(Value::Int16(i16::from(b))),
+            (Value::Bool(b), DataType::Int32) => Ok(Value::Int32(i32::from(b))),
+            (Value::Bool(b), DataType::Int64) => Ok(Value::Int64(i64::from(b))),
+            (Value::Int16(n), DataType::Bool) => Ok(Value::Bool(n != 0)),
+            (Value::Int32(n), DataType::Bool) => Ok(Value::Bool(n != 0)),
+            (Value::Int64(n), DataType::Bool) => Ok(Value::Bool(n != 0)),
+            _ => unreachable!("lookup_scalar_cast guarantees Bool <-> integer pair"),
+        }
+    }
+
+    fn cast_from_text(
+        s: alloc::sync::Arc<str>,
+        target: DataType,
+        tz: &crate::TimeZone,
+        enums: Option<crate::ctx::EnumLookup<'_>>,
+    ) -> Result<Value> {
+        match target {
+            DataType::Text => Ok(Value::Text(s)),
+            DataType::Int16 => DataType::parse_pg_int(&s).and_then(|n| {
+                i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow)
+            }),
+            DataType::Int32 => DataType::parse_pg_int(&s).and_then(|n| {
+                i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow)
+            }),
+            DataType::Int64 => DataType::parse_pg_int(&s).map(Value::Int64),
+            DataType::Float32 => DataType::parse_pg_float32(&s).map(Value::float32),
+            DataType::Float64 => DataType::parse_pg_float(&s).map(Value::float),
+            DataType::Bool => DataType::parse_pg_bool(&s).map(Value::Bool),
+            DataType::Json => Ok(Value::Json(Json::parse(&s)?)),
+            DataType::Bytes => DataType::parse_pg_bytea(&s),
+            DataType::Uuid => crate::types::parse_uuid_bytes(s.trim()).map(Value::Uuid),
+            DataType::Enum(id) => {
+                let def =
+                    enums
+                        .and_then(|lookup| lookup(id))
+                        .ok_or_else(|| Error::InvalidValue {
+                            message: format!("unknown enum type id {}", id.get()),
+                        })?;
+                def.parse_value(&s)
+            }
             DataType::Array(elem) => {
-                let target = CastTarget::scalar(elem.to_data_type());
+                let elem_target = CastTarget::scalar(elem.to_data_type());
                 let mut ctx = CastContext::unbounded().with_time_zone(tz);
                 if let Some(lookup) = enums {
                     ctx = ctx.with_enum_lookup(lookup);
                 }
-                Self::cast_array(v, &target, &mut ctx)
+                Self::cast_array(Value::Text(s), &elem_target, &mut ctx)
             }
-            other_ty => match v {
-                Value::Text(s) => other_ty.parse_assignment_value_in_tz(s.trim(), tz),
-                other if other_ty.admits(&other) => Ok(other),
-                other => Err(Error::InvalidQuery {
-                    kind: crate::QueryErrorKind::Syntax,
-                    message: format!(
-                        "cannot CAST {:?} to {other_ty:?}",
-                        DataType::of_literal(&other)
-                    ),
+            other_ty => other_ty.parse_assignment_value_in_tz(s.trim(), tz),
+        }
+    }
+
+    fn cast_to_json(v: Value) -> Result<Value> {
+        match v {
+            Value::Int16(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+            Value::Int32(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+            Value::Int64(n) => Ok(Value::Json(Json::parse(&n.to_string())?)),
+            Value::Float32(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
+            Value::Float64(f) => Ok(Value::Json(Json::parse(&f.get().to_string())?)),
+            Value::Bool(b) => Ok(Value::Json(Json::parse(if b { "true" } else { "false" })?)),
+            _ => unreachable!("lookup_scalar_cast guarantees ToJson source"),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn cast_from_json(
+        j: &Json,
+        target: DataType,
+        enums: Option<crate::ctx::EnumLookup<'_>>,
+    ) -> Result<Value> {
+        match target {
+            DataType::Int16 => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => i16::try_from(n)
+                    .map(Value::Int16)
+                    .map_err(|_| Error::NumericOverflow),
+                Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
+                    i16::try_from(n)
+                        .map(Value::Int16)
+                        .map_err(|_| Error::NumericOverflow)
                 }),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
             },
+            DataType::Int32 => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => i32::try_from(n)
+                    .map(Value::Int32)
+                    .map_err(|_| Error::NumericOverflow),
+                Some(Value::Text(s)) => DataType::parse_pg_int(&s).and_then(|n| {
+                    i32::try_from(n)
+                        .map(Value::Int32)
+                        .map_err(|_| Error::NumericOverflow)
+                }),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
+            },
+            DataType::Int64 => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => Ok(Value::Int64(n)),
+                Some(Value::Text(s)) => DataType::parse_pg_int(&s).map(Value::Int64),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
+            },
+            DataType::Float32 => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => Ok(Value::float32(n as f32)),
+                Some(Value::Float64(f)) => {
+                    let x = f.get();
+                    let y = x as f32;
+                    if x.is_finite() && !y.is_finite() {
+                        return Err(Error::NumericOverflow);
+                    }
+                    Ok(Value::float32(y))
+                }
+                Some(Value::Text(s)) => DataType::parse_pg_float32(&s).map(Value::float32),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
+            },
+            DataType::Float64 => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Int64(n)) => Ok(Value::float(n as f64)),
+                Some(Value::Float64(f)) => Ok(Value::Float64(f)),
+                Some(Value::Text(s)) => DataType::parse_pg_float(&s).map(Value::float),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
+            },
+            target if target.is_decimal() => crate::types::cast_json_to_decimal(j, target),
+            DataType::Bool => match json_to_scalar(j)? {
+                Some(Value::Null) => Ok(Value::Null),
+                Some(Value::Bool(b)) => Ok(Value::Bool(b)),
+                _ => Err(invalid_json_cast_error(j, target, enums)),
+            },
+            _ => unreachable!("lookup_scalar_cast guarantees FromJson target"),
         }
     }
 
@@ -713,12 +837,27 @@ impl CastRegistry {
             leaf_target = inner.as_ref();
         }
         let elem_dt = leaf_target.output_data_type();
-        let elem_type = crate::types::ArrayElemType::from_data_type(elem_dt).ok_or_else(|| {
-            Error::InvalidQuery {
-                kind: crate::QueryErrorKind::Syntax,
-                message: format!("unsupported array element type {elem_dt:?}"),
-            }
-        })?;
+        let Some(elem_type) = ArrayElemType::from_data_type(elem_dt) else {
+            let src_dt = DataType::of_literal(&v).unwrap_or(DataType::Text);
+            return Err(cannot_cast_error(
+                src_dt,
+                &CastTarget::Array(Box::new(leaf_target.clone())),
+                ctx.enum_lookup,
+            ));
+        };
+        let allowed = match &v {
+            Value::Array(arr) => DataType::can_cast_to(arr.elem_type().to_data_type(), leaf_target),
+            Value::Text(_) => DataType::can_cast_to(DataType::Text, leaf_target),
+            _ => false,
+        };
+        if !allowed {
+            let src_dt = DataType::of_literal(&v).unwrap_or(DataType::Text);
+            return Err(cannot_cast_error(
+                src_dt,
+                &CastTarget::Array(Box::new(leaf_target.clone())),
+                ctx.enum_lookup,
+            ));
+        }
         ctx.check_cancel()?;
         enum ArraySource {
             Values(Vec<Value>),
@@ -738,12 +877,7 @@ impl CastRegistry {
                     ArraySource::Text(parsed.elems),
                 )
             }
-            other => {
-                return Err(Error::InvalidQuery {
-                    kind: crate::QueryErrorKind::Syntax,
-                    message: format!("cannot CAST {:?} to array", DataType::of_literal(&other)),
-                });
-            }
+            _ => unreachable!("allowed check restricts source to Array or Text"),
         };
         let (casted_vals, out_payload_bytes) = match source {
             ArraySource::Values(vals) => {
@@ -845,13 +979,6 @@ fn round_f64_to_i64(x: f64) -> Result<Value> {
     Ok(Value::Int64(r as i64))
 }
 
-fn invalid_cast(v: &Value, target: &str) -> Error {
-    Error::InvalidQuery {
-        kind: crate::QueryErrorKind::Syntax,
-        message: format!("cannot CAST {:?} to {target}", DataType::of_literal(v)),
-    }
-}
-
 /// Formats one element of a PostgreSQL array text literal (`NULL`, bare token, or double-quoted
 /// escaped string).
 #[must_use]
@@ -911,7 +1038,7 @@ pub fn parse_pg_array_elements(
         }
         Ok(())
     };
-    let trimmed = raw.trim();
+    let trimmed = ctx.with_hook_pair(|c, _| crate::array::trim_checked(raw, c))?;
     if !trimmed.starts_with('{') {
         if allow_nested {
             return Err(malformed());
@@ -933,7 +1060,10 @@ pub fn parse_pg_array_elements(
         return Err(malformed());
     }
     let inner = &trimmed[1..trimmed.len() - 1];
-    if inner.trim().is_empty() {
+    if ctx
+        .with_hook_pair(|c, _| crate::array::trim_checked(inner, c))?
+        .is_empty()
+    {
         return Ok(Vec::new());
     }
     let mut elems = Vec::new();
@@ -944,8 +1074,13 @@ pub fn parse_pg_array_elements(
             ctx.check_cancel()?;
         }
         elem_idx = elem_idx.wrapping_add(1);
+        let mut ws_steps = 0usize;
         while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
             chars.next();
+            ws_steps += 1;
+            if ws_steps.is_multiple_of(crate::array::CANCEL_SCAN_STRIDE) {
+                ctx.check_cancel()?;
+            }
         }
         match chars.peek() {
             Some('{') if allow_nested => {
@@ -984,8 +1119,13 @@ pub fn parse_pg_array_elements(
                 }
                 charge_elem(buf.len(), ctx)?;
                 elems.push(Some(buf));
+                let mut trail_ws = 0usize;
                 while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
                     chars.next();
+                    trail_ws += 1;
+                    if trail_ws.is_multiple_of(crate::array::CANCEL_SCAN_STRIDE) {
+                        ctx.check_cancel()?;
+                    }
                 }
                 match chars.next() {
                     Some(',') => continue,
@@ -1020,8 +1160,13 @@ pub fn parse_pg_array_elements(
                 }
                 charge_elem(buf.len(), ctx)?;
                 elems.push(Some(buf));
+                let mut trail_ws = 0usize;
                 while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
                     chars.next();
+                    trail_ws += 1;
+                    if trail_ws.is_multiple_of(crate::array::CANCEL_SCAN_STRIDE) {
+                        ctx.check_cancel()?;
+                    }
                 }
                 match chars.next() {
                     Some(',') => continue,
@@ -1309,5 +1454,276 @@ mod tests {
             Err(Error::QueryCancelled { .. })
         ));
         assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn static_can_cast_to_and_cast_registry_exhaustive_matrix_parity() {
+        use crate::array_val::ArrayVal;
+        use crate::ids::EnumTypeId;
+        use crate::schema::EnumDef;
+        use crate::types::{Date, Interval, TimeMicros, TimestampMicros};
+        use alloc::sync::Arc;
+
+        let e1_id = EnumTypeId::new(1);
+        let e2_id = EnumTypeId::new(2);
+        let e1_def = Arc::new(EnumDef::new(e1_id, "mood".to_owned(), &["happy", "sad"]).unwrap());
+        let e2_def = Arc::new(EnumDef::new(e2_id, "color".to_owned(), &["red", "blue"]).unwrap());
+        let enum_lookup = |id: EnumTypeId| {
+            if id == e1_id {
+                Some(Arc::clone(&e1_def))
+            } else if id == e2_id {
+                Some(Arc::clone(&e2_def))
+            } else {
+                None
+            }
+        };
+
+        let sample_val = |dt: DataType| -> Value {
+            match dt {
+                DataType::Bool => Value::Bool(true),
+                DataType::Int16 => Value::Int16(7),
+                DataType::Int32 => Value::Int32(42),
+                DataType::Int64 => Value::Int64(100),
+                DataType::Float32 => Value::float32(1.5),
+                DataType::Float64 => Value::float(2.25),
+                DataType::Text => Value::text("1"),
+                DataType::Json => Value::Json(Json::parse("1").unwrap()),
+                DataType::Decimal { .. } => Value::Decimal(Decimal::new(125, 2).unwrap()),
+                DataType::Date => Value::Date(Date::from_ymd(2025, 1, 15).unwrap()),
+                DataType::Timestamp => {
+                    Value::Timestamp(TimestampMicros::from_micros(1_000_000).unwrap())
+                }
+                DataType::Timestamptz => {
+                    Value::Timestamptz(TimestampMicros::from_micros(1_000_000).unwrap())
+                }
+                DataType::Interval => Value::Interval(Interval::new(1, 2, 3_000_000)),
+                DataType::Time => Value::Time(TimeMicros::from_micros(3_600_000_000).unwrap()),
+                DataType::Bytes => Value::bytes(vec![0xde, 0xad]),
+                DataType::Uuid => Value::Uuid([0x11; 16]),
+                DataType::Enum(id) => Value::enum_val(
+                    id,
+                    if id == e1_id {
+                        e1_def.labels[0].sort_order
+                    } else {
+                        e2_def.labels[0].sort_order
+                    },
+                ),
+                DataType::Array(_) => unreachable!("handled separately"),
+            }
+        };
+
+        // Source corpus: every scalar sample type + every non-empty and empty array type.
+        let mut sources: Vec<(DataType, Value)> = Vec::new();
+        for &dt in &DataType::SCALAR_SAMPLE_TYPES {
+            sources.push((dt, sample_val(dt)));
+        }
+        for &elem in &ArrayElemType::SAMPLE_VARIANTS {
+            let arr_dt = DataType::Array(elem);
+            let elem_val = sample_val(elem.to_data_type());
+            sources.push((
+                arr_dt,
+                Value::Array(ArrayVal::from_1d(elem, &[elem_val]).unwrap()),
+            ));
+            sources.push((arr_dt, Value::Array(ArrayVal::empty(elem))));
+        }
+
+        // Target corpus: every scalar sample type + Enum(2) + bounded text + UnboundedNumeric +
+        // every Array(elem) + Array(Enum(2)) + Array(Varchar(10)) + Array(UnboundedNumeric) +
+        // Array(Decimal(10, 2)).
+        let mut targets: Vec<CastTarget> = Vec::new();
+        for &dt in &DataType::SCALAR_SAMPLE_TYPES {
+            targets.push(CastTarget::scalar(dt));
+        }
+        targets.push(CastTarget::scalar(DataType::Enum(e2_id)));
+        targets.push(CastTarget::UnboundedNumeric);
+        targets.push(CastTarget::scalar_bounded(
+            DataType::Text,
+            Some(ColumnTypeBound::Varchar(10)),
+        ));
+        targets.push(CastTarget::scalar_bounded(
+            DataType::Text,
+            Some(ColumnTypeBound::Char(10)),
+        ));
+        for &elem in &ArrayElemType::SAMPLE_VARIANTS {
+            targets.push(CastTarget::array(CastTarget::scalar(elem.to_data_type())));
+        }
+        targets.push(CastTarget::array(CastTarget::scalar(DataType::Enum(e2_id))));
+        targets.push(CastTarget::array(CastTarget::UnboundedNumeric));
+        targets.push(CastTarget::array(CastTarget::scalar_bounded(
+            DataType::Text,
+            Some(ColumnTypeBound::Varchar(10)),
+        )));
+        targets.push(CastTarget::array(CastTarget::scalar(
+            DataType::decimal(10, 2).unwrap(),
+        )));
+
+        let forbidden_debug = ["Some(", "Int64", "Float64", "Decimal {", "Array("];
+
+        for (src_dt, src_val) in &sources {
+            for target in &targets {
+                let static_ok = DataType::can_cast_to(*src_dt, target);
+                let mut ctx = CastContext::unbounded().with_enum_lookup(&enum_lookup);
+                let res = CastRegistry::cast(src_val.clone(), target, &mut ctx);
+                if !static_ok {
+                    let err = res.expect_err(&format!(
+                        "runtime must reject statically forbidden cast {src_dt:?} -> {target:?}"
+                    ));
+                    assert_eq!(
+                        err.sqlstate(),
+                        "42846",
+                        "expected 42846 for {src_dt:?} -> {target:?}, got {err:?}"
+                    );
+                    let msg = err.to_string();
+                    for leak in forbidden_debug {
+                        assert!(
+                            !msg.contains(leak),
+                            "cast error leaked Rust Debug token {leak:?}: {msg}"
+                        );
+                    }
+                } else if let Err(err) = res {
+                    assert_ne!(
+                        err.sqlstate(),
+                        "42846",
+                        "statically allowed cast {src_dt:?} -> {target:?} failed with 42846: {err:?}"
+                    );
+                    assert_ne!(
+                        err.sqlstate(),
+                        "42601",
+                        "statically allowed cast {src_dt:?} -> {target:?} leaked 42601: {err:?}"
+                    );
+                }
+            }
+        }
+
+        // Targeted contract checks:
+        let mut ctx = CastContext::unbounded().with_enum_lookup(&enum_lookup);
+
+        // 1. Bytes -> Text produces canonical PostgreSQL hex.
+        assert_eq!(
+            CastRegistry::cast(
+                Value::bytes(vec![0xde, 0xad]),
+                &CastTarget::scalar(DataType::Text),
+                &mut ctx
+            )
+            .unwrap(),
+            Value::text("\\xdead")
+        );
+
+        // 2. Json -> Decimal(10, 2) and 'null'::json::numeric(10, 2) -> NULL.
+        let dec10_2 = CastTarget::scalar(DataType::decimal(10, 2).unwrap());
+        assert_eq!(
+            CastRegistry::cast(
+                Value::Json(Json::parse("12.345").unwrap()),
+                &dec10_2,
+                &mut ctx
+            )
+            .unwrap(),
+            Value::Decimal(Decimal::new(1235, 2).unwrap())
+        );
+        assert_eq!(
+            CastRegistry::cast(
+                Value::Json(Json::parse("null").unwrap()),
+                &dec10_2,
+                &mut ctx
+            )
+            .unwrap(),
+            Value::Null
+        );
+
+        // 3. Invalid runtime JSON scalar kinds emit 22023 (never 42601).
+        for target in [
+            CastTarget::scalar(DataType::Int32),
+            dec10_2,
+            CastTarget::UnboundedNumeric,
+            CastTarget::scalar(DataType::Bool),
+        ] {
+            let err = CastRegistry::cast(
+                Value::Json(Json::parse("{\"a\":1}").unwrap()),
+                &target,
+                &mut ctx,
+            )
+            .unwrap_err();
+            assert_eq!(err.sqlstate(), "22023", "unexpected error: {err:?}");
+        }
+
+        // 4. Array(Decimal) -> Array(Decimal(38, 0)) rounds elements instead of no-op.
+        let dec_arr = Value::Array(
+            ArrayVal::from_1d(
+                ArrayElemType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                &[Value::Decimal(Decimal::new(175, 2).unwrap())],
+            )
+            .unwrap(),
+        );
+        let rounded = CastRegistry::cast_scalar(
+            dec_arr,
+            DataType::Array(ArrayElemType::Decimal {
+                precision: 38,
+                scale: 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(rounded.pg_text().as_deref(), Some("{2}"));
+
+        // 5. Explicit rejections at bind/runtime: Decimal/Enum/Date/Uuid/Array -> Json and
+        // Json -> Enum/Bytes/Date/Uuid/Array, plus Array(Uuid) -> Array(Varchar(10)).
+        for forbidden in [
+            (
+                DataType::decimal(10, 2).unwrap(),
+                CastTarget::scalar(DataType::Json),
+            ),
+            (DataType::Enum(e1_id), CastTarget::scalar(DataType::Json)),
+            (DataType::Date, CastTarget::scalar(DataType::Json)),
+            (DataType::Uuid, CastTarget::scalar(DataType::Json)),
+            (DataType::Bytes, CastTarget::scalar(DataType::Json)),
+            (
+                DataType::Array(ArrayElemType::Int32),
+                CastTarget::scalar(DataType::Json),
+            ),
+            (DataType::Json, CastTarget::scalar(DataType::Enum(e1_id))),
+            (DataType::Json, CastTarget::scalar(DataType::Bytes)),
+            (DataType::Json, CastTarget::scalar(DataType::Date)),
+            (DataType::Json, CastTarget::scalar(DataType::Uuid)),
+            (
+                DataType::Json,
+                CastTarget::array(CastTarget::scalar(DataType::Int32)),
+            ),
+            (
+                DataType::Array(ArrayElemType::Uuid),
+                CastTarget::array(CastTarget::scalar_bounded(
+                    DataType::Text,
+                    Some(ColumnTypeBound::Varchar(10)),
+                )),
+            ),
+        ] {
+            assert!(
+                !DataType::can_cast_to(forbidden.0, &forbidden.1),
+                "expected can_cast_to({:?}, {:?}) == false",
+                forbidden.0,
+                forbidden.1
+            );
+        }
+    }
+
+    #[test]
+    fn parse_pg_array_elements_polls_cancel_on_large_whitespace() {
+        let mut raw = " ".repeat(crate::array::CANCEL_SCAN_STRIDE * 3);
+        raw.push_str("{a,b}");
+        let mut polls = 0usize;
+        let mut cancel = || {
+            polls += 1;
+            if polls >= 2 {
+                Err(Error::cancelled(crate::CancelKind::UserRequest))
+            } else {
+                Ok(())
+            }
+        };
+        let mut reserve = |_: usize| Ok(());
+        let mut ctx = CastContext::with_hooks(1 << 20, &mut cancel, &mut reserve);
+        let err = parse_pg_array_elements(&raw, false, &mut ctx).unwrap_err();
+        assert!(matches!(err, Error::QueryCancelled { .. }), "{err:?}");
+        assert_eq!(polls, 2);
     }
 }

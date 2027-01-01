@@ -131,7 +131,10 @@ fn get_comment_target(r: &mut Reader<'_>) -> DecodeResult<CommentTarget> {
             column: r.str()?,
         }),
         5 => Ok(CommentTarget::Schema(r.str()?)),
-        6 => Ok(CommentTarget::Enum(EnumTypeId::new(r.u32()?))),
+        6 => Ok(CommentTarget::Enum(
+            EnumTypeId::try_new(r.u32()?)
+                .ok_or(CodecError::Corrupt("enum type id out of range"))?,
+        )),
         7 => Ok(CommentTarget::Constraint {
             table: TableId::new(r.u32()?),
             name: r.str()?,

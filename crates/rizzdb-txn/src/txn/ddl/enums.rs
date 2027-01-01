@@ -44,13 +44,16 @@ impl<'e> Txn<'e> {
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
         let _ = self.ensure_staged_ddl()?;
-        let next_id = EnumTypeId::new(
-            self.state
-                .staged_ddl
-                .as_deref()
-                .expect("staged initialized")
-                .next_enum_id,
-        );
+        let next_raw = self
+            .state
+            .staged_ddl
+            .as_deref()
+            .expect("staged initialized")
+            .next_enum_id;
+        let next_id = EnumTypeId::try_new(next_raw).ok_or_else(|| Error::InvalidSchema {
+            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+            message: "enum wire OID space exhausted".to_owned(),
+        })?;
         // Validate before mutating overlay or allocating an ID.
         let def = EnumDef::new(next_id, canonical, labels)?;
         let mark = record_undo.then(|| self.capture_ddl_mark());
@@ -66,14 +69,6 @@ impl<'e> Txn<'e> {
                 kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                 message: "enum type id space exhausted".to_owned(),
             })?;
-        // Guard against wire OID overflow (`ENUM_OID_BASE + id * 2 + 1 <= i32::MAX`).
-        let max_enum_id = ((i32::MAX - rizzdb_core::ENUM_OID_BASE) / 2) as u32;
-        if next_id.get() >= max_enum_id {
-            return Err(Error::InvalidSchema {
-                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-                message: "enum wire OID space exhausted".to_owned(),
-            });
-        }
         let next_ver = s.version.next();
         s.version = next_ver;
         s.next_enum_id = next_enum;

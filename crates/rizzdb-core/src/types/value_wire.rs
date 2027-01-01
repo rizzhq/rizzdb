@@ -1068,6 +1068,9 @@ impl Value {
         if *self == Value::Null || *other == Value::Null {
             return Ok(None);
         }
+        if let (Value::Array(a), Value::Array(b)) = (self, other) {
+            return a.cmp_mixed_in_tz(b, tz).map(Some);
+        }
         if !tz.is_utc() {
             match (self, other) {
                 (Value::Date(d), Value::Timestamptz(t)) => {

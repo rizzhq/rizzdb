@@ -325,6 +325,13 @@ fn kani_array_val_ord_eq_and_cross_type_hash_axioms() {
     assert!(
         sql_set_family(ArrayElemType::TAG_DATE) == sql_set_family(ArrayElemType::TAG_TIMESTAMP)
     );
+    assert!(
+        sql_set_family(ArrayElemType::TAG_DATE) != sql_set_family(ArrayElemType::TAG_TIMESTAMPTZ)
+    );
+    assert!(
+        sql_set_family(ArrayElemType::TAG_TIMESTAMP)
+            != sql_set_family(ArrayElemType::TAG_TIMESTAMPTZ)
+    );
     assert!(sql_set_family(ArrayElemType::TAG_INT32) != sql_set_family(ArrayElemType::TAG_TEXT));
 
     let e32 = ArrayVal::empty(ArrayElemType::Int32);
@@ -1357,21 +1364,24 @@ fn kani_pg_wire_oid_and_lossless_cast_invariants() {
     let back = DataType::from_pg_oid(dt.pg_oid());
     match dt {
         DataType::Decimal { .. } => assert!(matches!(back, Some(DataType::Decimal { .. }))),
-        DataType::Enum(_) => assert_eq!(back, None),
         other => assert_eq!(back, Some(other)),
     }
     assert!(DataType::is_lossless_order_preserving_cast(dt, dt));
 
-    // Every array element type maps to an `Array(_)` OID that `from_pg_oid` recognizes as `Array`
-    // (except user-defined `Enum`, whose dynamic OIDs are catalog-resolved).
+    // Every array element type maps to an `Array(_)` OID that `from_pg_oid` recognizes as `Array`.
     let aidx: usize = kani::any();
     kani::assume(aidx < ArrayElemType::SAMPLE_VARIANTS.len());
     let elem = ArrayElemType::SAMPLE_VARIANTS[aidx];
     let arr_dt = DataType::Array(elem);
     let arr_back = DataType::from_pg_oid(arr_dt.pg_oid());
     match elem {
-        ArrayElemType::Enum(_) => assert_eq!(arr_back, None),
-        _ => assert!(matches!(arr_back, Some(DataType::Array(_)))),
+        ArrayElemType::Decimal { .. } => {
+            assert!(matches!(
+                arr_back,
+                Some(DataType::Array(ArrayElemType::Decimal { .. }))
+            ));
+        }
+        _ => assert_eq!(arr_back, Some(arr_dt)),
     }
 
     // Lossless cast order preservation for `i16 -> i32/i64/f32/f64` and `i32 -> i64/f64`.
@@ -1392,6 +1402,32 @@ fn kani_pg_wire_oid_and_lossless_cast_invariants() {
         F64::new(f64::from(a32)).cmp(&F64::new(f64::from(b32))),
         a32.cmp(&b32)
     );
+}
+
+/// Proves that `EnumTypeId::try_new` enforces exact bijective PostgreSQL OID mapping without
+/// `i32` overflow or built-in OID collisions across the entire `u32` input space.
+#[kani::proof]
+fn kani_enum_type_id_oid_bijection() {
+    use crate::{ArrayElemType, DataType, ENUM_OID_BASE, EnumTypeId};
+
+    let raw: u32 = kani::any();
+    match EnumTypeId::try_new(raw) {
+        None => assert!(raw > EnumTypeId::MAX_RAW),
+        Some(id) => {
+            assert!(raw <= EnumTypeId::MAX_RAW);
+            let scalar_oid = id.checked_pg_oid().expect("bounded scalar OID");
+            let array_oid = id.checked_pg_array_oid().expect("bounded array OID");
+            assert!(scalar_oid >= ENUM_OID_BASE);
+            assert!(array_oid > scalar_oid);
+            assert_eq!(DataType::Enum(id).pg_oid(), scalar_oid);
+            assert_eq!(DataType::Array(ArrayElemType::Enum(id)).pg_oid(), array_oid);
+            assert_eq!(DataType::from_pg_oid(scalar_oid), Some(DataType::Enum(id)));
+            assert_eq!(
+                DataType::from_pg_oid(array_oid),
+                Some(DataType::Array(ArrayElemType::Enum(id)))
+            );
+        }
+    }
 }
 
 /// Proves exact bijection of `Interval::from_span_and_months_days` (forward lossless round-trip

@@ -119,6 +119,72 @@ pub fn parse_pg_array(raw: &str) -> Result<PgArray> {
     parse_pg_array_with_hooks(raw, &mut noop_cancel, &mut noop_reserve)
 }
 
+/// Checks that an array dimension length `dim` and lower bound `lb` are positive and cannot
+/// overflow `i32` when computing the exclusive upper bound `lb + dim` (matches PostgreSQL
+/// `ArrayCheckBoundsSafe` and [`ArrayVal::dim_upper`]).
+#[inline]
+#[must_use]
+pub(crate) const fn check_dim_bound(dim: i32, lb: i32) -> bool {
+    dim > 0 && lb.checked_add(dim).is_some()
+}
+
+/// Trims leading whitespace from `s` while polling `check_cancel` every [`CANCEL_SCAN_STRIDE`]
+/// characters so adversarial multi-megabyte whitespace prefixes remain cooperatively cancellable.
+pub(crate) fn trim_start_checked<'a>(
+    s: &'a str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<&'a str> {
+    let mut steps = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if !ch.is_whitespace() {
+            return Ok(&s[idx..]);
+        }
+        steps += 1;
+        if steps.is_multiple_of(CANCEL_SCAN_STRIDE) {
+            check_cancel()?;
+        }
+    }
+    Ok("")
+}
+
+/// Trims leading and trailing whitespace from `s` while polling `check_cancel` every
+/// [`CANCEL_SCAN_STRIDE`] characters.
+pub(crate) fn trim_checked<'a>(
+    s: &'a str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<&'a str> {
+    let s = trim_start_checked(s, check_cancel)?;
+    let mut steps = 0usize;
+    for (idx, ch) in s.char_indices().rev() {
+        if !ch.is_whitespace() {
+            return Ok(&s[..idx + ch.len_utf8()]);
+        }
+        steps += 1;
+        if steps.is_multiple_of(CANCEL_SCAN_STRIDE) {
+            check_cancel()?;
+        }
+    }
+    Ok("")
+}
+
+fn find_char_checked(
+    s: &str,
+    needle: char,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<usize>> {
+    let mut steps = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == needle {
+            return Ok(Some(idx));
+        }
+        steps += 1;
+        if steps.is_multiple_of(CANCEL_SCAN_STRIDE) {
+            check_cancel()?;
+        }
+    }
+    Ok(None)
+}
+
 /// Parses a PostgreSQL array literal (`{...}` or `[lb:ub]={...}`) directly from `&str` while
 /// polling `check_cancel` every 256 elements and reserving element/container heap bytes via
 /// `reserve_bytes` (`ADR-0105`, `ADR-0113`).
@@ -133,12 +199,12 @@ pub fn parse_pg_array_with_hooks(
     reserve_bytes: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<PgArray> {
     check_cancel()?;
-    let s = raw.trim();
+    let s = trim_checked(raw, check_cancel)?;
     if s.is_empty() {
         return Err(malformed(raw, "empty input"));
     }
 
-    let (header_bounds, rest) = parse_dim_headers(raw, s)?;
+    let (header_bounds, rest) = parse_dim_headers(raw, s, check_cancel)?;
     if !rest.starts_with('{') {
         return Err(malformed(
             raw,
@@ -183,41 +249,48 @@ pub fn parse_pg_array_with_hooks(
     })
 }
 
-fn parse_dim_headers<'a>(raw: &str, mut rest: &'a str) -> Result<(Vec<(i32, usize)>, &'a str)> {
+fn parse_dim_headers<'a>(
+    raw: &str,
+    mut rest: &'a str,
+    check_cancel: &mut dyn FnMut() -> Result<()>,
+) -> Result<(Vec<(i32, usize)>, &'a str)> {
     let mut header_bounds: Vec<(i32, usize)> = Vec::new();
     if !rest.starts_with('[') {
         return Ok((header_bounds, rest));
     }
     while rest.starts_with('[') {
-        let Some(close) = rest.find(']') else {
+        let Some(close) = find_char_checked(rest, ']', check_cancel)? else {
             return Err(malformed(raw, "unterminated dimension header"));
         };
         let Some((lb_s, ub_s)) = rest[1..close].split_once(':') else {
             return Err(malformed(raw, "dimension header missing ':'"));
         };
-        let lb: i32 = lb_s
-            .trim()
+        let lb: i32 = trim_checked(lb_s, check_cancel)?
             .parse()
             .map_err(|_| malformed(raw, "invalid lower bound"))?;
-        let ub: i32 = ub_s
-            .trim()
+        let ub: i32 = trim_checked(ub_s, check_cancel)?
             .parse()
             .map_err(|_| malformed(raw, "invalid upper bound"))?;
         if ub < lb {
             return Err(malformed(raw, "upper bound less than lower bound"));
         }
-        let len = usize::try_from(i64::from(ub) - i64::from(lb) + 1)
-            .map_err(|_| malformed(raw, "dimension length overflow"))?;
+        let len_i64 = i64::from(ub) - i64::from(lb) + 1;
+        let len_i32 =
+            i32::try_from(len_i64).map_err(|_| malformed(raw, "dimension length overflow"))?;
+        if !check_dim_bound(len_i32, lb) {
+            return Err(malformed(raw, "dimension lower bound overflow"));
+        }
+        let len = len_i32 as usize;
         header_bounds.push((lb, len));
         if header_bounds.len() > MAX_ARRAY_DIMS {
             return Err(malformed(raw, "exceeds maximum array dimensions"));
         }
-        rest = rest[close + 1..].trim_start();
+        rest = trim_start_checked(&rest[close + 1..], check_cancel)?;
     }
     let Some(after_eq) = rest.strip_prefix('=') else {
         return Err(malformed(raw, "expected '=' after dimension header"));
     };
-    Ok((header_bounds, after_eq.trim_start()))
+    Ok((header_bounds, trim_start_checked(after_eq, check_cancel)?))
 }
 
 fn validate_header_bounds(
@@ -239,7 +312,7 @@ fn validate_header_bounds(
     Ok(header_bounds.into_iter().map(|(lb, _)| lb).collect())
 }
 
-const CANCEL_SCAN_STRIDE: usize = 4096;
+pub(crate) const CANCEL_SCAN_STRIDE: usize = 4096;
 
 struct ArrayParseCtx<'a> {
     src: &'a str,
@@ -768,7 +841,7 @@ pub fn decode_pg_binary_array_val_with_enums(
                 message: format!("invalid binary array dimension {d}"),
             });
         }
-        if lb.checked_add(d - 1).is_none() {
+        if !check_dim_bound(d, lb) {
             return Err(Error::InvalidValue {
                 message: format!("binary array lower bound {lb} overflows with dimension {d}"),
             });

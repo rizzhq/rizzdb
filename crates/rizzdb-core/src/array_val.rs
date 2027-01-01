@@ -103,10 +103,18 @@ impl ArrayVal {
             return Ok(Self::empty(elem));
         }
         let mut total = 1usize;
-        for &d in dims {
+        for (&d, &lb) in dims.iter().zip(lbounds) {
             if d == 0 {
                 return Err(Error::InvalidValue {
                     message: "non-empty array cannot have a zero-length dimension".to_owned(),
+                });
+            }
+            let d_i32 = i32::try_from(d).map_err(|_| Error::InvalidValue {
+                message: "array dimension exceeds i32".to_owned(),
+            })?;
+            if !crate::array::check_dim_bound(d_i32, lb) {
+                return Err(Error::InvalidValue {
+                    message: format!("array lower bound {lb} overflows with dimension {d}"),
                 });
             }
             total = total.checked_mul(d).ok_or_else(|| Error::InvalidValue {
@@ -834,19 +842,24 @@ impl ArrayVal {
     }
 
     /// Cross-type SQL array comparison (`ARRAY[1::int]` vs `ARRAY[1::bigint]`, mixed numeric or
-    /// temporal element types; `docs/internals/sql-and-types.md`, `docs/internals/sql-and-types.md`).
+    /// `Date`/`Timestamp` element types; `docs/internals/sql-and-types.md`).
     ///
     /// Matches PostgreSQL `array_cmp`: row-major element comparison with inner `NULL` sorting
     /// LAST (`NULL > non-NULL`), then `nitems`, `ndim`, `dims[i]`, `lbounds[i]`. Returns
-    /// [`Error::InvalidQuery`] when element types belong to incompatible SQL families.
+    /// [`Error::InvalidQuery`] (`42883`) when element types belong to incompatible SQL families.
     pub fn cmp_mixed(&self, other: &Self) -> Result<Ordering> {
+        self.cmp_mixed_in_tz(other, &crate::TimeZone::UTC)
+    }
+
+    /// Timezone-aware cross-type SQL array comparison (`docs/internals/sql-and-types.md`).
+    pub fn cmp_mixed_in_tz(&self, other: &Self, tz: &crate::TimeZone) -> Result<Ordering> {
         if !self.same_sql_family(other) {
             return Err(Error::InvalidQuery {
                 kind: crate::QueryErrorKind::UndefinedFunction,
                 message: format!(
-                    "comparison of {:?} with {:?}",
-                    DataType::Array(self.elem_type()),
-                    DataType::Array(other.elem_type()),
+                    "operator does not exist: {} = {}",
+                    DataType::Array(self.elem_type()).pg_type_name(),
+                    DataType::Array(other.elem_type()).pg_type_name(),
                 ),
             });
         }
@@ -865,7 +878,7 @@ impl ArrayVal {
                         (Value::Null, Value::Null) => Ordering::Equal,
                         (Value::Null, _) => Ordering::Greater,
                         (_, Value::Null) => Ordering::Less,
-                        _ => a.sql_cmp_mixed(&b)?.unwrap_or(Ordering::Equal),
+                        _ => a.sql_cmp_mixed_in_tz(&b, tz)?.unwrap_or(Ordering::Equal),
                     };
                     if ord != Ordering::Equal {
                         return Ok(ord);
@@ -985,9 +998,7 @@ pub(crate) const fn sql_set_family(tag: u8) -> u8 {
         | ArrayElemType::TAG_FLOAT32
         | ArrayElemType::TAG_FLOAT64
         | ArrayElemType::TAG_DECIMAL => 0xE1,
-        ArrayElemType::TAG_DATE | ArrayElemType::TAG_TIMESTAMP | ArrayElemType::TAG_TIMESTAMPTZ => {
-            0xE2
-        }
+        ArrayElemType::TAG_DATE | ArrayElemType::TAG_TIMESTAMP => 0xE2,
         other => other,
     }
 }
@@ -1182,12 +1193,13 @@ fn encoded_elem_bytes(v: &Value) -> usize {
         Value::Null => 0,
         Value::Bool(_) => 1,
         Value::Int16(_) => 2,
-        Value::Int32(_) | Value::Float32(_) | Value::Date(_) | Value::Enum(_) => 4,
+        Value::Int32(_) | Value::Float32(_) | Value::Date(_) => 4,
         Value::Int64(_)
         | Value::Float64(_)
         | Value::Timestamp(_)
         | Value::Timestamptz(_)
-        | Value::Time(_) => 8,
+        | Value::Time(_)
+        | Value::Enum(_) => 8,
         Value::Uuid(_) | Value::Interval(_) => 16,
         Value::Decimal(_) => 17,
         Value::Text(s) => 4usize.saturating_add(s.len()),
@@ -1361,6 +1373,12 @@ fn validate_array_bytes(bytes: &[u8]) -> Result<()> {
     if bytes.len() < base {
         return Err(bad("truncated enum array type_id header"));
     }
+    if elem_tag == ArrayElemType::TAG_ENUM {
+        let raw_id = u32::from_le_bytes(bytes[4..8].try_into().expect("4B"));
+        if EnumTypeId::try_new(raw_id).is_none() {
+            return Err(bad("enum type id out of range"));
+        }
+    }
     let ndim = bytes[1] as usize;
     if ndim > MAX_ARRAY_DIMS {
         return Err(bad("ndim exceeds MAX_ARRAY_DIMS"));
@@ -1383,10 +1401,17 @@ fn validate_array_bytes(bytes: &[u8]) -> Result<()> {
         let mut total = 1usize;
         for i in 0..ndim {
             let off = base + i * 4;
-            let d = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4B")) as usize;
-            if d == 0 {
+            let d_u32 = u32::from_le_bytes(bytes[off..off + 4].try_into().expect("4B"));
+            let lb_off = base + ndim * 4 + i * 4;
+            let lb = i32::from_le_bytes(bytes[lb_off..lb_off + 4].try_into().expect("4B"));
+            let d_i32 = i32::try_from(d_u32).map_err(|_| bad("dimension exceeds i32"))?;
+            if d_i32 == 0 {
                 return Err(bad("zero dimension length"));
             }
+            if !crate::array::check_dim_bound(d_i32, lb) {
+                return Err(bad("dimension lower bound overflow"));
+            }
+            let d = d_u32 as usize;
             total = total.checked_mul(d).ok_or_else(|| bad("dims overflow"))?;
             // Each element requires at least 1 bit in the bitmap or 1 byte in the payload.
             if total > bytes.len().saturating_mul(8) {
@@ -1869,5 +1894,159 @@ mod tests {
             matches!(cancel_err, Error::QueryCancelled { .. }),
             "{cancel_err:?}"
         );
+    }
+
+    #[test]
+    fn enum_type_id_bounds_reject_oid_overflow_across_constructors_and_array_bytes() {
+        assert!(EnumTypeId::try_new(0).is_some());
+        assert!(EnumTypeId::try_new(EnumTypeId::MAX_RAW).is_some());
+        assert_eq!(
+            EnumTypeId::new(EnumTypeId::MAX_RAW).checked_pg_oid(),
+            Some(i32::MAX - 1)
+        );
+        assert_eq!(
+            EnumTypeId::new(EnumTypeId::MAX_RAW).checked_pg_array_oid(),
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            DataType::from_pg_oid(i32::MAX - 1),
+            Some(DataType::Enum(EnumTypeId::new(EnumTypeId::MAX_RAW)))
+        );
+        assert_eq!(
+            DataType::from_pg_oid(i32::MAX),
+            Some(DataType::Array(ArrayElemType::Enum(EnumTypeId::new(
+                EnumTypeId::MAX_RAW
+            ))))
+        );
+        for bad in [EnumTypeId::MAX_RAW + 1, 0x4000_0000, 0xFFFE_7968, u32::MAX] {
+            assert_eq!(EnumTypeId::try_new(bad), None);
+            let mut raw = [ArrayElemType::TAG_ENUM, 0, 0, 0, 0, 0, 0, 0];
+            raw[4..8].copy_from_slice(&bad.to_le_bytes());
+            assert!(
+                ArrayVal::from_bytes(Arc::from(raw.as_slice())).is_err(),
+                "ArrayVal::from_bytes must reject out-of-range EnumTypeId {bad:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_val_unifies_dim_bounds_enum_width_tz_cmp_and_whitespace_cancel() {
+        use crate::semantics::BinaryTypeCoercer;
+        use crate::types::{Date, TimestampMicros};
+
+        // 1. Unified dim bound: lb = i32::MAX, dim = 1 overflows lb + dim (`dim_upper` invariant).
+        assert!(
+            ArrayVal::from_values(ArrayElemType::Int32, &[1], &[i32::MAX], &[Value::Int32(1)])
+                .is_err()
+        );
+        assert!(crate::array::parse_pg_array("[2147483647:2147483647]={1}").is_err());
+
+        // Craft binary PG wire payload with ndim=1, has_null=0, elem_oid=23, dim=1, lb=i32::MAX, elem=1.
+        let mut pg_bin = Vec::new();
+        pg_bin.extend_from_slice(&1i32.to_be_bytes());
+        pg_bin.extend_from_slice(&0i32.to_be_bytes());
+        pg_bin.extend_from_slice(&23i32.to_be_bytes());
+        pg_bin.extend_from_slice(&1i32.to_be_bytes());
+        pg_bin.extend_from_slice(&i32::MAX.to_be_bytes());
+        pg_bin.extend_from_slice(&4i32.to_be_bytes());
+        pg_bin.extend_from_slice(&1i32.to_be_bytes());
+        assert!(
+            crate::array::decode_pg_binary_array_val_with_enums(&pg_bin, None, &|_| None).is_err()
+        );
+
+        // Craft raw ArrayVal bytes with dim=1, lb=i32::MAX, elem=1i32.
+        let mut raw_bytes = vec![ArrayElemType::TAG_INT32, 1, 0, 0];
+        raw_bytes.extend_from_slice(&1u32.to_le_bytes());
+        raw_bytes.extend_from_slice(&i32::MAX.to_le_bytes());
+        raw_bytes.extend_from_slice(&1i32.to_le_bytes());
+        assert!(ArrayVal::from_bytes(Arc::from(raw_bytes)).is_err());
+
+        // 2. encoded_elem_bytes(Value::Enum) matches 8-byte i64 sort_order wire width.
+        assert_eq!(
+            encoded_elem_bytes(&Value::enum_val(EnumTypeId::new(1), 1000)),
+            8
+        );
+
+        // 3. Array(Timestamptz) vs Array(Date | Timestamp) rejected with 42883; Date vs Timestamp stays valid.
+        let d_arr = ArrayVal::from_1d(
+            ArrayElemType::Date,
+            &[Value::Date(Date::from_ymd(2025, 1, 1).unwrap())],
+        )
+        .unwrap();
+        let ts_arr = ArrayVal::from_1d(
+            ArrayElemType::Timestamp,
+            &[Value::Timestamp(
+                Date::from_ymd(2025, 1, 1).unwrap().to_timestamp_micros(),
+            )],
+        )
+        .unwrap();
+        let tz_arr = ArrayVal::from_1d(
+            ArrayElemType::Timestamptz,
+            &[Value::Timestamptz(
+                TimestampMicros::from_micros(
+                    Date::from_ymd(2025, 1, 1)
+                        .unwrap()
+                        .to_timestamp_micros()
+                        .micros(),
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            d_arr
+                .cmp_mixed_in_tz(&ts_arr, &crate::TimeZone::UTC)
+                .unwrap(),
+            Ordering::Equal
+        );
+        let err = d_arr
+            .cmp_mixed_in_tz(&tz_arr, &crate::TimeZone::UTC)
+            .unwrap_err();
+        assert_eq!(err.sqlstate(), "42883");
+        assert!(
+            !err.to_string().contains("Array("),
+            "error should format SQL type names, got: {err}"
+        );
+        assert_eq!(
+            BinaryTypeCoercer::comparison_type(
+                DataType::Array(ArrayElemType::Date),
+                DataType::Array(ArrayElemType::Timestamptz)
+            ),
+            None
+        );
+        assert_eq!(
+            BinaryTypeCoercer::comparison_type(
+                DataType::Array(ArrayElemType::Timestamp),
+                DataType::Array(ArrayElemType::Timestamptz)
+            ),
+            None
+        );
+        assert_eq!(
+            BinaryTypeCoercer::comparison_type(
+                DataType::Array(ArrayElemType::Date),
+                DataType::Array(ArrayElemType::Timestamp)
+            ),
+            Some(DataType::Array(ArrayElemType::Timestamp))
+        );
+
+        // 4. Cooperative cancel polling during large leading whitespace in parse_pg_array_with_hooks.
+        let mut padded = " ".repeat(crate::array::CANCEL_SCAN_STRIDE * 3);
+        padded.push_str("{1,2}");
+        let mut polls = 0usize;
+        let err = crate::array::parse_pg_array_with_hooks(
+            &padded,
+            &mut || {
+                polls += 1;
+                if polls >= 2 {
+                    Err(Error::cancelled(crate::CancelKind::UserRequest))
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::QueryCancelled { .. }), "{err:?}");
+        assert_eq!(polls, 2);
     }
 }

@@ -83,19 +83,26 @@ wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/01
   `TAG_ENUM = 17` by 4B LE `EnumTypeId`, then `ndim` LE `u32` dims, `ndim` LE `i32` lower bounds,
   optional `ceil(nitems / 8)` LSB-first validity bitmap, and row-major non-null payloads (`1+16`B
   `(scale, i128)` `Decimal`, 8B `Enum`/`Time`, 16B `Interval`, `u32 len + bytes` variable types).
-  Out-of-row `.blb` uses `BlobKind::Array = 4` (`TAG_BLOB_ARRAY = 20`). Comparison matches PG
-  `array_cmp`: row-major element-wise with inner `NULL` **LAST** (`NULL > non-NULL`), mixed-scale
-  `NUMERIC[]` via `Decimal::cmp_mixed`/`canonical_key()`, then `nitems`, `ndim`, `dims`, `lbounds`.
-  [`key.rs`](../../crates/rizzdb-core/src/key.rs) encodes non-JSON arrays prefix-freely: `0x01` + self-delimiting element or `0x02` (null),
-  `0x00` terminator, `ndim`, BE `dims`, sign-flipped BE `lbounds` (`!b` for `DESC`). `parse_pg_array`
-  strictly requires `{...}` (whitespace parsing is confined to 1D 0-based `int2vector` OID `22` /
-  `oidvector` OID `30`).
+  Out-of-row `.blb` uses `BlobKind::Array = 4` (`TAG_BLOB_ARRAY = 20`). Every constructor and
+  decoder enforces `dim > 0 && lb.checked_add(dim).is_some()` (matching `ArrayVal::dim_upper` and
+  PG `ArrayCheckBoundsSafe`), and text array parsing polls cancellation every `CANCEL_SCAN_STRIDE`
+  characters during whitespace trimming and dimension-header scanning. Comparison matches PG
+  `array_cmp`: row-major element-wise via `ArrayVal::cmp_mixed_in_tz` with inner `NULL` **LAST**
+  (`NULL > non-NULL`), mixed-scale `NUMERIC[]` via `Decimal::cmp_mixed`/`canonical_key()`, then
+  `nitems`, `ndim`, `dims`, `lbounds`; `Array(Timestamptz)` is isolated from `Array(Date|Timestamp)`
+  (`42883`). [`key.rs`](../../crates/rizzdb-core/src/key.rs) encodes non-JSON arrays prefix-freely:
+  `0x01` + self-delimiting element or `0x02` (null), `0x00` terminator, `ndim`, BE `dims`,
+  sign-flipped BE `lbounds` (`!b` for `DESC`). `parse_pg_array` strictly requires `{...}`
+  (whitespace parsing is confined to 1D 0-based `int2vector` OID `22` / `oidvector` OID `30`).
 - **User-defined `ENUM` types (`EnumDef`, `EnumTypeId`):** Monotonic IDs from `0`, never recycled
-  (`CatalogLifecycle::enum_dropped`). Initial labels `0..k` get `(i + 1) * ENUM_SORT_STEP`
+  (`CatalogLifecycle::enum_dropped`). `EnumTypeId::MAX_RAW` (`((i32::MAX - ENUM_OID_BASE - 1) / 2)`)
+  bounds raw IDs via `EnumTypeId::try_new` at every untrusted boundary (WAL/catalog codec,
+  `ArrayVal::from_bytes`, `DataType::from_pg_oid`, DDL allocation, and `ENUM_*` functions), keeping
+  `ENUM_OID_BASE = 200_000` scalar (`+ id * 2`) and array (`+ id * 2 + 1`) OIDs bijective and
+  overflow-free inside `200_000..=i32::MAX`. Initial labels `0..k` get `(i + 1) * ENUM_SORT_STEP`
   (`1 << 40`); `ALTER TYPE ... ADD VALUE` appends (`+ STEP`), prepends (`- STEP`), or bisects
   `lo + (hi - lo) / 2` (40 bisections/gap; fails with `InvalidValue` if `hi - lo <= 1`). `ADD VALUE`
-  and `RENAME VALUE` are $O(1)$ metadata-only updates (zero table/index rewrites).
-  `ENUM_OID_BASE = 200_000` maps scalar `id` to `200_000 + id * 2` and array to `+ 1`. `Resources::enum_def`
+  and `RENAME VALUE` are $O(1)$ metadata-only updates (zero table/index rewrites). `Resources::enum_def`
   (`EnumOverlayResources` on active `Txn::statement()`, `SnapshotEvalResources` required by
   `CompiledTableConstraints` across `COPY FROM STDIN` and `Database::bulk_load`, and `EnumSnapshot`
   for portals/`COPY`) threads transaction-visible label lookup into fail-closed formatting
@@ -218,7 +225,13 @@ exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `expl
   rewrites `SELECT`/`HAVING`/`ORDER BY` expressions onto depth-0 slots `[groups..., aggs...]`.
 - **3-tier `TypeCoercer` & canonical semantics ([`coercion.rs`](../../crates/rizzdb-sql/src/coercion.rs), [`rizzdb-core/src/semantics.rs`](../../crates/rizzdb-core/src/semantics.rs)):**
   Implements PostgreSQL's `CoercionContext::{Implicit, Assignment, Explicit}`, `BinaryTypeCoercer`,
-  `select_common_type_opt`, `CastTarget`/`CastRegistry`, and `SqlSetKey` (`sql_set_eq`/`sql_set_hash`).
+  `select_common_type_opt`, single-authority `lookup_scalar_cast` (`CastDescriptor` / `ScalarCastPath`),
+  `CastTarget`/`CastRegistry`, and `SqlSetKey` (`sql_set_eq`/`sql_set_hash`).
+  - Both static `DataType::can_coerce` / `DataType::can_cast_to` (recursing structurally on
+    `CastTarget` without stripping `ColumnTypeBound` on arrays) and runtime `CastRegistry` derive
+    from `lookup_scalar_cast`. Unsupported explicit casts fail with `QueryErrorKind::CannotCoerce`
+    (`42846`) and SQL type names (even on empty tables/arrays); invalid JSON scalar kinds at runtime
+    fail with `Error::InvalidParameterValue` (`22023`).
   - Untyped `'...'` (`unknown`) literals parse at bind time via `DataType::parse_untyped_cmp_literal`
     (preserving natural `Decimal` scale without rounding; failing at bind time with `22P02`/`22003`
     even in short-circuited branches; deferred to runtime `Cast` for `TIMESTAMPTZ`).

@@ -256,7 +256,7 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             && !DataType::can_cast_to(from, &target)
         {
             return Err(Error::query_error(
-                rizzdb_core::QueryErrorKind::DatatypeMismatch,
+                rizzdb_core::QueryErrorKind::CannotCoerce,
                 format!(
                     "cannot cast type {} to {}",
                     from.pg_type_name(),

@@ -222,9 +222,10 @@ pub use schema::{
     validate_comment_text,
 };
 pub use semantics::{
-    BinaryTypeCoercer, CastContext, CastRegistry, CastTarget, DEFAULT_MAX_CAST_STRING_BYTES,
-    SqlSetKey, f64_rounding_i64_range, format_pg_array_element, i64_rounds_to_f64,
-    parse_pg_array_elements, select_common_type, select_common_type_opt,
+    BinaryTypeCoercer, CastContext, CastDescriptor, CastRegistry, CastTarget,
+    DEFAULT_MAX_CAST_STRING_BYTES, ScalarCastPath, SqlSetKey, f64_rounding_i64_range,
+    format_pg_array_element, i64_rounds_to_f64, lookup_scalar_cast, parse_pg_array_elements,
+    select_common_type, select_common_type_opt,
 };
 pub use sql_ident::{
     is_reserved_column_alias, is_reserved_sql_ident, is_reserved_table_alias,

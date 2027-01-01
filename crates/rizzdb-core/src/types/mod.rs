@@ -36,6 +36,8 @@ pub use avg::AvgAcc;
 #[cfg(kani)]
 pub(crate) use avg::cmp_i64_f64;
 pub use interval_time::{Interval, IntervalFields, TimeMicros, make_date};
+pub(crate) use pg_wire::cast_json_to_decimal;
+pub use pg_wire::{CastDescriptor, ScalarCastPath, lookup_scalar_cast};
 pub use temporal::{
     canonicalize_uuid, format_pg_f32, format_pg_f64, format_uuid_bytes, i128_to_uuid,
     parse_uuid_bytes, uuid_to_i128,
@@ -613,6 +615,20 @@ pub enum CoercionContext {
     Assignment,
     /// Explicit `CAST(x AS T)` / `x::T`.
     Explicit,
+}
+
+impl CoercionContext {
+    /// Returns whether a coercion permitted at `required` context is allowed in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn allows(self, required: Self) -> bool {
+        matches!(
+            (self, required),
+            (Self::Implicit, Self::Implicit)
+                | (Self::Assignment, Self::Implicit | Self::Assignment)
+                | (Self::Explicit, _)
+        )
+    }
 }
 
 /// Outcome of rewriting a column comparison `col <op> val` into the column's own [`DataType`]

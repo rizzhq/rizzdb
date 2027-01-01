@@ -446,7 +446,8 @@ fn put_enum_def(w: &mut Writer, def: &rizzdb_core::EnumDef) {
 }
 
 fn get_enum_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::EnumDef> {
-    let id = rizzdb_core::EnumTypeId::new(r.u32()?);
+    let id = rizzdb_core::EnumTypeId::try_new(r.u32()?)
+        .ok_or(CodecError::Corrupt("enum type id out of range"))?;
     let name = r.str()?;
     let n_labels = r.count(12)?;
     let mut labels = Vec::with_capacity(n_labels);
@@ -795,7 +796,8 @@ pub(super) fn get_single_catalog_change(
                                 kind_version,
                             )?;
                             deps.push(rizzdb_core::ViewDep::Enum {
-                                id: rizzdb_core::EnumTypeId::new(r.u32()?),
+                                id: rizzdb_core::EnumTypeId::try_new(r.u32()?)
+                                    .ok_or(CodecError::Corrupt("enum type id out of range"))?,
                             });
                         }
                         other => {
@@ -1027,7 +1029,8 @@ pub(super) fn get_single_catalog_change(
         }
         35 => {
             require_cat_ver("DropEnum", CATALOG_KIND_VERSION_13, kind_version)?;
-            let id = rizzdb_core::EnumTypeId::new(r.u32()?);
+            let id = rizzdb_core::EnumTypeId::try_new(r.u32()?)
+                .ok_or(CodecError::Corrupt("enum type id out of range"))?;
             let name = r.str()?;
             Ok(CatalogChange::DropEnum { id, name })
         }

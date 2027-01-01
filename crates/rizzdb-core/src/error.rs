@@ -826,8 +826,10 @@ pub enum QueryErrorKind {
     GroupingError,
     /// Undefined function or operator for the given argument types (SQLSTATE `42883`).
     UndefinedFunction,
-    /// Datatype mismatch in an expression, cast, predicate, or clause (SQLSTATE `42804`).
+    /// Datatype mismatch in an expression, predicate, or clause (SQLSTATE `42804`).
     DatatypeMismatch,
+    /// Explicit cast between incompatible types is not supported (SQLSTATE `42846`).
+    CannotCoerce,
     /// Prepared statement name already exists (SQLSTATE `42P05`).
     DuplicatePreparedStatement,
     /// Cursor or portal name already exists (SQLSTATE `42P03`).
@@ -876,6 +878,7 @@ impl QueryErrorKind {
             Self::GroupingError => "42803",
             Self::UndefinedFunction => "42883",
             Self::DatatypeMismatch => "42804",
+            Self::CannotCoerce => "42846",
             Self::DuplicatePreparedStatement => "42P05",
             Self::DuplicateCursor => "42P03",
             Self::ProtocolViolation => "08P01",
