@@ -508,24 +508,114 @@ pub enum SchemaChange {
     },
 }
 
+/// Complete MVCC conflict and physical-shape contract for one [`SchemaChange`] variant
+/// (exhaustive — zero `_ =>` wildcards).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchemaConflictContract {
+    /// Whether this change alters the table's physical column layout (row slot count/offsets;
+    /// used by row decoders, WAL replay, and `ADR-0020` puts-only `shape_version` checks).
+    pub changes_physical_shape: bool,
+    /// Whether concurrent DML transactions writing to the altered table (including `DELETE`s)
+    /// whose snapshot predates this change must abort with `SchemaChanged`.
+    pub fences_concurrent_dml_on_table: bool,
+    /// Optional referenced FK parent table whose concurrent DML transactions (including `DELETE`s)
+    /// with snapshots predating this change must abort with `SchemaChanged`.
+    pub fences_concurrent_dml_on_fk_parent: Option<TableId>,
+    /// Whether committing this change requires the altered table to have had no concurrent DML
+    /// mutation or bulk load after `read_ts` (FCW `WriteConflict`).
+    pub requires_table_unmutated_since_read_ts: bool,
+    /// Optional referenced FK parent table that must have had no concurrent DML mutation or bulk
+    /// load after `read_ts` when committing this change (FCW `WriteConflict`).
+    pub requires_fk_parent_unmutated: Option<TableId>,
+    /// Whether this change validates a `NOT VALID` constraint by name (`ValidateConstraint`), so
+    /// the caller must also inspect the named constraint on the table and include any referenced
+    /// FK parent table in both DML fences and unmutated-table FCW checks.
+    pub validates_constraint_by_name: bool,
+}
+
 impl SchemaChange {
-    /// Whether the change alters the table's shape (`ADD` or `DROP`; a rename or metadata-only
-    /// constraint/default change does not, ADR-0020).
-    pub fn changes_shape(&self) -> bool {
-        !matches!(
-            self,
+    /// Returns the exhaustive MVCC conflict and physical-shape contract for `self` applied to
+    /// `table` (zero `_ =>` wildcards: adding a new [`SchemaChange`] variant requires explicitly
+    /// classifying its conflict semantics here).
+    #[must_use]
+    pub fn conflict_contract(&self, table: TableId) -> SchemaConflictContract {
+        match self {
+            SchemaChange::AddColumn { column, default }
+            | SchemaChange::AddColumnBounded {
+                column, default, ..
+            } => SchemaConflictContract {
+                changes_physical_shape: true,
+                requires_table_unmutated_since_read_ts: !column.nullable && *default == Value::Null,
+                ..SchemaConflictContract::default()
+            },
+            SchemaChange::DropColumn { .. } => SchemaConflictContract {
+                changes_physical_shape: true,
+                ..SchemaConflictContract::default()
+            },
+            SchemaChange::AddCheck { check } => SchemaConflictContract {
+                fences_concurrent_dml_on_table: true,
+                requires_table_unmutated_since_read_ts: check.validated,
+                ..SchemaConflictContract::default()
+            },
+            SchemaChange::AddForeignKey { fk } => {
+                let external_parent = (fk.parent_table
+                    != ForeignKeyConstraint::SELF_TABLE_SENTINEL
+                    && fk.parent_table != table)
+                    .then_some(fk.parent_table);
+                SchemaConflictContract {
+                    fences_concurrent_dml_on_table: true,
+                    fences_concurrent_dml_on_fk_parent: external_parent,
+                    requires_table_unmutated_since_read_ts: fk.validated,
+                    requires_fk_parent_unmutated: fk.validated.then_some(external_parent).flatten(),
+                    ..SchemaConflictContract::default()
+                }
+            }
+            SchemaChange::ValidateConstraint { .. } => SchemaConflictContract {
+                fences_concurrent_dml_on_table: true,
+                requires_table_unmutated_since_read_ts: true,
+                validates_constraint_by_name: true,
+                ..SchemaConflictContract::default()
+            },
             SchemaChange::RenameColumn { .. }
-                | SchemaChange::DropForeignKeysReferencing { .. }
-                | SchemaChange::DropColumnDefault { .. }
-                | SchemaChange::RenameTable { .. }
-                | SchemaChange::SetColumnDefault { .. }
-                | SchemaChange::AddCheck { .. }
-                | SchemaChange::AddForeignKey { .. }
-                | SchemaChange::DropCheck { .. }
-                | SchemaChange::DropForeignKey { .. }
-                | SchemaChange::RenameConstraint { .. }
-                | SchemaChange::ValidateConstraint { .. }
-        )
+            | SchemaChange::DropForeignKeysReferencing { .. }
+            | SchemaChange::DropColumnDefault { .. }
+            | SchemaChange::RenameTable { .. }
+            | SchemaChange::SetColumnDefault { .. }
+            | SchemaChange::DropCheck { .. }
+            | SchemaChange::DropForeignKey { .. }
+            | SchemaChange::RenameConstraint { .. } => SchemaConflictContract::default(),
+        }
+    }
+
+    /// Whether the change alters the table's physical shape (`ADD` or `DROP COLUMN`; ADR-0020).
+    #[must_use]
+    pub fn changes_shape(&self) -> bool {
+        self.conflict_contract(TableId::ZERO).changes_physical_shape
+    }
+
+    /// Remaps any staged [`TableId`] embedded in `self` to its dense committed ID.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+        match self {
+            SchemaChange::DropForeignKeysReferencing { parent_table } => {
+                *parent_table = parent_table.remap_staged(base_table_count)?;
+            }
+            SchemaChange::AddForeignKey { fk } => {
+                fk.parent_table = fk.parent_table.remap_staged(base_table_count)?;
+            }
+            SchemaChange::AddColumn { .. }
+            | SchemaChange::AddColumnBounded { .. }
+            | SchemaChange::RenameColumn { .. }
+            | SchemaChange::DropColumn { .. }
+            | SchemaChange::DropColumnDefault { .. }
+            | SchemaChange::RenameTable { .. }
+            | SchemaChange::SetColumnDefault { .. }
+            | SchemaChange::AddCheck { .. }
+            | SchemaChange::DropCheck { .. }
+            | SchemaChange::DropForeignKey { .. }
+            | SchemaChange::RenameConstraint { .. }
+            | SchemaChange::ValidateConstraint { .. } => {}
+        }
+        Some(())
     }
 }
 
@@ -552,6 +642,19 @@ impl TableStorage {
 }
 
 impl TableDef {
+    /// Remaps any staged [`TableId`] or [`IndexId`] inside `self` (its own ID,
+    /// `primary_key_index`, and foreign-key `parent_table` references) to dense committed IDs.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        self.id = self.id.remap_staged(base_table_count)?;
+        if let Some(pk) = &mut self.primary_key_index {
+            *pk = pk.remap_staged(base_index_count)?;
+        }
+        for fk in &mut self.constraints.foreign_keys {
+            fk.parent_table = fk.parent_table.remap_staged(base_table_count)?;
+        }
+        Some(())
+    }
+
     /// Whether slot `c` is dropped.
     pub fn is_dropped(&self, c: ColumnId) -> bool {
         self.evolution.dropped.contains_key(&c)

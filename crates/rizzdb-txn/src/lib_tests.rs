@@ -92,7 +92,11 @@ fn an_authority_read_in_the_commit_section_panics() {
         maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
-    let authority = e.table(TableId::ZERO).unwrap().reader.clone();
+    let authority = e
+        .table(crate::catalog::CommittedTableId::ZERO)
+        .unwrap()
+        .reader
+        .clone();
     let _section = e.commit_section().unwrap();
     let _ = authority.index_probe(
         e.visible_ts(),
@@ -110,7 +114,11 @@ fn the_commit_section_flag_ends_with_its_guard() {
         maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
-    let authority = e.table(TableId::ZERO).unwrap().reader.clone();
+    let authority = e
+        .table(crate::catalog::CommittedTableId::ZERO)
+        .unwrap()
+        .reader
+        .clone();
     {
         let _section = e.commit_section().unwrap();
         let _check = rizzdb_sync::locks::enter_cross_check();
@@ -373,7 +381,11 @@ fn dirty_tracking_follows_mutations_and_installs() {
         maintenance: crate::Maintenance::Manual,
         ..EngineConfig::default()
     });
-    let a = e.table(TableId::ZERO).unwrap().durable.clone();
+    let a = e
+        .table(crate::catalog::CommittedTableId::ZERO)
+        .unwrap()
+        .durable
+        .clone();
     assert_eq!(a.component(), None);
     assert!(a.needs_write());
     e.checkpoint().unwrap();

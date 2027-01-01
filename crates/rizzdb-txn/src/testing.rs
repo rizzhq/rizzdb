@@ -1419,7 +1419,11 @@ mod tests {
             &[Value::Int64(7)],
         )
         .unwrap();
-        let reader = e.table(t).unwrap().reader.clone();
+        let reader = e
+            .table(crate::catalog::CommittedTableId::assert_committed(t))
+            .unwrap()
+            .reader
+            .clone();
         let ts = e.visible_ts();
         assert_eq!(reader.index_probe(ts, i, &prefix).unwrap(), Some(id));
         faults.fail_reads(true);

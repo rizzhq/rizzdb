@@ -126,11 +126,61 @@ pub(crate) struct CommentEntry {
     pub comment: Option<Arc<str>>,
 }
 
+/// Capability token proving that a [`TableId`] refers to a committed engine table
+/// (never a transaction-private staged `TableId` carrying [`TableId::STAGED_ID_BIT`]).
+///
+/// Global engine structures (`EngineInner::table`, `RowLockTable`, `ConflictTable`) accept
+/// `CommittedTableId` so uncommitted speculative DDL tables cannot alias committed tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CommittedTableId(TableId);
+
+impl CommittedTableId {
+    /// Committed table 0 (convenience constant for tests).
+    #[cfg(test)]
+    pub(crate) const ZERO: Self = Self(TableId::ZERO);
+
+    /// Wraps `id` if it belongs to the committed table namespace (neither staged nor
+    /// [`rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL`]).
+    #[inline]
+    pub(crate) const fn try_new(id: TableId) -> Option<Self> {
+        if id.is_staged()
+            || id.get() == rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL.get()
+        {
+            None
+        } else {
+            Some(Self(id))
+        }
+    }
+
+    /// Asserts that `id` is a committed table ID and wraps it.
+    #[inline]
+    pub(crate) fn assert_committed(id: TableId) -> Self {
+        Self::try_new(id).expect("staged TableId escaped into committed engine structure")
+    }
+
+    /// Unwraps the underlying committed [`TableId`].
+    #[inline]
+    pub(crate) const fn raw(self) -> TableId {
+        self.0
+    }
+}
+
+/// One DML constraint/FK fence installed on a table at `version` (`ADR-0017`, `ADR-0060`).
+///
+/// Concurrent DML transactions (including `DELETE`s) whose snapshot catalog version predates
+/// `version` must abort with `Error::SchemaChanged`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DmlFenceEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub table: TableId,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `indexes`, `views`,
-    /// `schemas`, `sequences`, `enums`, `comments`, and `lifecycle`).
+    /// `schemas`, `sequences`, `enums`, `comments`, `dml_fences`, and `lifecycle`).
     pub tables: Vec<CatalogEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
@@ -144,6 +194,8 @@ pub(crate) struct Catalog {
     pub enums: Vec<EnumEntry>,
     /// Object comments (`COMMENT ON`), ascending catalog version (`docs/internals/mvcc-and-transactions.md`).
     pub comments: Vec<CommentEntry>,
+    /// Constraint/FK DML fences installed on tables, ascending catalog version (`ADR-0017`).
+    pub dml_fences: Vec<DmlFenceEntry>,
     /// Readiness, failures and drops, ascending catalog version.
     pub lifecycle: Vec<LifecycleEntry>,
 }
@@ -419,6 +471,92 @@ impl Catalog {
     /// Records a readiness, failure or drop.
     pub fn add_lifecycle(&mut self, entry: LifecycleEntry) {
         self.lifecycle.push(entry);
+    }
+
+    /// Records a DML constraint/FK fence on `entry.table` at `entry.version` (`ADR-0017`).
+    pub fn add_dml_fence(&mut self, entry: DmlFenceEntry) {
+        self.dml_fences.push(entry);
+    }
+
+    /// Highest catalog version `<= up_to` at which a constraint/FK DML fence was installed on
+    /// `table` (`CatalogVersion::ZERO` when none exists).
+    pub fn table_dml_fence_version(&self, up_to: CatalogVersion, table: TableId) -> CatalogVersion {
+        let end = self.dml_fences.partition_point(|e| e.version <= up_to);
+        self.dml_fences[..end]
+            .iter()
+            .rev()
+            .find(|e| e.table == table)
+            .map_or(CatalogVersion::ZERO, |e| e.version)
+    }
+
+    /// Remaps every staged [`TableId`] and [`IndexId`] stored inside `self` to its dense committed
+    /// ID at the start of `commit_with_ddl` (`ADR-0060`).
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        for entry in &mut self.tables {
+            if entry.def.id.is_staged()
+                || entry.def.primary_key_index.is_some_and(IndexId::is_staged)
+                || entry
+                    .def
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.parent_table.is_staged())
+            {
+                let mut def = (*entry.def).clone();
+                def.remap_staged_ids(base_table_count, base_index_count)?;
+                entry.def = Arc::new(def);
+            }
+        }
+        for entry in &mut self.indexes {
+            entry
+                .def
+                .remap_staged_ids(base_table_count, base_index_count)?;
+        }
+        for entry in &mut self.views {
+            if let Some(def) = &mut entry.def
+                && def.deps.iter().any(|dep| {
+                    matches!(
+                        dep,
+                        rizzdb_core::ViewDep::Table { table_id, .. } if table_id.is_staged()
+                    )
+                })
+            {
+                let mut cloned = (**def).clone();
+                cloned.remap_staged_ids(base_table_count)?;
+                *def = Arc::new(cloned);
+            }
+        }
+        for entry in &mut self.sequences {
+            if let Some(def) = &mut entry.def
+                && def.owned_by_id.is_some_and(|(t, _)| t.is_staged())
+            {
+                let mut cloned = (**def).clone();
+                cloned.remap_staged_ids(base_table_count)?;
+                *def = Arc::new(cloned);
+            }
+        }
+        for entry in &mut self.comments {
+            entry
+                .target
+                .remap_staged_ids(base_table_count, base_index_count)?;
+        }
+        for entry in &mut self.dml_fences {
+            entry.table = entry.table.remap_staged(base_table_count)?;
+        }
+        for entry in &mut self.lifecycle {
+            match &mut entry.change {
+                Lifecycle::IndexReady(idx)
+                | Lifecycle::IndexFailed(idx, _)
+                | Lifecycle::DropIndex(idx) => {
+                    *idx = idx.remap_staged(base_index_count)?;
+                }
+                Lifecycle::DropTable(t) => {
+                    *t = t.remap_staged(base_table_count)?;
+                }
+                Lifecycle::DropEnum(_) => {}
+            }
+        }
+        Some(())
     }
 
     /// Whether `change` happened at or below `version`.

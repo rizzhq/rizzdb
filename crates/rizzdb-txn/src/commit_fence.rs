@@ -239,7 +239,10 @@ impl<'a> ExclusiveCommitFence<'a> {
             section
                 .durable
                 .advance_for_bulk_load(table, load_ts, row_count, sys_next_txn_id);
-        section.conflicts.record_bulk_load(table, load_ts);
+        section.conflicts.record_bulk_load(
+            crate::catalog::CommittedTableId::assert_committed(table),
+            load_ts,
+        );
         self.engine
             .lsm_env
             .counters

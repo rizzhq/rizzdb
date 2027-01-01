@@ -531,7 +531,7 @@ impl<'e> Txn<'e> {
     ) -> Result<TableDef> {
         self.writable()?;
         self.enter()?;
-        let next_def =
+        let (next_def, validated_fk_parents) =
             {
                 let store = self.catalog_view();
                 let ver = self.effective_catalog_version();
@@ -585,8 +585,26 @@ impl<'e> Txn<'e> {
                         }
                     }
                 }
+                let validated_fk_parents: Vec<TableId> =
+                    if let SchemaChange::ValidateConstraint { name } = &change {
+                        current
+                            .constraints
+                            .foreign_keys
+                            .iter()
+                            .filter(|fk| {
+                                current.effective_fk_name(fk) == *name
+                                    && fk.parent_table != table
+                                    && fk.parent_table
+                                        != rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL
+                            })
+                            .map(|fk| fk.parent_table)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let next_ver = ver.next();
-                current.evolve(&change, self.snapshot.read_ts, next_ver.get())?
+                let next_def = current.evolve(&change, self.snapshot.read_ts, next_ver.get())?;
+                (next_def, validated_fk_parents)
             };
 
         let record_undo = !self.state.savepoints.is_empty();
@@ -606,6 +624,7 @@ impl<'e> Txn<'e> {
             version: next_ver,
             def: std::sync::Arc::new(next_def.clone()),
         });
+        s.validated_fk_parents.extend(validated_fk_parents);
         s.ops.push(CatalogChange::AlterTable { table, change });
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
@@ -990,39 +1009,21 @@ impl<'e> Txn<'e> {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
             let old_def = store.catalog.table_def(ver, old_tid)?.clone();
-            let mut next_tid = self.state.staged_ddl.as_deref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .tables
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0)
-                },
-                |s| s.next_table_id,
-            );
+            let mut next_tid = self.next_staged_table_id();
             let new_table_id = TableId::new(next_tid);
+            if !new_table_id.is_staged() {
+                return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many staged tables".to_owned(),
+                });
+            }
             next_tid = next_tid
                 .checked_add(1)
                 .ok_or_else(|| Error::InvalidSchema {
                     kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
                     message: "table id overflow".to_owned(),
                 })?;
-            let mut next_idx = self.state.staged_ddl.as_deref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .indexes
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0) as usize
-                },
-                |s| s.next_index_id as usize,
-            );
+            let mut next_idx = self.next_staged_index_id() as usize;
 
             let old_idx_ids = store.catalog.live_indexes_of(ver, old_tid);
             let old_idx_defs: Vec<IndexDef> = old_idx_ids

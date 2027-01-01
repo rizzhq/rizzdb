@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 
 use rizzdb_core::{IndexId, Key, RowId, TableId, Timestamp};
 
+use crate::catalog::CommittedTableId;
+
 /// Items a commit prunes at least per call (ADR-0019); a commit that records more prunes up to
 /// twice what it records ([`ConflictTable::prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
@@ -27,14 +29,15 @@ pub(crate) enum KeySpace {
 /// One recorded change, kept in `by_ts` for pruning.
 #[derive(Debug)]
 enum Entry {
-    Row(TableId, RowId),
-    Key((TableId, KeySpace), Key),
+    Row(CommittedTableId, RowId),
+    Key((CommittedTableId, KeySpace), Key),
     /// Table-level conflict horizon installed by a direct-run `bulk_load` (docs/internals/storage-and-wal.md).
-    BulkLoad(TableId),
+    BulkLoad(CommittedTableId),
 }
 
-/// Maximum exact FK `key_refs` retained per `(TableId, IndexId)` in one `ChunkedCommitConflict`
-/// before promoting that parent index to conservative index-level tracking (`ref_indexes`).
+/// Maximum exact FK `key_refs` retained per `(CommittedTableId, IndexId)` in one
+/// `ChunkedCommitConflict` before promoting that parent index to conservative index-level
+/// tracking (`ref_indexes`).
 const MAX_CHUNKED_KEY_REFS_PER_INDEX: usize = 4_096;
 
 /// Compact conflict summary recorded for one chunked transaction (`ADR-0081`).
@@ -42,19 +45,19 @@ const MAX_CHUNKED_KEY_REFS_PER_INDEX: usize = 4_096;
 pub(crate) struct ChunkedCommitConflict {
     pub commit_ts: Timestamp,
     /// Per-table roaring bitmap of modified `RowId.sequence` values (`<= u32::MAX`).
-    pub rows: FxMap<TableId, roaring::RoaringBitmap>,
+    pub rows: FxMap<CommittedTableId, roaring::RoaringBitmap>,
     /// Tables with any modified `RowId.sequence > u32::MAX` (conservative row-conflict fallback).
-    pub overflow_tables: rizzdb_core::FxSet<TableId>,
+    pub overflow_tables: rizzdb_core::FxSet<CommittedTableId>,
     /// Tables where primary keys or unique-index tuples were touched (conservative key-conflict
     /// filter; false positives are safe under FCW).
-    pub key_tables: rizzdb_core::FxSet<TableId>,
+    pub key_tables: rizzdb_core::FxSet<CommittedTableId>,
     /// Exact referenced parent keys per `(parent_table, parent_index)` asserted by foreign-key
     /// child writes in this chunked commit (`ADR-0017`, `ADR-0090`), up to
     /// [`MAX_CHUNKED_KEY_REFS_PER_INDEX`] per index.
-    pub key_refs: FxMap<(TableId, IndexId), rizzdb_core::FxSet<Key>>,
+    pub key_refs: FxMap<(CommittedTableId, IndexId), rizzdb_core::FxSet<Key>>,
     /// Parent `(table, index)` pairs whose `key_refs` exceeded [`MAX_CHUNKED_KEY_REFS_PER_INDEX`]
     /// (conservative index-level FK conflict fallback; false positives are safe under FCW).
-    pub ref_indexes: rizzdb_core::FxSet<(TableId, IndexId)>,
+    pub ref_indexes: rizzdb_core::FxSet<(CommittedTableId, IndexId)>,
     /// Approximate heap bytes for O(1) `ConflictTable::heap_bytes` accounting.
     pub approx_bytes: usize,
 }
@@ -72,7 +75,7 @@ impl ChunkedCommitConflict {
         }
     }
 
-    pub(crate) fn note_row(&mut self, table: TableId, row: RowId) {
+    pub(crate) fn note_row(&mut self, table: CommittedTableId, row: RowId) {
         if let Ok(seq) = u32::try_from(row.sequence) {
             self.rows.entry(table).or_default().insert(seq);
         } else {
@@ -80,11 +83,11 @@ impl ChunkedCommitConflict {
         }
     }
 
-    pub(crate) fn note_key_table(&mut self, table: TableId) {
+    pub(crate) fn note_key_table(&mut self, table: CommittedTableId) {
         self.key_tables.insert(table);
     }
 
-    pub(crate) fn note_key_ref(&mut self, table: TableId, index: IndexId, key: Key) {
+    pub(crate) fn note_key_ref(&mut self, table: CommittedTableId, index: IndexId, key: Key) {
         let pair = (table, index);
         if self.ref_indexes.contains(&pair) {
             return;
@@ -97,7 +100,12 @@ impl ChunkedCommitConflict {
         }
     }
 
-    pub(crate) fn references_index_key(&self, table: TableId, index: IndexId, key: &Key) -> bool {
+    pub(crate) fn references_index_key(
+        &self,
+        table: CommittedTableId,
+        index: IndexId,
+        key: &Key,
+    ) -> bool {
         let pair = (table, index);
         self.ref_indexes.contains(&pair)
             || self
@@ -106,7 +114,7 @@ impl ChunkedCommitConflict {
                 .is_some_and(|keys| keys.contains(key))
     }
 
-    pub(crate) fn references_table(&self, table: TableId) -> bool {
+    pub(crate) fn references_table(&self, table: CommittedTableId) -> bool {
         self.ref_indexes.iter().any(|(t, _)| *t == table)
             || self.key_refs.keys().any(|(t, _)| *t == table)
     }
@@ -130,7 +138,7 @@ impl ChunkedCommitConflict {
         self.approx_bytes = bytes;
     }
 
-    fn contains_row(&self, table: TableId, row: RowId) -> bool {
+    fn contains_row(&self, table: CommittedTableId, row: RowId) -> bool {
         if self.overflow_tables.contains(&table) {
             return true;
         }
@@ -148,18 +156,22 @@ impl ChunkedCommitConflict {
 #[derive(Debug, Default)]
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
-    rows: FxMap<(TableId, RowId), Timestamp>,
+    rows: FxMap<(CommittedTableId, RowId), Timestamp>,
     /// Last `commit_ts` per encoded primary key (and per unique-index tuple), per table and
     /// key space (looked up by reference; a recorded key shares the commit's allocation,
     /// docs/internals/storage-and-wal.md).
-    keys: FxMap<(TableId, KeySpace), FxMap<Key, Timestamp>>,
+    keys: FxMap<(CommittedTableId, KeySpace), FxMap<Key, Timestamp>>,
     /// Live entries across all inner `keys` maps (`O(1)` heap accounting).
     key_entries: usize,
     /// Shared `Arc<[u8]>` heap payload bytes of non-inline keys across `keys`.
     key_payload_bytes: usize,
     /// Last direct-run `bulk_load` timestamp per table (docs/internals/storage-and-wal.md): any transaction with
     /// `read_ts < load_ts` writing to that table aborts with `WriteConflict`.
-    bulk_loaded: FxMap<TableId, Timestamp>,
+    bulk_loaded: FxMap<CommittedTableId, Timestamp>,
+    /// Highest `commit_ts` at which any commit asserted an FK `key_ref` against a table
+    /// (`O(1)` check for `DROP TABLE` / `TRUNCATE` / table rewrite vs concurrent child insert;
+    /// `ADR-0017`).
+    last_index_ref_ts: FxMap<CommittedTableId, Timestamp>,
     /// Compact conflict summaries of chunked commits, in commit order (`ADR-0081`).
     chunked: VecDeque<ChunkedCommitConflict>,
     /// Approximate heap bytes across `chunked`.
@@ -181,7 +193,7 @@ fn shared_key_heap(key: &Key) -> usize {
 }
 
 impl ConflictTable {
-    fn insert_key(&mut self, space: (TableId, KeySpace), key: Key, commit_ts: Timestamp) {
+    fn insert_key(&mut self, space: (CommittedTableId, KeySpace), key: Key, commit_ts: Timestamp) {
         let extra = shared_key_heap(&key);
         if self
             .keys
@@ -197,15 +209,16 @@ impl ConflictTable {
 
     /// O(1) resident heap estimate of the recent-change table (`ADR-0014`, `ADR-0017`).
     pub fn heap_bytes(&self) -> usize {
-        let row_slot = std::mem::size_of::<((TableId, RowId), Timestamp)>() + 8;
+        let row_slot = std::mem::size_of::<((CommittedTableId, RowId), Timestamp)>() + 8;
         let key_slot = std::mem::size_of::<(Key, Timestamp)>() + 8;
-        let bulk_slot = std::mem::size_of::<(TableId, Timestamp)>() + 8;
+        let table_slot = std::mem::size_of::<(CommittedTableId, Timestamp)>() + 8;
         let bucket_slot = std::mem::size_of::<(Timestamp, Vec<Entry>)>();
         self.rows.len() * row_slot
             + self.keys.len() * 64
             + self.key_entries * key_slot
             + self.key_payload_bytes
-            + self.bulk_loaded.len() * bulk_slot
+            + self.bulk_loaded.len() * table_slot
+            + self.last_index_ref_ts.len() * table_slot
             + self.chunked_bytes
             + self.by_ts.len() * bucket_slot
             + self.owed * std::mem::size_of::<Entry>()
@@ -217,8 +230,8 @@ impl ConflictTable {
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
-        writes: impl IntoIterator<Item = (TableId, RowId)>,
-        tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+        writes: impl IntoIterator<Item = (CommittedTableId, RowId)>,
+        tuples: impl IntoIterator<Item = (CommittedTableId, IndexId, Key)>,
     ) {
         self.record_with_refs(commit_ts, writes, tuples, [], []);
     }
@@ -229,10 +242,10 @@ impl ConflictTable {
     pub fn record_with_refs(
         &mut self,
         commit_ts: Timestamp,
-        writes: impl IntoIterator<Item = (TableId, RowId)>,
-        taken_tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
-        freed_tuples: impl IntoIterator<Item = (TableId, IndexId, Key)>,
-        key_refs: impl IntoIterator<Item = (TableId, IndexId, Key)>,
+        writes: impl IntoIterator<Item = (CommittedTableId, RowId)>,
+        taken_tuples: impl IntoIterator<Item = (CommittedTableId, IndexId, Key)>,
+        freed_tuples: impl IntoIterator<Item = (CommittedTableId, IndexId, Key)>,
+        key_refs: impl IntoIterator<Item = (CommittedTableId, IndexId, Key)>,
     ) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
@@ -259,6 +272,7 @@ impl ConflictTable {
         for (table, index, key) in key_refs {
             let space = (table, KeySpace::IndexRef(index));
             self.insert_key(space, key.clone(), commit_ts);
+            self.last_index_ref_ts.insert(table, commit_ts);
             entries.push(Entry::Key(space, key));
         }
         if !entries.is_empty() {
@@ -269,7 +283,7 @@ impl ConflictTable {
 
     /// Records a direct-run `bulk_load` on `table` at `load_ts` (docs/internals/storage-and-wal.md) so any concurrent
     /// transaction with `read_ts < load_ts` that writes to `table` conflicts under FCW.
-    pub fn record_bulk_load(&mut self, table: TableId, load_ts: Timestamp) {
+    pub fn record_bulk_load(&mut self, table: CommittedTableId, load_ts: Timestamp) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < load_ts),
             "commits and bulk loads are recorded in order"
@@ -310,7 +324,7 @@ impl ConflictTable {
             .chain(&summary.key_tables)
         {
             if self.table_bulk_loaded_after(t, read_ts) {
-                return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                return Some((t.raw(), rizzdb_core::ConflictTarget::Row(RowId::new(0))));
             }
         }
         // Row- and key-level conflicts against small commits after `read_ts`, scanning only the
@@ -322,12 +336,12 @@ impl ConflictTable {
                 match entry {
                     Entry::Row(t, row) => {
                         if summary.contains_row(*t, *row) {
-                            return Some((*t, rizzdb_core::ConflictTarget::Row(*row)));
+                            return Some((t.raw(), rizzdb_core::ConflictTarget::Row(*row)));
                         }
                     }
                     Entry::Key((t, space), k) => {
                         if summary.key_tables.contains(t) {
-                            return Some((*t, rizzdb_core::ConflictTarget::Key(k.clone())));
+                            return Some((t.raw(), rizzdb_core::ConflictTarget::Key(k.clone())));
                         }
                         if let KeySpace::IndexFreed(idx) = space
                             && (summary.ref_indexes.contains(&(*t, *idx))
@@ -336,7 +350,7 @@ impl ConflictTable {
                                     .get(&(*t, *idx))
                                     .is_some_and(|ks| ks.contains(k)))
                         {
-                            return Some((*t, rizzdb_core::ConflictTarget::Key(k.clone())));
+                            return Some((t.raw(), rizzdb_core::ConflictTarget::Key(k.clone())));
                         }
                     }
                     Entry::BulkLoad(_) => {}
@@ -352,38 +366,43 @@ impl ConflictTable {
         {
             for (&t, bm) in &summary.rows {
                 if earlier.overflow_tables.contains(&t) {
-                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                    return Some((t.raw(), rizzdb_core::ConflictTarget::Row(RowId::new(0))));
                 }
                 if let Some(ebm) = earlier.rows.get(&t)
                     && !bm.is_disjoint(ebm)
                 {
                     let seq = bm.iter().find(|s| ebm.contains(*s)).unwrap_or(0);
                     return Some((
-                        t,
+                        t.raw(),
                         rizzdb_core::ConflictTarget::Row(RowId::new(u64::from(seq))),
                     ));
                 }
             }
             for &t in &summary.overflow_tables {
                 if earlier.overflow_tables.contains(&t) || earlier.rows.contains_key(&t) {
-                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                    return Some((t.raw(), rizzdb_core::ConflictTarget::Row(RowId::new(0))));
                 }
             }
             for &t in &summary.key_tables {
                 if earlier.key_tables.contains(&t) || earlier.references_table(t) {
-                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                    return Some((t.raw(), rizzdb_core::ConflictTarget::Row(RowId::new(0))));
                 }
             }
             for &(t, _) in summary.ref_indexes.iter().chain(summary.key_refs.keys()) {
                 if earlier.key_tables.contains(&t) {
-                    return Some((t, rizzdb_core::ConflictTarget::Row(RowId::new(0))));
+                    return Some((t.raw(), rizzdb_core::ConflictTarget::Row(RowId::new(0))));
                 }
             }
         }
         None
     }
 
-    fn chunked_row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
+    fn chunked_row_changed_after(
+        &self,
+        table: CommittedTableId,
+        row: RowId,
+        read_ts: Timestamp,
+    ) -> bool {
         self.chunked
             .iter()
             .rev()
@@ -391,7 +410,7 @@ impl ConflictTable {
             .any(|c| c.contains_row(table, row))
     }
 
-    fn chunked_key_changed_after(&self, table: TableId, read_ts: Timestamp) -> bool {
+    fn chunked_key_changed_after(&self, table: CommittedTableId, read_ts: Timestamp) -> bool {
         self.chunked
             .iter()
             .rev()
@@ -401,7 +420,7 @@ impl ConflictTable {
 
     fn chunked_index_referenced_after(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         index: IndexId,
         key: &Key,
         read_ts: Timestamp,
@@ -414,8 +433,23 @@ impl ConflictTable {
     }
 
     /// Whether `table` had a direct-run `bulk_load` after `read_ts`.
-    pub fn table_bulk_loaded_after(&self, table: TableId, read_ts: Timestamp) -> bool {
+    pub fn table_bulk_loaded_after(&self, table: CommittedTableId, read_ts: Timestamp) -> bool {
         self.bulk_loaded.get(&table).is_some_and(|ts| *ts > read_ts)
+    }
+
+    /// Whether any commit asserted an FK `key_ref` (ordinary, overflow, or chunked) against
+    /// `table` after `read_ts` (`O(1)` for non-chunked commits; used by `DROP TABLE`, `TRUNCATE`,
+    /// and table rewrites; `ADR-0017`).
+    pub fn any_index_referenced_after(&self, table: CommittedTableId, read_ts: Timestamp) -> bool {
+        self.last_index_ref_ts
+            .get(&table)
+            .is_some_and(|ts| *ts > read_ts)
+            || self
+                .chunked
+                .iter()
+                .rev()
+                .take_while(|c| c.commit_ts > read_ts)
+                .any(|c| c.references_table(table))
     }
 
     /// The entries [`ConflictTable::record_with_refs`] pushes for a commit of `writes` writes,
@@ -439,7 +473,12 @@ impl ConflictTable {
     /// Whether row `row` changed after `read_ts` (an update or delete of it conflicts). A
     /// missing entry means no change after the horizon, and every transaction that can still
     /// commit has `read_ts` at or above it.
-    pub fn row_changed_after(&self, table: TableId, row: RowId, read_ts: Timestamp) -> bool {
+    pub fn row_changed_after(
+        &self,
+        table: CommittedTableId,
+        row: RowId,
+        read_ts: Timestamp,
+    ) -> bool {
         self.table_bulk_loaded_after(table, read_ts)
             || self.rows.get(&(table, row)).is_some_and(|ts| *ts > read_ts)
             || self.chunked_row_changed_after(table, row, read_ts)
@@ -449,7 +488,7 @@ impl ConflictTable {
     /// freed it after `read_ts` (a write taking it conflicts).
     pub fn index_changed_after(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         index: IndexId,
         key: &Key,
         read_ts: Timestamp,
@@ -463,7 +502,7 @@ impl ConflictTable {
     /// bulk-loaded after `read_ts`.
     pub fn index_freed_after(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         index: IndexId,
         key: &Key,
         read_ts: Timestamp,
@@ -477,7 +516,7 @@ impl ConflictTable {
     /// chunked-key-modified) after `read_ts` — conservative check for overflowed `key_refs`.
     pub fn any_index_freed_after(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         index: IndexId,
         read_ts: Timestamp,
     ) -> bool {
@@ -504,7 +543,7 @@ impl ConflictTable {
     /// Whether any commit asserted existence of unique-index tuple `key` after `read_ts`.
     pub fn index_referenced_after(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         index: IndexId,
         key: &Key,
         read_ts: Timestamp,
@@ -515,7 +554,7 @@ impl ConflictTable {
 
     fn space_changed_after(
         &self,
-        space: (TableId, KeySpace),
+        space: (CommittedTableId, KeySpace),
         key: &Key,
         read_ts: Timestamp,
     ) -> bool {
@@ -576,6 +615,11 @@ impl ConflictTable {
                                 self.keys.remove(&space);
                             }
                         }
+                        if matches!(space.1, KeySpace::IndexRef(_))
+                            && self.last_index_ref_ts.get(&space.0) == Some(&ts)
+                        {
+                            self.last_index_ref_ts.remove(&space.0);
+                        }
                     }
                     Entry::BulkLoad(t) => {
                         if self.bulk_loaded.get(&t) == Some(&ts) {
@@ -622,8 +666,12 @@ mod tests {
     use super::*;
     use rizzdb_core::{DataType, Value};
 
-    const T: TableId = TableId::ZERO;
+    const T: CommittedTableId = CommittedTableId::ZERO;
     const PK: IndexId = IndexId::ZERO;
+
+    fn ct(n: u32) -> CommittedTableId {
+        CommittedTableId::assert_committed(TableId::new(n))
+    }
 
     fn key(n: i64) -> Key {
         Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)]).expect("an Int64 key")
@@ -646,7 +694,7 @@ mod tests {
         assert!(!c.row_changed_after(T, r(0), ts(3)));
         assert!(c.index_changed_after(T, PK, &k, ts(2)));
         assert!(!c.index_changed_after(T, PK, &k, ts(3)));
-        assert!(!c.index_changed_after(TableId::new(1), PK, &k, ts(0)));
+        assert!(!c.index_changed_after(ct(1), PK, &k, ts(0)));
         assert!(!c.row_changed_after(T, r(1), ts(0)));
     }
 
@@ -662,7 +710,7 @@ mod tests {
         assert!(c.index_changed_after(T, i, &k, ts(2)));
         assert!(!c.index_changed_after(T, i, &k, ts(3)));
         assert!(!c.index_changed_after(T, j, &k, ts(0)));
-        assert!(!c.index_changed_after(TableId::new(1), i, &k, ts(0)));
+        assert!(!c.index_changed_after(ct(1), i, &k, ts(0)));
         assert!(!c.index_changed_after(T, PK, &k, ts(0)), "not the PK index");
         assert_eq!(c.len(), (0, 1));
         assert_eq!(c.prune(ts(3), PRUNE_BATCH), 1);
@@ -755,7 +803,7 @@ mod tests {
     fn direct_bulk_load_horizon_and_prune() {
         let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let other = TableId::new(2);
+        let other = ct(2);
         let idx = IndexId::new(1);
         c.record_bulk_load(T, ts(5));
         assert!(c.table_bulk_loaded_after(T, ts(4)));
@@ -781,8 +829,8 @@ mod tests {
     fn symmetric_key_refs_and_freed_spaces_conflict_and_prune() {
         let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let parent = TableId::new(1);
-        let child = TableId::new(2);
+        let parent = ct(1);
+        let child = ct(2);
         let idx = IndexId::new(7);
 
         c.record_with_refs(
@@ -798,6 +846,9 @@ mod tests {
         assert!(!c.index_referenced_after(parent, PK, &key(2), ts(0)));
         assert!(c.index_referenced_after(parent, idx, &key(10), ts(2)));
         assert!(!c.index_referenced_after(parent, idx, &key(10), ts(3)));
+        assert!(c.any_index_referenced_after(parent, ts(2)));
+        assert!(!c.any_index_referenced_after(parent, ts(3)));
+        assert!(!c.any_index_referenced_after(child, ts(0)));
 
         c.record_with_refs(
             ts(5),
@@ -822,15 +873,17 @@ mod tests {
         assert_eq!(c.owed, 0);
         assert_eq!(c.key_entries, 0);
         assert_eq!(c.key_payload_bytes, 0);
+        assert!(c.last_index_ref_ts.is_empty());
+        assert!(!c.any_index_referenced_after(parent, ts(0)));
     }
 
     #[test]
     fn chunked_key_refs_exact_overflow_and_symmetric_conflicts() {
         let _section = rizzdb_sync::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let parent = TableId::new(1);
-        let other_parent = TableId::new(2);
-        let child = TableId::new(3);
+        let parent = ct(1);
+        let other_parent = ct(2);
+        let child = ct(3);
         let uniq_idx = IndexId::new(5);
 
         // 1. Exact chunked key_refs detected by `index_referenced_after` only for the referenced key.
@@ -846,6 +899,8 @@ mod tests {
         assert!(!c.index_referenced_after(parent, PK, &key(11), ts(2)));
         assert!(c.index_referenced_after(parent, uniq_idx, &key(20), ts(2)));
         assert!(!c.index_referenced_after(other_parent, PK, &key(10), ts(2)));
+        assert!(c.any_index_referenced_after(parent, ts(2)));
+        assert!(!c.any_index_referenced_after(parent, ts(3)));
 
         // 2. Chunked parent delete vs earlier chunked child reference conflicts via `find_chunked_conflict`.
         let mut ch_parent = ChunkedCommitConflict::new(Timestamp::ZERO);
@@ -864,6 +919,7 @@ mod tests {
         c.record_chunked(ch_many);
         assert!(c.index_referenced_after(other_parent, PK, &key(999_999), ts(4)));
         assert!(!c.index_referenced_after(other_parent, uniq_idx, &key(999_999), ts(4)));
+        assert!(c.any_index_referenced_after(other_parent, ts(4)));
 
         // 4. Chunked child vs earlier chunked parent delete conflicts symmetrically.
         let mut ch_parent_committed = ChunkedCommitConflict::new(ts(6));
@@ -881,5 +937,7 @@ mod tests {
         c.prune(ts(6), PRUNE_BATCH);
         assert!(c.chunked.is_empty());
         assert_eq!(c.chunked_bytes, 0);
+        assert!(!c.any_index_referenced_after(parent, ts(0)));
+        assert!(!c.any_index_referenced_after(other_parent, ts(0)));
     }
 }

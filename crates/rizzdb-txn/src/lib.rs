@@ -1445,9 +1445,12 @@ impl EngineInner {
         &*self.config.clock
     }
 
-    /// A table, if it exists (one catalog snapshot load).
-    pub(crate) fn table(&self, table: TableId) -> Option<std::sync::Arc<Table>> {
-        self.catalog_snapshot().tables.get(&table).cloned()
+    /// A committed table, if it exists (one catalog snapshot load).
+    pub(crate) fn table(
+        &self,
+        table: crate::catalog::CommittedTableId,
+    ) -> Option<std::sync::Arc<Table>> {
+        self.catalog_snapshot().tables.get(&table.raw()).cloned()
     }
 
     /// Every table (one catalog snapshot load).

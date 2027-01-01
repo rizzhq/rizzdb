@@ -296,6 +296,66 @@ pub struct TxnIndexes {
 }
 
 impl TxnIndexes {
+    /// Remaps every staged [`TableId`] and [`IndexId`] stored inside `self` to its dense committed
+    /// ID at the start of `commit_with_ddl` (`ADR-0060`).
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        let map_t = |t: TableId| t.remap_staged(base_table_count);
+        let map_i = |i: IndexId| i.remap_staged(base_index_count);
+
+        let mut new_old = BTreeMap::new();
+        for ((t, r), mut entries) in std::mem::take(&mut self.old) {
+            for e in &mut entries {
+                e.index = map_i(e.index)?;
+            }
+            new_old.insert((map_t(t)?, r), entries);
+        }
+        self.old = new_old;
+
+        let mut new_own = FxMap::with_capacity(self.own.len());
+        for ((t, i, k), r) in std::mem::take(&mut self.own) {
+            new_own.insert((map_t(t)?, map_i(i)?, k), r);
+        }
+        self.own = new_own;
+
+        let mut new_tuples = FxMap::with_capacity(self.tuples_of.len());
+        for ((t, r), mut pairs) in std::mem::take(&mut self.tuples_of) {
+            for (i, _) in &mut pairs {
+                *i = map_i(*i)?;
+            }
+            new_tuples.insert((map_t(t)?, r), pairs);
+        }
+        self.tuples_of = new_tuples;
+
+        let mut new_probes = FxMap::with_capacity(self.probes.len());
+        for ((t, r), mut pairs) in std::mem::take(&mut self.probes) {
+            for (i, _) in &mut pairs {
+                *i = map_i(*i)?;
+            }
+            new_probes.insert((map_t(t)?, r), pairs);
+        }
+        self.probes = new_probes;
+
+        for u in &mut self.undo {
+            u.table = map_t(u.table)?;
+            if let Some(Some(entries)) = &mut u.old {
+                for e in entries {
+                    e.index = map_i(e.index)?;
+                }
+            }
+            if let Some(pairs) = &mut u.prev_tuples {
+                for (i, _) in pairs {
+                    *i = map_i(*i)?;
+                }
+            }
+            if let Some(pairs) = &mut u.prev_probes {
+                for (i, _) in pairs {
+                    *i = map_i(*i)?;
+                }
+            }
+        }
+        Some(())
+    }
+
     /// The own row other than `except` holding unique tuple `prefix` of `index`.
     pub fn own_holder(
         &self,

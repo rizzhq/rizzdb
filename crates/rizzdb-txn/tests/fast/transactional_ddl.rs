@@ -391,7 +391,7 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         Row::new(vec![Value::Int64(2), Value::Int64(200)])
     );
     // Commit outer row 2 + a fresh unique index on `code`.
-    let uidx2 = tx2
+    let staged_uidx2 = tx2
         .create_index_def(
             "idx_code_final",
             t,
@@ -400,7 +400,10 @@ fn transactional_ddl_truncates_future_concurrent_ddl_and_savepoints_roundtrip() 
         )
         .unwrap()
         .unwrap();
+    assert!(staged_uidx2.is_staged());
     tx2.commit().unwrap();
+    let uidx2 = engine.begin_read_only().index("idx_code_final").unwrap();
+    assert!(!uidx2.is_staged());
 
     // Unique index is immediately ready after commit and enforces uniqueness on subsequent txns.
     assert!(
@@ -456,7 +459,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
         )
         .unwrap();
         tx.delete(t, r2).unwrap();
-        let uidx = tx
+        let _staged_uidx = tx
             .create_index_def(
                 "idx_u",
                 t,
@@ -485,6 +488,7 @@ fn transactional_create_index_after_buffered_update_and_delete_preserves_tombsto
             .unwrap();
         tx.rollback_to(sp);
         tx.commit().unwrap();
+        let uidx = engine.begin_read_only().index("idx_u").unwrap();
 
         // Duplicate u=20 must fail with UniqueViolation (no missing index entry on Ref/LSM/Col).
         let mut dup = engine.begin();
@@ -554,7 +558,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
         })
         .unwrap();
     let mut setup_tx = engine.begin();
-    let uidx = setup_tx
+    let _staged_uidx = setup_tx
         .create_index_def(
             "parent_u_key",
             parent,
@@ -564,6 +568,7 @@ fn txn_drop_index_enforces_foreign_key_dependency_guard() {
         .unwrap()
         .unwrap();
     setup_tx.commit().unwrap();
+    let uidx = engine.begin_read_only().index("parent_u_key").unwrap();
     let mut constraints = TableConstraints::default();
     constraints
         .foreign_keys
@@ -793,7 +798,7 @@ fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_p
             ]),
         )
         .unwrap();
-        let ix_b = tx
+        let _staged_ix_b = tx
             .create_index_def(
                 "ix_b",
                 t,
@@ -828,6 +833,7 @@ fn skip_index_update_then_staged_create_index_preserves_existing_ordered_index_p
         )
         .unwrap();
         let ro = engine.begin_read_only();
+        let ix_b = ro.index("ix_b").unwrap();
         let got_a: Vec<(Vec<Value>, _)> = ro.index_entries(ix_a, &all, None).unwrap();
         assert_eq!(
             got_a,
@@ -937,9 +943,9 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
             .wait_index_ready(u_idx, Duration::from_secs(10))
             .unwrap();
 
-        // Part B: staged CREATE UNIQUE INDEX virtual IndexId collides numerically with a
-        // concurrently committed unique index on the same table; lookups/inserts inside the
-        // staging txn must never probe the concurrent committed index.
+        // Part B: staged CREATE UNIQUE INDEX uses the disjoint staged IndexId namespace
+        // (`STAGED_ID_BIT`), so it can never alias a concurrently committed unique index on the
+        // same table; lookups/inserts inside the staging txn never probe the concurrent index.
         let (t2, _) = engine
             .create_table(TableDefInput {
                 name: "t_staged".to_owned(),
@@ -969,7 +975,7 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
             .wait_index_ready(ix_a, Duration::from_secs(10))
             .unwrap();
 
-        // Stage a unique index on column `b` inside `tx_staged` (gets same virtual IndexId).
+        // Stage a unique index on column `b` inside `tx_staged` (disjoint staged IndexId).
         let ix_b = tx_staged
             .create_index_def(
                 "t_staged_b",
@@ -979,7 +985,11 @@ fn online_unique_index_build_and_staged_virtual_index_id_preserve_snapshot_isola
             )
             .unwrap()
             .unwrap();
-        assert_eq!(ix_b, ix_a, "expected virtual IndexId collision scenario");
+        assert!(ix_b.is_staged(), "staged IndexId must carry STAGED_ID_BIT");
+        assert_ne!(
+            ix_b, ix_a,
+            "staged IndexId must be disjoint from committed IndexId"
+        );
 
         // b=10 collides with ix_a's key a=10 on the shared table, NOT with b=99.
         let probe_b10 = Row::new(vec![Value::Int64(2), Value::Int64(20), Value::Int64(10)]);
@@ -1183,7 +1193,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         // Commit transactional CREATE UNIQUE INDEX on existing `parent(u)` + child FK referencing
         // it in one transaction while `workers == 0` (so the build cannot finish during commit).
         let mut tx = engine.begin();
-        let idx_u = tx
+        let _staged_idx_u = tx
             .create_index_def(
                 "parent_u_uniq",
                 parent,
@@ -1220,6 +1230,7 @@ fn staged_unique_index_with_fk_fences_writers_under_zero_workers_and_across_reop
         )
         .unwrap();
         tx.commit().unwrap();
+        let idx_u = engine.begin_read_only().index("parent_u_uniq").unwrap();
 
         // 1. Before `idx_u` reaches IndexReady under `workers == 0`, concurrent duplicate writes
         // to `parent` MUST be fenced with SchemaChanged and `idx_u` cannot be dropped.
@@ -1640,7 +1651,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
         }
         let u_idx = {
             let mut tx = e1.begin();
-            let id = tx
+            let _staged_id = tx
                 .create_index_def(
                     "u_tbl_code",
                     u_tbl,
@@ -1650,7 +1661,7 @@ fn auto_commit_fts_jbm_backfill_fault_reopened_unique_fence_and_dollar_facet() {
                 .unwrap()
                 .unwrap();
             tx.commit().unwrap();
-            id
+            e1.begin_read_only().index("u_tbl_code").unwrap()
         };
         // Checkpoint before close to prove transactional unique provenance survives checkpoints too.
         e1.checkpoint().unwrap();
@@ -2185,7 +2196,10 @@ fn unified_autocommit_ddl_retries_and_txn_truncate_table_roundtrips() {
         let reopened = Engine::open(vfs, config(storage)).unwrap();
         let ro = reopened.begin_read_only();
         let tid = ro.table("items").unwrap();
-        assert_eq!(tid, new_items);
+        assert!(new_items.is_staged());
+        assert!(!tid.is_staged());
+        assert_ne!(tid, items);
+        assert_eq!(new_items.remap_staged(items.get() + 1), Some(tid));
         assert!(ro.get_by_pk(tid, &[Value::Int64(1)]).unwrap().is_none());
         assert!(ro.get_by_pk(tid, &[Value::Int64(2)]).unwrap().is_some());
         drop(ro);
@@ -2591,4 +2605,852 @@ fn staged_unique_index_enforces_txn_spill_budget_and_cancellation() {
         );
         engine.close().unwrap();
     }
+}
+
+#[test]
+fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
+    use rizzdb_core::CheckConstraint;
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(71));
+        let engine = Engine::create(vfs, config(storage)).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "items".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("x", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut seed = engine.begin();
+            seed.insert(t, Row::new(vec![Value::Int64(1), Value::Int64(10)]))
+                .unwrap();
+            seed.commit().unwrap();
+        }
+
+        // 1A: DML begins before validated ADD CHECK; DDL commits first -> DML must abort with SchemaChanged.
+        {
+            let mut dml = engine.begin();
+            dml.insert(t, Row::new(vec![Value::Int64(2), Value::Int64(-5)]))
+                .unwrap();
+
+            let mut ddl = engine.begin();
+            ddl.add_check_constraint(
+                t,
+                CheckConstraint {
+                    name: Some("x_pos".to_owned()),
+                    expr: "x > 0".to_owned(),
+                    validated: true,
+                },
+            )
+            .unwrap();
+            ddl.commit().unwrap();
+
+            assert_eq!(
+                dml.commit().unwrap_err(),
+                Error::SchemaChanged { table: t },
+                "[{storage:?}] DML predating validated ADD CHECK must abort"
+            );
+        }
+
+        // 1B: Reverse order — DML commits first, concurrent validated ADD CHECK must abort with WriteConflict.
+        {
+            let mut dml = engine.begin();
+            let mut ddl = engine.begin();
+            ddl.add_check_constraint(
+                t,
+                CheckConstraint {
+                    name: Some("x_small".to_owned()),
+                    expr: "x < 100".to_owned(),
+                    validated: true,
+                },
+            )
+            .unwrap();
+
+            dml.insert(t, Row::new(vec![Value::Int64(3), Value::Int64(500)]))
+                .unwrap();
+            dml.commit().unwrap();
+
+            assert!(
+                matches!(ddl.commit(), Err(Error::WriteConflict { table, .. }) if table == t),
+                "[{storage:?}] validated ADD CHECK racing committed DML must abort with WriteConflict"
+            );
+        }
+
+        // 1C: ADD CHECK NOT VALID commits first -> concurrent DML predating it must abort with SchemaChanged.
+        {
+            let mut dml = engine.begin();
+            dml.insert(t, Row::new(vec![Value::Int64(4), Value::Int64(-99)]))
+                .unwrap();
+
+            let mut ddl = engine.begin();
+            ddl.add_check_constraint(
+                t,
+                CheckConstraint {
+                    name: Some("x_not_valid".to_owned()),
+                    expr: "x > 0".to_owned(),
+                    validated: false,
+                },
+            )
+            .unwrap();
+            ddl.commit().unwrap();
+
+            assert_eq!(
+                dml.commit().unwrap_err(),
+                Error::SchemaChanged { table: t },
+                "[{storage:?}] DML predating ADD CHECK NOT VALID must abort"
+            );
+        }
+
+        // 1D: VALIDATE CONSTRAINT racing DML in both commit orders.
+        {
+            // Order 1: VALIDATE commits first -> DML aborts with SchemaChanged.
+            let mut dml = engine.begin();
+            dml.insert(t, Row::new(vec![Value::Int64(5), Value::Int64(-1)]))
+                .unwrap();
+            let mut ddl = engine.begin();
+            ddl.validate_constraint(t, "x_not_valid").unwrap();
+            ddl.commit().unwrap();
+            assert_eq!(
+                dml.commit().unwrap_err(),
+                Error::SchemaChanged { table: t },
+                "[{storage:?}] DML predating VALIDATE CONSTRAINT must abort"
+            );
+        }
+        {
+            // Add another NOT VALID check, then test Order 2: DML commits first -> VALIDATE aborts.
+            let mut add = engine.begin();
+            add.add_check_constraint(
+                t,
+                CheckConstraint {
+                    name: Some("x_nv2".to_owned()),
+                    expr: "x > 0".to_owned(),
+                    validated: false,
+                },
+            )
+            .unwrap();
+            add.commit().unwrap();
+
+            let mut dml = engine.begin();
+            let mut ddl = engine.begin();
+            ddl.validate_constraint(t, "x_nv2").unwrap();
+
+            dml.insert(t, Row::new(vec![Value::Int64(6), Value::Int64(42)]))
+                .unwrap();
+            dml.commit().unwrap();
+
+            assert!(
+                matches!(ddl.commit(), Err(Error::WriteConflict { table, .. }) if table == t),
+                "[{storage:?}] VALIDATE CONSTRAINT racing committed DML must abort with WriteConflict"
+            );
+        }
+
+        engine.close().unwrap();
+    }
+}
+
+#[test]
+fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions() {
+    use rizzdb_core::{CheckConstraint, ForeignKeyAction, ForeignKeyConstraint};
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(72));
+        let mut cfg = config(storage);
+        cfg.write_set_spill_bytes = 256;
+        let engine = Engine::create(vfs, cfg).unwrap();
+
+        let (parent, _) = engine
+            .create_table(TableDefInput {
+                name: "parent".to_owned(),
+                columns: vec![col("id", DataType::Int64, false)],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let (child, _) = engine
+            .create_table(TableDefInput {
+                name: "child".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("pid", DataType::Int64, true),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+
+        let (p1, p2) = {
+            let mut seed = engine.begin();
+            let p1 = seed
+                .insert(parent, Row::new(vec![Value::Int64(1)]))
+                .unwrap();
+            let p2 = seed
+                .insert(parent, Row::new(vec![Value::Int64(2)]))
+                .unwrap();
+            seed.insert(child, Row::new(vec![Value::Int64(10), Value::Int64(1)]))
+                .unwrap();
+            seed.commit().unwrap();
+            (p1, p2)
+        };
+
+        let make_fk = |name: &str, validated: bool| ForeignKeyConstraint {
+            name: Some(name.to_owned()),
+            columns: vec![ColumnId::new(1)],
+            parent_table: parent,
+            parent_columns: vec![ColumnId::ZERO],
+            on_delete: ForeignKeyAction::Restrict,
+            on_update: ForeignKeyAction::Restrict,
+            validated,
+        };
+
+        // 1. Validated ADD FOREIGN KEY fences BOTH child INSERT and parent DELETE (delete-only!).
+        {
+            let mut child_ins = engine.begin();
+            child_ins
+                .insert(child, Row::new(vec![Value::Int64(11), Value::Int64(999)]))
+                .unwrap();
+            let mut parent_del = engine.begin();
+            parent_del.delete(parent, p1).unwrap();
+
+            let mut ddl = engine.begin();
+            ddl.add_foreign_key_constraint(child, make_fk("fk_1", true))
+                .unwrap();
+            ddl.commit().unwrap();
+
+            assert_eq!(
+                child_ins.commit().unwrap_err(),
+                Error::SchemaChanged { table: child },
+                "[{storage:?}] child INSERT predating ADD FK must abort"
+            );
+            assert_eq!(
+                parent_del.commit().unwrap_err(),
+                Error::SchemaChanged { table: parent },
+                "[{storage:?}] parent DELETE predating ADD FK must abort"
+            );
+        }
+
+        // 2. Reverse order: parent DELETE commits first -> concurrent validated ADD FK aborts with WriteConflict.
+        {
+            let mut parent_del = engine.begin();
+            let mut ddl = engine.begin();
+            ddl.add_foreign_key_constraint(child, make_fk("fk_2", true))
+                .unwrap();
+
+            parent_del.delete(parent, p2).unwrap();
+            parent_del.commit().unwrap();
+
+            assert!(
+                matches!(ddl.commit(), Err(Error::WriteConflict { table, .. }) if table == parent),
+                "[{storage:?}] validated ADD FK racing committed parent DELETE must abort"
+            );
+        }
+
+        // 3. ADD FOREIGN KEY NOT VALID fences parent DELETE & child INSERT; then VALIDATE CONSTRAINT
+        //    fences both in both commit orders (including parent DELETE!).
+        {
+            let mut parent_del = engine.begin();
+            parent_del.delete(parent, p1).unwrap();
+
+            let mut add_nv = engine.begin();
+            add_nv
+                .add_foreign_key_constraint(child, make_fk("fk_nv", false))
+                .unwrap();
+            add_nv.commit().unwrap();
+
+            assert_eq!(
+                parent_del.commit().unwrap_err(),
+                Error::SchemaChanged { table: parent },
+                "[{storage:?}] parent DELETE predating ADD FK NOT VALID must abort"
+            );
+        }
+        {
+            // VALIDATE CONSTRAINT commits first -> parent DELETE aborts with SchemaChanged.
+            let mut parent_del = engine.begin();
+            parent_del.delete(parent, p1).unwrap();
+            let mut val = engine.begin();
+            val.validate_constraint(child, "fk_nv").unwrap();
+            val.commit().unwrap();
+            assert_eq!(
+                parent_del.commit().unwrap_err(),
+                Error::SchemaChanged { table: parent },
+                "[{storage:?}] parent DELETE predating VALIDATE FK must abort"
+            );
+        }
+        {
+            // Add another NOT VALID FK, then commit parent INSERT before VALIDATE -> VALIDATE aborts.
+            let mut add_nv2 = engine.begin();
+            add_nv2
+                .add_foreign_key_constraint(child, make_fk("fk_nv2", false))
+                .unwrap();
+            add_nv2.commit().unwrap();
+
+            let mut parent_ins = engine.begin();
+            let mut val = engine.begin();
+            val.validate_constraint(child, "fk_nv2").unwrap();
+
+            parent_ins
+                .insert(parent, Row::new(vec![Value::Int64(3)]))
+                .unwrap();
+            parent_ins.commit().unwrap();
+
+            assert!(
+                matches!(val.commit(), Err(Error::WriteConflict { table, .. }) if table == parent),
+                "[{storage:?}] VALIDATE FK racing committed parent mutation must abort"
+            );
+        }
+
+        // 4. CREATE TABLE child2 REFERENCES parent fences concurrent parent DELETE.
+        {
+            let mut parent_del = engine.begin();
+            parent_del.delete(parent, p1).unwrap();
+
+            let mut c2 = engine.begin();
+            c2.create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "child2".to_owned(),
+                    columns: vec![
+                        col("id", DataType::Int64, false),
+                        col("pid", DataType::Int64, true),
+                    ],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints {
+                    foreign_keys: vec![make_fk("child2_fk", true)],
+                    ..TableConstraints::default()
+                },
+                vec![],
+                false,
+            )
+            .unwrap();
+            c2.commit().unwrap();
+
+            assert_eq!(
+                parent_del.commit().unwrap_err(),
+                Error::SchemaChanged { table: parent },
+                "[{storage:?}] parent DELETE predating CREATE TABLE ... REFERENCES parent must abort"
+            );
+        }
+
+        // 5. Concurrent TRUNCATE / DROP TABLE on a separate parent2 racing child INSERT `key_refs`
+        //    in BOTH commit orders.
+        let (p_trunc, _) = engine
+            .create_table(TableDefInput {
+                name: "p_trunc".to_owned(),
+                columns: vec![col("id", DataType::Int64, false)],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let (c_trunc, _) = engine
+            .create_table(TableDefInput {
+                name: "c_trunc".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("pid", DataType::Int64, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        {
+            let mut s = engine.begin();
+            s.insert(p_trunc, Row::new(vec![Value::Int64(100)]))
+                .unwrap();
+            s.commit().unwrap();
+        }
+        // Order A: child INSERT asserts parent key exists (`key_refs`), then TRUNCATE commits first ->
+        // child commit MUST abort with UnknownTable (parent dropped).
+        {
+            let mut child_tx = engine.begin();
+            assert!(
+                child_tx
+                    .assert_pk_exists(p_trunc, &[Value::Int64(100)])
+                    .unwrap()
+            );
+            child_tx
+                .insert(c_trunc, Row::new(vec![Value::Int64(1), Value::Int64(100)]))
+                .unwrap();
+
+            let mut trunc_tx = engine.begin();
+            trunc_tx.truncate_table(p_trunc).unwrap();
+            trunc_tx.commit().unwrap();
+
+            assert!(
+                matches!(child_tx.commit(), Err(Error::UnknownTable { table }) if table == p_trunc),
+                "[{storage:?}] child INSERT with key_ref on truncated parent must abort"
+            );
+        }
+        // Order B: TRUNCATE begins before child INSERT commits `key_refs`; child commits first ->
+        // TRUNCATE MUST abort with WriteConflict via `any_index_referenced_after`.
+        let p_trunc2 = engine.begin_read_only().table("p_trunc").unwrap();
+        {
+            let mut s = engine.begin();
+            s.insert(p_trunc2, Row::new(vec![Value::Int64(200)]))
+                .unwrap();
+            s.commit().unwrap();
+        }
+        {
+            let mut trunc_tx = engine.begin();
+            trunc_tx.truncate_table(p_trunc2).unwrap();
+
+            let mut child_tx = engine.begin();
+            assert!(
+                child_tx
+                    .assert_pk_exists(p_trunc2, &[Value::Int64(200)])
+                    .unwrap()
+            );
+            child_tx
+                .insert(c_trunc, Row::new(vec![Value::Int64(2), Value::Int64(200)]))
+                .unwrap();
+            child_tx.commit().unwrap();
+
+            assert!(
+                matches!(trunc_tx.commit(), Err(Error::WriteConflict { table, .. }) if table == p_trunc2),
+                "[{storage:?}] TRUNCATE racing committed child key_ref must abort with WriteConflict"
+            );
+        }
+
+        // 6. Chunked/spilled DML commit (write_set_spill_bytes = 256) racing ADD CHECK must also abort.
+        {
+            let mut big_dml = engine.begin();
+            for k in 100..140i64 {
+                big_dml
+                    .insert(child, Row::new(vec![Value::Int64(k), Value::Int64(1)]))
+                    .unwrap();
+            }
+
+            let mut ddl = engine.begin();
+            ddl.add_check_constraint(
+                child,
+                CheckConstraint {
+                    name: Some("child_id_pos".to_owned()),
+                    expr: "id > 0".to_owned(),
+                    validated: true,
+                },
+            )
+            .unwrap();
+            ddl.commit().unwrap();
+
+            assert_eq!(
+                big_dml.commit().unwrap_err(),
+                Error::SchemaChanged { table: child },
+                "[{storage:?}] chunked/spilled DML predating ADD CHECK must abort"
+            );
+        }
+
+        engine.close().unwrap();
+    }
+}
+
+#[test]
+fn staged_table_disjoint_id_never_aliases_concurrent_committed_table_or_row_locks() {
+    use rizzdb_core::{LockMode, LockOutcome, LockWait, TableId};
+
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = Arc::new(SimVfs::new(73));
+        let engine = Engine::create(vfs.clone(), config(storage)).unwrap();
+
+        // Create an initial committed table so `base_table_count == 1`.
+        let (t0, _) = engine
+            .create_table(TableDefInput {
+                name: "base_tbl".to_owned(),
+                columns: vec![col("id", DataType::Int64, false)],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        assert_eq!(t0, TableId::new(0));
+
+        // Session A begins at `base_table_count == 1` and stages a private table.
+        let mut tx_a = engine.begin();
+        let staged_t = tx_a
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "staged_a".to_owned(),
+                    columns: vec![
+                        col("id", DataType::Int64, false),
+                        col("val", DataType::Text, false),
+                    ],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints::default(),
+                vec![],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            staged_t.is_staged(),
+            "[{storage:?}] staged table must carry STAGED_ID_BIT"
+        );
+        let r_staged = tx_a
+            .insert(
+                staged_t,
+                Row::new(vec![Value::Int64(1), Value::text("private")]),
+            )
+            .unwrap();
+
+        // Session B concurrently creates & commits table `t_b` claiming committed `TableId(1)`
+        // (the exact slot `base_table_count` that used to collide with `staged_t`).
+        let (t_b, _) = engine
+            .create_table(TableDefInput {
+                name: "committed_b".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("val", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        assert_eq!(t_b, TableId::new(1));
+        assert_ne!(staged_t, t_b);
+        let r_b = {
+            let mut tx_b = engine.begin();
+            let rid = tx_b
+                .insert(
+                    t_b,
+                    Row::new(vec![Value::Int64(1), Value::text("committed")]),
+                )
+                .unwrap();
+            tx_b.commit().unwrap();
+            rid
+        };
+        assert_eq!(r_staged, r_b, "both rows share RowId(0) on their tables");
+
+        // Session C holds an Exclusive row lock on committed `t_b` row 0.
+        let tx_c = engine.begin();
+        assert_eq!(
+            tx_c.lock_row(t_b, r_b, LockMode::Exclusive, LockWait::NoWait)
+                .unwrap(),
+            LockOutcome::Acquired
+        );
+
+        // Session A locks, reads, updates, and savepoints its staged table row 0 — MUST NOT
+        // panic in `Txn::guarded`, MUST NOT skip or block on Session C's lock on `t_b`.
+        assert_eq!(
+            tx_a.lock_row(
+                staged_t,
+                r_staged,
+                LockMode::Exclusive,
+                LockWait::SkipLocked
+            )
+            .unwrap(),
+            LockOutcome::Acquired
+        );
+        assert_eq!(
+            tx_a.lock_row(staged_t, r_staged, LockMode::Exclusive, LockWait::NoWait)
+                .unwrap(),
+            LockOutcome::Acquired
+        );
+        assert_eq!(
+            tx_a.lock_row(staged_t, r_staged, LockMode::Shared, LockWait::Wait)
+                .unwrap(),
+            LockOutcome::Acquired
+        );
+        let sp = tx_a.savepoint();
+        tx_a.update(
+            staged_t,
+            r_staged,
+            Row::new(vec![Value::Int64(1), Value::text("updated")]),
+        )
+        .unwrap();
+        tx_a.rollback_to(sp);
+        assert_eq!(
+            tx_a.get_by_pk(staged_t, &[Value::Int64(1)])
+                .unwrap()
+                .unwrap()
+                .1,
+            Row::new(vec![Value::Int64(1), Value::text("private")])
+        );
+
+        // Session A's commit cleanly rejects via FCW (catalog changed) without poisoning.
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "[{storage:?}] concurrent staged CREATE TABLE must fail cleanly with WriteConflict"
+        );
+        tx_c.abort();
+        assert!(!engine.poisoned());
+
+        // Non-conflicting staged CREATE TABLE + lock_row + COMMIT remaps cleanly and survives reopen.
+        {
+            let mut tx_ok = engine.begin();
+            let st_ok = tx_ok
+                .create_table_with_unique_indexes(
+                    TableDefInput {
+                        name: "staged_ok".to_owned(),
+                        columns: vec![
+                            col("id", DataType::Int64, false),
+                            col("val", DataType::Text, false),
+                        ],
+                        primary_key: vec![ColumnId::ZERO],
+                    },
+                    None,
+                    TableConstraints::default(),
+                    vec![],
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(st_ok.is_staged());
+            let r_ok = tx_ok
+                .insert(st_ok, Row::new(vec![Value::Int64(7), Value::text("ok")]))
+                .unwrap();
+            assert_eq!(
+                tx_ok
+                    .lock_row(st_ok, r_ok, LockMode::Exclusive, LockWait::NoWait)
+                    .unwrap(),
+                LockOutcome::Acquired
+            );
+            tx_ok.commit().unwrap();
+        }
+        let ok_tid = engine.begin_read_only().table("staged_ok").unwrap();
+        assert!(!ok_tid.is_staged());
+        assert_eq!(ok_tid, TableId::new(2));
+
+        engine.close().unwrap();
+        let reopened = Engine::open(vfs, config(storage)).unwrap();
+        let ro = reopened.begin_read_only();
+        assert_eq!(ro.table("staged_ok").unwrap(), ok_tid);
+        assert_eq!(
+            ro.get_by_pk(ok_tid, &[Value::Int64(7)]).unwrap().unwrap().1,
+            Row::new(vec![Value::Int64(7), Value::text("ok")])
+        );
+        drop(ro);
+        reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn staged_view_deps_key_ref_overflow_validate_rename_and_derived_index_isolation() {
+    use rizzdb_core::{ForeignKeyAction, ForeignKeyConstraint, TableId, ViewDef, ViewDep};
+
+    let vfs = Arc::new(SimVfs::new(74));
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.memory_budget = 512 * 1024;
+    let engine = Engine::create(vfs.clone(), cfg.clone()).unwrap();
+
+    // 1. Transactional CREATE TABLE + CREATE VIEW must remap ViewDep::Table to committed TableId
+    //    (and TRUNCATE must keep remapping it cleanly without leaving STAGED_ID_BIT in WAL/catalog).
+    let (base_t, _) = engine
+        .create_table(TableDefInput {
+            name: "base_existing".to_owned(),
+            columns: vec![col("id", DataType::Int64, false)],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    {
+        let mut tx = engine.begin();
+        let st = tx
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "v_src".to_owned(),
+                    columns: vec![
+                        col("id", DataType::Int64, false),
+                        col("v", DataType::Int64, false),
+                    ],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints::default(),
+                vec![],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(st.is_staged());
+        tx.create_view(
+            ViewDef {
+                name: "vw_src".to_owned(),
+                sql: "SELECT id, v FROM v_src".to_owned(),
+                columns: vec![
+                    ("id".to_owned(), DataType::Int64),
+                    ("v".to_owned(), DataType::Int64),
+                ],
+                deps: vec![
+                    ViewDep::Table {
+                        table_id: st,
+                        column_id: Some(ColumnId::ZERO),
+                    },
+                    ViewDep::Table {
+                        table_id: st,
+                        column_id: Some(ColumnId::new(1)),
+                    },
+                ],
+            },
+            false,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let committed_v_src = engine.begin_read_only().table("v_src").unwrap();
+    assert!(!committed_v_src.is_staged());
+    {
+        let ro = engine.begin_read_only();
+        let vw = ro.view("vw_src").unwrap();
+        assert!(
+            vw.deps.iter().all(|d| matches!(
+                d,
+                ViewDep::Table { table_id, .. } if *table_id == committed_v_src && !table_id.is_staged()
+            )),
+            "committed view deps must carry remapped committed TableId: {:?}",
+            vw.deps
+        );
+    }
+    // Truncating v_src must also remap the updated view's ViewDep::Table to the new committed ID.
+    let (trunc_v_src, _, _) = engine.truncate_table(committed_v_src).unwrap();
+    assert!(!trunc_v_src.is_staged());
+    assert_ne!(trunc_v_src, committed_v_src);
+    {
+        let ro = engine.begin_read_only();
+        let vw = ro.view("vw_src").unwrap();
+        assert!(
+            vw.deps.iter().all(|d| matches!(
+                d,
+                ViewDep::Table { table_id, .. } if *table_id == trunc_v_src && !table_id.is_staged()
+            )),
+            "post-truncate view deps must carry new committed TableId: {:?}",
+            vw.deps
+        );
+    }
+
+    // 2. Staged table assert_pk_exists inside a rolled-back savepoint must never leave staged
+    //    entries in key_refs / key_ref_overflow that panic CommittedTableId on commit.
+    {
+        let mut tx = engine.begin();
+        tx.insert(base_t, Row::new(vec![Value::Int64(1)])).unwrap();
+        let sp = tx.savepoint();
+        let st_p = tx
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "tmp_p".to_owned(),
+                    columns: vec![col("id", DataType::Int64, false)],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints::default(),
+                vec![],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        for k in 0..32i64 {
+            tx.insert(st_p, Row::new(vec![Value::Int64(k)])).unwrap();
+            assert!(tx.assert_pk_exists(st_p, &[Value::Int64(k)]).unwrap());
+        }
+        tx.rollback_to(sp);
+        // Must commit cleanly without panicking in CommittedTableId::assert_committed.
+        tx.commit().unwrap();
+    }
+
+    // 3. VALIDATE CONSTRAINT followed by RENAME CONSTRAINT in the same txn must still conflict
+    //    with a concurrent parent DELETE committed after read_ts.
+    let (p_ren, _) = engine
+        .create_table(TableDefInput {
+            name: "p_ren".to_owned(),
+            columns: vec![col("id", DataType::Int64, false)],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let (c_ren, _) = engine
+        .create_table(TableDefInput {
+            name: "c_ren".to_owned(),
+            columns: vec![
+                col("id", DataType::Int64, false),
+                col("pid", DataType::Int64, true),
+            ],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let p_row = {
+        let mut seed = engine.begin();
+        let r = seed.insert(p_ren, Row::new(vec![Value::Int64(1)])).unwrap();
+        seed.insert(c_ren, Row::new(vec![Value::Int64(10), Value::Int64(1)]))
+            .unwrap();
+        seed.commit().unwrap();
+        r
+    };
+    {
+        let mut ddl = engine.begin();
+        ddl.add_foreign_key_constraint(
+            c_ren,
+            ForeignKeyConstraint {
+                name: Some("fk_old".to_owned()),
+                columns: vec![ColumnId::new(1)],
+                parent_table: p_ren,
+                parent_columns: vec![ColumnId::ZERO],
+                on_delete: ForeignKeyAction::Restrict,
+                on_update: ForeignKeyAction::Restrict,
+                validated: false,
+            },
+        )
+        .unwrap();
+        ddl.validate_constraint(c_ren, "fk_old").unwrap();
+        ddl.rename_constraint(c_ren, "fk_old", "fk_new").unwrap();
+
+        let mut del = engine.begin();
+        del.delete(p_ren, p_row).unwrap();
+        del.commit().unwrap();
+
+        assert!(
+            matches!(ddl.commit(), Err(Error::WriteConflict { table, .. }) if table == p_ren),
+            "VALIDATE + RENAME CONSTRAINT in same txn must still abort on concurrent parent DELETE"
+        );
+    }
+
+    // 4. Staged CREATE TABLE + INSERT racing a concurrent committed CREATE TABLE with a derived
+    //    bitmap index at the same speculative TableId must return WriteConflict (FCW 1), NOT
+    //    SchemaChanged from prepare_derived_indexes aliasing the concurrent table.
+    {
+        let mut tx_a = engine.begin();
+        let st_a = tx_a
+            .create_table_with_unique_indexes(
+                TableDefInput {
+                    name: "staged_alias_a".to_owned(),
+                    columns: vec![col("id", DataType::Int64, false)],
+                    primary_key: vec![ColumnId::ZERO],
+                },
+                None,
+                TableConstraints::default(),
+                vec![],
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        tx_a.insert(st_a, Row::new(vec![Value::Int64(1)])).unwrap();
+
+        // Concurrently commit table `b` with an extra column + bitmap index on column 1.
+        let (t_b, _) = engine
+            .create_table(TableDefInput {
+                name: "committed_alias_b".to_owned(),
+                columns: vec![
+                    col("id", DataType::Int64, false),
+                    col("tag", DataType::Text, false),
+                ],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        engine
+            .create_index("committed_alias_b_tag_bmp", t_b, ColumnId::new(1))
+            .unwrap();
+        assert_eq!(st_a.remap_staged(t_b.get()), Some(t_b));
+
+        // Must reach FCW 1 and return WriteConflict (NOT SchemaChanged { table: t_b }).
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "staged CREATE TABLE + INSERT racing concurrent table with derived index must fail with WriteConflict"
+        );
+    }
+
+    // Reopen to verify WAL replay & persisted view deps have zero staged IDs.
+    let _ = TableId::ZERO;
+    engine.close().unwrap();
+    let reopened = Engine::open(vfs, cfg).unwrap();
+    let ro = reopened.begin_read_only();
+    let vw = ro.view("vw_src").unwrap();
+    assert!(vw.deps.iter().all(|d| matches!(
+        d,
+        ViewDep::Table { table_id, .. } if *table_id == trunc_v_src && !table_id.is_staged()
+    )));
+    drop(ro);
+    reopened.close().unwrap();
 }

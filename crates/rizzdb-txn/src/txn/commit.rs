@@ -10,7 +10,12 @@ use rizzdb_log::recovery::OwnedPrev;
 use rizzdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 use rizzdb_sync::sync::Ordering;
 
+use super::commit_chunked::TxnSpillResources;
+pub(crate) use super::commit_chunked::build_chunk_mutation;
+use super::commit_validator::CommitValidator;
+pub(super) use super::commit_validator::pressure_scaled_prune_budget;
 use super::{CommitTrace, Txn, TxnKind, WriteOp, prune_then_check_liveness};
+use crate::catalog::CommittedTableId;
 #[cfg(doc)]
 use crate::pipeline::Durability;
 use crate::pipeline::Pending;
@@ -71,212 +76,7 @@ pub(super) struct PreparedDml {
     pub(super) _derived_delta_mem: Option<rizzdb_core::MemoryGuard>,
 }
 
-/// Adapts `MemoryManager(MemoryClass::TxnSpill)` into [`rizzdb_core::Resources`] so
-/// `reader.multi_get` (and its `BudgetedBlobReader`) always pre-reserves externalized blob reads
-/// against `MemoryClass::TxnSpill` — even when `Txn::commit()` runs outside a metered SQL
-/// statement — without latching permanent failure onto the caller's query statement during
-/// adaptive sub-batch halving.
-struct TxnSpillResources {
-    memory: Arc<rizzdb_core::MemoryManager>,
-    held: std::sync::atomic::AtomicU64,
-    inner: rizzdb_core::ctx::SharedResources,
-    weak: std::sync::Weak<Self>,
-}
-
-impl TxnSpillResources {
-    fn new_shared(
-        memory: Arc<rizzdb_core::MemoryManager>,
-        inner: rizzdb_core::ctx::SharedResources,
-    ) -> rizzdb_core::ctx::SharedResources {
-        let this = Arc::new_cyclic(|weak| Self {
-            memory,
-            held: std::sync::atomic::AtomicU64::new(0),
-            inner,
-            weak: weak.clone(),
-        });
-        rizzdb_core::ctx::SharedResources::new(
-            this as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>,
-        )
-    }
-
-    fn try_claim_atomic(&self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let delta = bytes as u64;
-        if !self
-            .memory
-            .try_claim_bounded(rizzdb_core::MemoryClass::TxnSpill, delta)
-        {
-            return false;
-        }
-        self.held
-            .fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
-        true
-    }
-
-    fn release_atomic(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let delta = bytes as u64;
-        let mut cur = self.held.load(std::sync::atomic::Ordering::Relaxed);
-        let released = loop {
-            let take = cur.min(delta);
-            if take == 0 {
-                return;
-            }
-            match self.held.compare_exchange_weak(
-                cur,
-                cur - take,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => break take,
-                Err(actual) => cur = actual,
-            }
-        };
-        self.memory
-            .sub_bytes(rizzdb_core::MemoryClass::TxnSpill, released);
-    }
-}
-
-impl Drop for TxnSpillResources {
-    fn drop(&mut self) {
-        let held = *self.held.get_mut();
-        if held > 0 {
-            self.memory
-                .sub_bytes(rizzdb_core::MemoryClass::TxnSpill, held);
-        }
-    }
-}
-
-impl rizzdb_core::ctx::Resources for TxnSpillResources {
-    fn check_cancel(&self) -> Result<()> {
-        self.inner.get().check_cancel()
-    }
-
-    fn reserve(&self, bytes: usize) -> Result<()> {
-        self.check_cancel()?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        #[cfg(feature = "testing")]
-        let trips_before = self.memory.oom_failpoint_trips();
-        if self.try_claim_atomic(bytes) {
-            return Ok(());
-        }
-        #[cfg(feature = "testing")]
-        let failpoint_tripped = self.memory.oom_failpoint_trips() > trips_before;
-        #[cfg(not(feature = "testing"))]
-        let failpoint_tripped = false;
-        if !failpoint_tripped
-            && self.try_reclaim_and_retry(bytes, &mut || self.try_claim_atomic(bytes))
-        {
-            return Ok(());
-        }
-        Err(self
-            .memory
-            .budget_exceeded_error(rizzdb_core::MemoryClass::TxnSpill, bytes as u64))
-    }
-
-    fn release(&self, bytes: usize) {
-        self.release_atomic(bytes);
-    }
-
-    fn try_claim_lock_free(&self, bytes: usize) -> bool {
-        if self.inner.get().check_cancel().is_err() {
-            return false;
-        }
-        self.try_claim_atomic(bytes)
-    }
-
-    fn release_lock_free(&self, bytes: usize) {
-        self.release_atomic(bytes);
-    }
-
-    fn try_reclaim_for(&self, bytes: usize) -> bool {
-        self.memory
-            .try_reclaim_for_class(rizzdb_core::MemoryClass::TxnSpill, bytes as u64)
-    }
-
-    fn try_reclaim_and_retry(&self, bytes: usize, retry: &mut dyn FnMut() -> bool) -> bool {
-        self.memory
-            .with_reclaim_retry(rizzdb_core::MemoryClass::TxnSpill, bytes as u64, retry)
-    }
-
-    #[cfg(feature = "testing")]
-    fn oom_failpoint_trips(&self) -> u64 {
-        self.memory.oom_failpoint_trips()
-    }
-
-    fn remaining_bytes(&self) -> Option<usize> {
-        let cap = self
-            .memory
-            .fair_budget(rizzdb_core::MemoryClass::TxnSpill, 0);
-        let used = self.memory.used(rizzdb_core::MemoryClass::TxnSpill);
-        Some(usize::try_from(cap.saturating_sub(used)).unwrap_or(usize::MAX))
-    }
-
-    fn statement(&self) -> rizzdb_core::ctx::SharedResources {
-        self.tracked_resources()
-    }
-
-    fn tracked_resources(&self) -> rizzdb_core::ctx::SharedResources {
-        match self.weak.upgrade() {
-            Some(this) => rizzdb_core::ctx::SharedResources::new(
-                this as Arc<dyn rizzdb_core::ctx::Resources + Send + Sync>,
-            ),
-            None => rizzdb_core::ctx::SharedResources::default(),
-        }
-    }
-
-    fn statement_micros(&self) -> i64 {
-        self.inner.get().statement_micros()
-    }
-
-    fn hash_seed(&self) -> (u64, u64) {
-        self.inner.get().hash_seed()
-    }
-}
-
 impl<'e> Txn<'e> {
-    /// The first conflict of the write set against the recent-change table: row conflicts of
-    /// updates and deletes in write-set order, then key conflicts of inserts in key order (as
-    /// in P0). `keys[i]` is the key of the `i`-th write (`None` for a keyless table).
-    pub(super) fn find_conflict(
-        &self,
-        conflicts: &crate::conflict::ConflictTable,
-        keys: &[Option<Key>],
-        read_ts: Timestamp,
-    ) -> Option<(TableId, ConflictTarget)> {
-        let writes = self.state.overlay.unspilled_writes();
-        for ((t, id), op) in writes {
-            let rewrites = op.rewrites();
-            if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
-                return Some((*t, ConflictTarget::Row(*id)));
-            }
-        }
-        let inserted: BTreeSet<(TableId, &Key)> = writes
-            .iter()
-            .zip(keys)
-            .filter_map(|(((t, _), op), key)| {
-                matches!(op, WriteOp::Insert(_))
-                    .then(|| key.as_ref().map(|k| (*t, k)))
-                    .flatten()
-            })
-            .collect();
-        inserted
-            .into_iter()
-            .find(|(t, key)| {
-                self.def_of(*t)
-                    .ok()
-                    .and_then(|d| d.primary_key_index)
-                    .is_some_and(|pk_id| conflicts.index_changed_after(*t, pk_id, key, read_ts))
-            })
-            .map(|(t, key)| (t, ConflictTarget::Key(key.clone())))
-    }
-
     /// Debug cross-check: checks `changed_after` and `key_changed_after` on authorities that
     /// support them, and verifies whether a row the transaction rewrites was reclaimed. Runs
     /// under the read guard: the caller judges the verdict only if
@@ -432,8 +232,7 @@ impl<'e> Txn<'e> {
         // so the error is returned as is and nothing is poisoned.
         // Track where a commit spends its time (measurement only).
         let locks_enabled = self.engine.locks.enabled();
-        #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
-        let now = || locks_enabled.then(std::time::Instant::now);
+        let now = || locks_enabled.then(measure_now);
         let started = now();
         let (mut prepared, tables) = match self.prepare() {
             Ok(prepared) => prepared,
@@ -731,6 +530,20 @@ impl<'e> Txn<'e> {
         // `writes` is keyed by `(TableId, RowId)`, so entries for each table are contiguous.
         let mut iter = writes.iter().peekable();
         while let Some(&(&(table_id, _), _)) = iter.peek() {
+            // Newly created tables in a staged-DDL transaction never have pre-existing committed
+            // derived indexes; skipping them avoids querying global registries at a speculative
+            // remapped `TableId` before FCW 1 runs inside `CommitSection` (`ADR-0060`).
+            if self
+                .state
+                .staged_ddl
+                .as_ref()
+                .is_some_and(|s| s.created_tables.contains(&table_id))
+            {
+                while iter.peek().is_some_and(|&(&(t, _), _)| t == table_id) {
+                    iter.next();
+                }
+                continue;
+            }
             let bm_ixs = self.engine.bitmap_segments.indexes_of_table(table_id);
             let fts_ixs = self.engine.fts.indexes_of(table_id);
             let jbm_ixs = self.engine.json_bitmaps.indexes_of(table_id);
@@ -1277,9 +1090,10 @@ impl<'e> Txn<'e> {
                 .find_conflict(&section.conflicts, keys, trace.visible)
                 .is_some()
                 || self.state.overlay.unspilled_writes().keys().any(|(t, _)| {
-                    section
-                        .conflicts
-                        .table_bulk_loaded_after(*t, self.snapshot.read_ts)
+                    section.conflicts.table_bulk_loaded_after(
+                        CommittedTableId::assert_committed(*t),
+                        self.snapshot.read_ts,
+                    )
                 })
             {
                 verdict.p0 = None;
@@ -1289,72 +1103,34 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        self.validate_index_and_key_ref_conflicts(&section.conflicts, tuples)?;
+        let store = &*section.catalog;
+        let latest = store.catalog.latest_catalog_version();
+        let empty_created = BTreeSet::new();
+        self.validate_index_and_key_ref_conflicts(
+            &section.conflicts,
+            store,
+            latest,
+            &empty_created,
+            tuples,
+        )?;
         let catalog_version = {
-            // Review finding 1: the section's snapshot, never the transaction's own (the check
-            // exists to see DDL committed after the transaction began).
-            let store = &*section.catalog;
-            let latest = store.catalog.latest_catalog_version();
-            // ADR-0020: checked inside the section, so no DDL can interleave after the check; a
-            // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows
-            // of the old slot count.
-            if latest != self.snapshot.catalog_version {
-                // Every written table — including delete-only transactions — must still exist in
-                // the latest catalog, and puts must match its shape before checking ordered index
-                // versions (matching the normative model order; ADR-0020, ADR-0029 decision 5).
-                let writes = self.state.overlay.unspilled_writes();
-                let written: BTreeSet<TableId> = writes.keys().map(|(t, _)| *t).collect();
-                for &t in &written {
-                    let _ = store.catalog.table_def(latest, t)?;
-                }
-                let mut last = None;
-                // Deletes carry no row, so only puts are exposed to a slot-count change.
-                for (&(t, _), op) in writes {
-                    if last == Some(t) || matches!(op, WriteOp::Delete(..)) {
-                        continue;
-                    }
-                    last = Some(t);
-                    let def = store.catalog.table_def(latest, t)?;
-                    if def.evolution.shape_version > self.snapshot.catalog_version.get() {
-                        return Err(Error::SchemaChanged { table: t });
-                    }
-                }
-                for &t in &written {
-                    if store.catalog.index_version(latest, t)
-                        != store
-                            .catalog
-                            .index_version(self.snapshot.catalog_version, t)
-                    {
-                        return Err(Error::SchemaChanged { table: t });
-                    }
-                }
-                // Referenced parent tables must also remain live (catching concurrent DROP or
-                // TRUNCATE of a parent table, or DROP INDEX of a referenced unique index).
-                for (t, index) in self
-                    .state
-                    .key_refs
-                    .iter()
-                    .map(|(t, idx, _)| (*t, *idx))
-                    .chain(self.state.key_ref_overflow.iter().copied())
-                {
-                    let def = store.catalog.table_def(latest, t)?;
-                    if def.primary_key_index != Some(index)
-                        && store.catalog.index_version(latest, t)
-                            != store
-                                .catalog
-                                .index_version(self.snapshot.catalog_version, t)
-                    {
-                        return Err(Error::SchemaChanged { table: t });
-                    }
-                }
-            }
-            if !section.staged_unique_building.is_empty() {
-                for &(t, _) in self.state.overlay.unspilled_writes().keys() {
-                    if section.staged_unique_building.contains_key(&t) {
-                        return Err(Error::SchemaChanged { table: t });
-                    }
-                }
-            }
+            let writes = self.state.overlay.unspilled_writes();
+            let written: BTreeSet<TableId> = writes.keys().map(|(t, _)| *t).collect();
+            let put_tables: BTreeSet<TableId> = writes
+                .iter()
+                .filter(|(_, op)| !matches!(op, WriteOp::Delete(..)))
+                .map(|(&(t, _), _)| t)
+                .collect();
+            CommitValidator::validate_dml_table_fences(
+                store,
+                latest,
+                self.snapshot.catalog_version,
+                &written,
+                &put_tables,
+                &section.staged_unique_building,
+                &self.state.key_refs,
+                &self.state.key_ref_overflow,
+            )?;
             latest
         };
         // docs/internals/indexes-and-segments.md: on every commit, after the `index_version` rule, a secondary
@@ -1386,105 +1162,6 @@ impl<'e> Txn<'e> {
             catalog_version,
             mutations,
         }))
-    }
-
-    #[inline]
-    fn is_pk_index(&self, table: TableId, index: rizzdb_core::IndexId) -> bool {
-        self.def_of(table).ok().and_then(|d| d.primary_key_index) == Some(index)
-    }
-
-    /// Validates secondary unique-index writes (`ADR-0029` decision 4) and symmetric parent/child
-    /// key-existence references (`ADR-0017`, `ADR-0090`) against `conflicts` after `read_ts`.
-    pub(super) fn validate_index_and_key_ref_conflicts(
-        &self,
-        conflicts: &crate::conflict::ConflictTable,
-        tuples: &rizzdb_index::ordered::WriteIndexes,
-    ) -> Result<()> {
-        if let Some(t) = tuples.taken.iter().find(|t| {
-            !self.is_pk_index(t.table, t.index)
-                && conflicts.index_changed_after(t.table, t.index, &t.prefix, self.snapshot.read_ts)
-        }) {
-            return Err(Error::WriteConflict {
-                table: t.table,
-                target: ConflictTarget::IndexKey {
-                    index: t.index,
-                    key: Box::new(t.prefix.clone()),
-                },
-            });
-        }
-        // 1. Child side: any referenced parent key freed after `read_ts` aborts this commit.
-        for (table, index, key) in &self.state.key_refs {
-            if conflicts.index_freed_after(*table, *index, key, self.snapshot.read_ts) {
-                let target = if self.is_pk_index(*table, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: Box::new(key.clone()),
-                    }
-                };
-                return Err(Error::WriteConflict {
-                    table: *table,
-                    target,
-                });
-            }
-        }
-        for &(table, index) in &self.state.key_ref_overflow {
-            if conflicts.any_index_freed_after(table, index, self.snapshot.read_ts) {
-                return Err(Error::WriteConflict {
-                    table,
-                    target: ConflictTarget::Row(RowId::new(0)),
-                });
-            }
-        }
-        // 2. Parent side: deleting a primary key or freeing a unique-index tuple conflicts if a
-        //    concurrent commit asserted existence of that key after `read_ts`.
-        for (t, index, key) in &tuples.freed {
-            if conflicts.index_referenced_after(*t, *index, key, self.snapshot.read_ts) {
-                let target = if self.is_pk_index(*t, *index) {
-                    ConflictTarget::Key(key.clone())
-                } else {
-                    ConflictTarget::IndexKey {
-                        index: *index,
-                        key: Box::new(key.clone()),
-                    }
-                };
-                return Err(Error::WriteConflict { table: *t, target });
-            }
-        }
-        Ok(())
-    }
-
-    /// Records a sequenced commit's written rows, unique-index tuples, key references, and any
-    /// overflow markers into `section.conflicts` and updates the conflict-table byte counter.
-    pub(super) fn record_commit_conflicts(
-        &self,
-        section: &mut crate::CommitGuard<'_>,
-        commit_ts: Timestamp,
-        tuples: rizzdb_index::ordered::WriteIndexes,
-    ) {
-        section.conflicts.record_with_refs(
-            commit_ts,
-            self.state.overlay.unspilled_writes().keys().copied(),
-            tuples
-                .taken
-                .into_iter()
-                .map(|t| (t.table, t.index, t.prefix)),
-            tuples.freed,
-            self.state.key_refs.iter().cloned(),
-        );
-        if !self.state.key_ref_overflow.is_empty() {
-            let mut overflow = crate::conflict::ChunkedCommitConflict::new(commit_ts);
-            for &(t, idx) in &self.state.key_ref_overflow {
-                overflow.ref_indexes.insert((t, idx));
-            }
-            overflow.finalize_bytes();
-            section.conflicts.record_chunked(overflow);
-        }
-        self.engine
-            .lsm_env
-            .counters
-            .set_conflict_bytes(section.conflicts.heap_bytes());
     }
 
     /// The rest of the sequence step, in the commit section (ADR-0023 decision 2.2): append
@@ -1583,566 +1260,6 @@ impl<'e> Txn<'e> {
         section.mark(crate::anatomy::CommitPhase::Sequence);
         Ok(())
     }
-
-    /// Commits a chunked transaction (`ADR-0081`): streams the merged write set into
-    /// `KIND_TXN_CHUNK` frames outside the commit lock, validates against `ConflictTable` in
-    /// `O(concurrent commits)` under the lock, appends `KIND_TXN_COMMIT`, and queues streaming
-    /// publication with bounded-memory L0 flushes.
-    fn commit_chunked(mut self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
-        // Target encoded payload size per WAL chunk (3 MiB, safely below `MAX_CHUNK = 4 MiB`).
-        const CHUNK_TARGET_BYTES: usize = 3 * 1024 * 1024;
-
-        if let Err(e) = self.finish_staged_blobs() {
-            return (Err(e), None);
-        }
-        let engine = &*self.engine;
-        let locks_enabled = engine.locks.enabled();
-        #[allow(clippy::disallowed_methods)] // Clock seam: measurement only
-        let now = || locks_enabled.then(std::time::Instant::now);
-        let started = now();
-        if let Err(e) = self.enter() {
-            return (Err(e), None);
-        }
-
-        // Collect touched tables from both in-memory and spilled write sets.
-        let mut ids = self.state.overlay.touched_tables();
-
-        let mut tables: Vec<Arc<Table>> = Vec::with_capacity(ids.len());
-        let mut defs: BTreeMap<TableId, rizzdb_core::TableDef> = BTreeMap::new();
-        let mut ordered_ixs: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
-        for &t in &ids {
-            let def = match self.def_of(t) {
-                Ok(d) => d.clone(),
-                Err(e) => return (Err(e), None),
-            };
-            let ixs = match self.ordered_of(t) {
-                Ok(v) => v,
-                Err(e) => return (Err(e), None),
-            };
-            tables.push(self.authority_of(t));
-            defs.insert(t, def);
-            ordered_ixs.insert(t, ixs);
-        }
-
-        for table in &tables {
-            if let Err(e) = table
-                .sink
-                .admit_write()
-                .and_then(|()| engine.admit_storage(table))
-            {
-                return (Err(e), None);
-            }
-        }
-        if let Err(e) = self.enter() {
-            return (Err(e), None);
-        }
-
-        // Pin WAL segments before appending the first chunk so checkpoint cleanup and online
-        // backups cannot drop the active segment holding chunk 0 (`ADR-0081`). Acquire
-        // `bulk_gate` shared while registering the in-flight `WalHold` so a concurrent direct
-        // `bulk_load` holding `bulk_gate` exclusively either observes this hold (and falls back
-        // to WAL-logged load) or finishes rolling the WAL before chunk 0 is written (`docs/internals/storage-and-wal.md`).
-        let wal_hold = {
-            let _bulk_read = engine.commit.bulk_gate.read();
-            let wal_pin_ts = engine
-                .commit
-                .wal_segments
-                .current_segment_first_ts()
-                .map(|ts| Timestamp::new(ts.get().saturating_sub(1)))
-                .unwrap_or_else(|| {
-                    Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire))
-                });
-            engine.commit.wal_holds.hold_wal(wal_pin_ts)
-        };
-
-        let mut conflict_summary = crate::conflict::ChunkedCommitConflict::new(Timestamp::ZERO);
-        let mut has_puts: BTreeSet<TableId> = BTreeSet::new();
-        let mut max_seqs: BTreeMap<TableId, u64> = BTreeMap::new();
-        let mut chunk_mutations: Vec<RowMutation> = Vec::new();
-        let mut chunk_bytes: usize = 32;
-        let mut chunk_index: u32 = 0;
-        let mut chunks_crc: u32 = 0;
-
-        let append_wal_abort = || {
-            if matches!(
-                engine.commit.wal_appender.append_abort(self.txn_id),
-                Err(Error::CommitOutcomeUnknown | Error::Poisoned)
-            ) {
-                engine.poison();
-            }
-        };
-
-        let flush_chunk = |chunk_mutations: &mut Vec<RowMutation>,
-                           chunk_bytes: &mut usize,
-                           chunk_index: &mut u32,
-                           chunks_crc: &mut u32|
-         -> Result<()> {
-            if chunk_mutations.is_empty() {
-                return Ok(());
-            }
-            let chunk = rizzdb_log::TxnChunkRecord {
-                txn_id: self.txn_id,
-                chunk_no: *chunk_index,
-                mutations: std::mem::take(chunk_mutations),
-            };
-            let (crc, _seg_ts) = match engine.commit.wal_appender.append_chunk(&chunk) {
-                Ok(v) => v,
-                Err(e @ (Error::CommitOutcomeUnknown | Error::Poisoned)) => {
-                    engine.poison();
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            };
-            *chunks_crc = rizzdb_log::codec::accumulate_chunks_crc(*chunks_crc, crc);
-            *chunk_index = chunk_index
-                .checked_add(1)
-                .ok_or(Error::TransactionTooLarge { size: usize::MAX })?;
-            *chunk_bytes = 32;
-            Ok(())
-        };
-
-        let mut append_err: Option<Error> = None;
-        let mut feed_entry = |t: TableId, id: RowId, op: WriteOp| -> bool {
-            if matches!(op, WriteOp::Cancelled) {
-                return true;
-            }
-            let def = &defs[&t];
-            let ixs = ordered_ixs.get(&t).map_or(&[][..], Vec::as_slice);
-            if let Err(e) = check_write_encoded_key_lens(
-                t,
-                id,
-                &op,
-                def,
-                ixs,
-                &self.state.indexes,
-                engine.blob_reader.as_ref(),
-            ) {
-                append_err = Some(e);
-                return false;
-            }
-            let est = super::write::estimate_write_op_bytes(&op);
-            if !chunk_mutations.is_empty()
-                && chunk_bytes.saturating_add(est) > CHUNK_TARGET_BYTES
-                && let Err(e) = flush_chunk(
-                    &mut chunk_mutations,
-                    &mut chunk_bytes,
-                    &mut chunk_index,
-                    &mut chunks_crc,
-                )
-            {
-                append_err = Some(e);
-                return false;
-            }
-            if !matches!(op, WriteOp::Delete(..)) {
-                has_puts.insert(t);
-            }
-            conflict_summary.note_row(t, id);
-            if def.has_primary_key() || ixs.iter().any(|ix| ix.unique) {
-                conflict_summary.note_key_table(t);
-            }
-            let next_seq = id.sequence.saturating_add(1);
-            max_seqs
-                .entry(t)
-                .and_modify(|s| *s = (*s).max(next_seq))
-                .or_insert(next_seq);
-            let (m, _, _, _) =
-                build_chunk_mutation(t, id, op, def, &[], &self.state.indexes, None, false)
-                    .expect("build_deltas=false never reads blobs");
-            chunk_mutations.push(m);
-            chunk_bytes = chunk_bytes.saturating_add(est);
-            true
-        };
-
-        match self.state.overlay.merged_all_iter() {
-            Ok(Some(mut iter)) => loop {
-                match iter.next_entry() {
-                    Ok(Some((t, id, op))) => {
-                        if !feed_entry(t, id, op) {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        append_err = Some(e);
-                        break;
-                    }
-                }
-            },
-            Ok(None) => {
-                for (&(t, id), op) in self.state.overlay.unspilled_writes() {
-                    if !feed_entry(t, id, op.clone()) {
-                        break;
-                    }
-                }
-            }
-            Err(e) => append_err = Some(e),
-        }
-        if append_err.is_none()
-            && let Err(e) = flush_chunk(
-                &mut chunk_mutations,
-                &mut chunk_bytes,
-                &mut chunk_index,
-                &mut chunks_crc,
-            )
-        {
-            append_err = Some(e);
-        }
-
-        if let Some(e) = append_err {
-            if chunk_index > 0 {
-                append_wal_abort();
-            }
-            drop(wal_hold);
-            return (Err(e), None);
-        }
-
-        // All buffered/spilled writes cancelled out (e.g. spilled inserts later deleted).
-        if chunk_index == 0 {
-            drop(wal_hold);
-            return (self.enter().map(|()| None), None);
-        }
-
-        // Drop tables whose buffered/spilled writes all cancelled out so post-chunk schema checks
-        // and derived-index preparation only inspect tables with live mutations.
-        ids.retain(|t| max_seqs.contains_key(t));
-        tables.retain(|t| max_seqs.contains_key(&t.id));
-        defs.retain(|t, _| max_seqs.contains_key(t));
-        ordered_ixs.retain(|t, _| max_seqs.contains_key(t));
-        let written: Vec<crate::table::LsmStorage> = if engine.tasks.executor.is_some() {
-            tables.iter().filter_map(|t| t.storage().cloned()).collect()
-        } else {
-            Vec::new()
-        };
-
-        for (t, idx, k) in &self.state.key_refs {
-            conflict_summary.note_key_ref(*t, *idx, k.clone());
-        }
-        for &(t, idx) in &self.state.key_ref_overflow {
-            conflict_summary.ref_indexes.insert((t, idx));
-        }
-        conflict_summary.finalize_bytes();
-        let unprobed_unique = self.state.indexes.unprobed_unique_indexes();
-        let prepared_at = now();
-
-        // Sequence step: enter commit section, validate, append `KIND_TXN_COMMIT`, and queue.
-        let mut section = match crate::commit_fence::CommitFence::enter_txn(engine) {
-            Ok(section) => section,
-            Err(e) => {
-                append_wal_abort();
-                drop(wal_hold);
-                return (Err(e), None);
-            }
-        };
-        let entered_at = now();
-        let trace = CommitTrace {
-            assigned: Timestamp::new(engine.commit.assigned_ts.load(Ordering::Acquire)),
-            visible: Timestamp::new(engine.commit.visible_ts.load(Ordering::Acquire)),
-        };
-
-        let abort_and_return = |mut section: crate::CommitGuard<'_>,
-                                wal_hold: rizzdb_log::checkpoint::WalHold,
-                                err: Error|
-         -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
-            section.mark(crate::anatomy::CommitPhase::Validate);
-            drop(section);
-            append_wal_abort();
-            drop(wal_hold);
-            (Err(err), Some(trace))
-        };
-
-        let budget = pressure_scaled_prune_budget(engine, self.state.key_refs.len());
-        let live_res = prune_then_check_liveness(
-            &mut section.conflicts,
-            &engine.snapshots.conflict_horizon,
-            budget,
-            || self.enter(),
-        );
-        engine
-            .lsm_env
-            .counters
-            .set_conflict_bytes(section.conflicts.heap_bytes());
-        if let Err(e) = live_res {
-            return abort_and_return(section, wal_hold, e);
-        }
-
-        if let Some((table, target)) = section
-            .conflicts
-            .find_chunked_conflict(&conflict_summary, self.snapshot.read_ts)
-        {
-            return abort_and_return(section, wal_hold, Error::WriteConflict { table, target });
-        }
-
-        for (table, index, key) in &self.state.key_refs {
-            if section
-                .conflicts
-                .index_freed_after(*table, *index, key, self.snapshot.read_ts)
-            {
-                let target =
-                    if self.def_of(*table).ok().and_then(|d| d.primary_key_index) == Some(*index) {
-                        ConflictTarget::Key(key.clone())
-                    } else {
-                        ConflictTarget::IndexKey {
-                            index: *index,
-                            key: Box::new(key.clone()),
-                        }
-                    };
-                return abort_and_return(
-                    section,
-                    wal_hold,
-                    Error::WriteConflict {
-                        table: *table,
-                        target,
-                    },
-                );
-            }
-        }
-        for &(table, index) in &self.state.key_ref_overflow {
-            if section
-                .conflicts
-                .any_index_freed_after(table, index, self.snapshot.read_ts)
-            {
-                return abort_and_return(
-                    section,
-                    wal_hold,
-                    Error::WriteConflict {
-                        table,
-                        target: ConflictTarget::Row(RowId::new(0)),
-                    },
-                );
-            }
-        }
-
-        // Schema checks against latest catalog (written tables and referenced FK parents).
-        let catalog_version = {
-            let store = &*section.catalog;
-            let latest = store.catalog.latest_catalog_version();
-            if latest != self.snapshot.catalog_version {
-                for &t in &ids {
-                    if let Err(e) = store.catalog.table_def(latest, t) {
-                        return abort_and_return(section, wal_hold, e);
-                    }
-                }
-                for &t in &has_puts {
-                    let def = match store.catalog.table_def(latest, t) {
-                        Ok(d) => d,
-                        Err(e) => return abort_and_return(section, wal_hold, e),
-                    };
-                    if def.evolution.shape_version > self.snapshot.catalog_version.get() {
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::SchemaChanged { table: t },
-                        );
-                    }
-                }
-                for &t in &ids {
-                    if store.catalog.index_version(latest, t)
-                        != store
-                            .catalog
-                            .index_version(self.snapshot.catalog_version, t)
-                    {
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::SchemaChanged { table: t },
-                        );
-                    }
-                }
-                // Referenced parent tables must remain live and keep their referenced unique
-                // index version (matching `validate_and_assign`).
-                for (t, index) in self
-                    .state
-                    .key_refs
-                    .iter()
-                    .map(|(t, idx, _)| (*t, *idx))
-                    .chain(self.state.key_ref_overflow.iter().copied())
-                {
-                    let def = match store.catalog.table_def(latest, t) {
-                        Ok(d) => d,
-                        Err(e) => return abort_and_return(section, wal_hold, e),
-                    };
-                    if def.primary_key_index != Some(index)
-                        && store.catalog.index_version(latest, t)
-                            != store
-                                .catalog
-                                .index_version(self.snapshot.catalog_version, t)
-                    {
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::SchemaChanged { table: t },
-                        );
-                    }
-                }
-            }
-            if !section.staged_unique_building.is_empty() {
-                for &t in &ids {
-                    if section.staged_unique_building.contains_key(&t) {
-                        return abort_and_return(
-                            section,
-                            wal_hold,
-                            Error::SchemaChanged { table: t },
-                        );
-                    }
-                }
-            }
-            latest
-        };
-
-        // docs/internals/indexes-and-segments.md: reject if any secondary unique index that was not complete when
-        // probed has completed by commit time.
-        for &(t, idx) in &unprobed_unique {
-            if defs.get(&t).and_then(|d| d.primary_key_index) == Some(idx) {
-                continue;
-            }
-            if let Some(table) = tables.iter().find(|h| h.id == t)
-                && table.sink.index_complete(idx)
-            {
-                return abort_and_return(section, wal_hold, Error::SchemaChanged { table: t });
-            }
-        }
-
-        section.mark(crate::anatomy::CommitPhase::Validate);
-        let commit_ts = section.durable.meta().visible_ts.next();
-        assert_eq!(
-            commit_ts,
-            trace.assigned.next(),
-            "the durable meta is appended through assigned_ts"
-        );
-
-        let txn_commit = rizzdb_log::TxnCommitRecord {
-            commit_ts,
-            txn_id: self.txn_id,
-            catalog_version,
-            chunk_count: chunk_index,
-            chunks_crc,
-            mutations: Vec::new(),
-        };
-        let max_seqs_slice: Vec<(TableId, u64)> = max_seqs.into_iter().collect();
-        match section
-            .durable
-            .append_txn_commit(&txn_commit, &max_seqs_slice)
-        {
-            Ok(()) => {
-                if let Some(staged) = self.state.staged_blobs.as_mut() {
-                    staged.mark_handed_off();
-                    engine.blobs.record_committed(staged.entries_at(commit_ts));
-                }
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => {
-                return abort_and_return(section, wal_hold, e);
-            }
-            Err(Error::Poisoned) => {
-                engine.poison();
-                drop(section);
-                drop(wal_hold);
-                return (Err(Error::Poisoned), Some(trace));
-            }
-            Err(Error::CommitOutcomeUnknown) => {
-                if let Some(staged) = self.state.staged_blobs.as_mut() {
-                    staged.mark_handed_off();
-                }
-                engine.poison();
-                drop(section);
-                drop(wal_hold);
-                return (Err(Error::CommitOutcomeUnknown), Some(trace));
-            }
-            Err(e) => panic!("engine bug: durable layer rejected validated chunked commit: {e}"),
-        }
-        section.mark_wal();
-
-        conflict_summary.commit_ts = commit_ts;
-        section.conflicts.record_chunked(conflict_summary);
-        engine
-            .lsm_env
-            .counters
-            .set_conflict_bytes(section.conflicts.heap_bytes());
-        section.mark(crate::anatomy::CommitPhase::Record);
-
-        match section.durable.sync_point() {
-            Ok(point) => engine.commit.leader.set_point(&engine.locks, point),
-            Err(_) => {
-                engine.poison();
-                drop(section);
-                drop(wal_hold);
-                return (Err(Error::CommitOutcomeUnknown), Some(trace));
-            }
-        }
-        engine
-            .commit
-            .durable_ts
-            .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
-        engine
-            .commit
-            .assigned_ts
-            .store(commit_ts.get(), Ordering::Release);
-
-        // Placeholder commit record with `commit_ts` so `Pending::ts()` and queue ordering work
-        // identically; `Pending::chunked` carries the actual streaming write set.
-        let placeholder = Record::Commit(CommitRecord {
-            commit_ts,
-            txn_id: self.txn_id,
-            catalog_version,
-            mutations: Vec::new(),
-        });
-        let (spilled, writes) = self.state.overlay.take_for_chunked_commit();
-        section.queue.push_back(Pending {
-            record: placeholder,
-            prevs: Vec::new(),
-            images: Vec::new(),
-            deltas: Vec::new(),
-            bitmap_deltas: Default::default(),
-            fts_deltas: Default::default(),
-            jbm_deltas: Default::default(),
-            tables,
-            durability: self.durability,
-            chunked: Some(Box::new(crate::pipeline::PendingChunked {
-                commit_ts,
-                txn_id: self.txn_id,
-                catalog_version,
-                spilled,
-                writes,
-                indexes: std::mem::take(&mut self.state.indexes),
-                defs,
-                ordered_ixs,
-                wal_hold: Some(wal_hold),
-            })),
-        });
-        crate::pipeline::refresh_pending_sync(&section.queue, &engine.commit.lowest_pending_sync);
-        section.mark(crate::anatomy::CommitPhase::Sequence);
-        drop(section);
-        let sequenced_at = now();
-
-        let times = std::cell::Cell::new(Default::default());
-        let visible = engine.await_visible(commit_ts, started.map(|_| &times));
-        if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
-            (started, prepared_at, entered_at, sequenced_at)
-        {
-            engine
-                .commit
-                .commit_times
-                .record(&crate::anatomy::CommitBreakdown {
-                    total: t0.elapsed(),
-                    prepare: t1 - t0,
-                    section_wait: t2 - t1,
-                    sequence: t3 - t2,
-                    visible_wait: t3.elapsed(),
-                    publish: times.get().0,
-                    own_sync: times.get().1,
-                });
-        }
-        self.release_row_locks();
-        self.state.write_mem_guard.clear();
-        self.state.spill_consumer = None;
-        drop(self.pin);
-        if visible {
-            engine.reconcile_memory_budget();
-            engine.wake_after_commit(&written);
-            (Ok(Some(commit_ts)), Some(trace))
-        } else {
-            (Err(Error::CommitOutcomeUnknown), Some(trace))
-        }
-    }
 }
 
 /// Builds the primary-key `IndexDelta` (and optionally records taken/freed tuples for conflict
@@ -2198,136 +1315,6 @@ pub(super) fn pk_index_delta(
         | WriteOp::Delete(None, _)
         | WriteOp::Cancelled => None,
     }
-}
-
-/// Computes the `ConflictTable` prune budget scaled up under `ResidentMeta` memory pressure
-/// (`ADR-0019`, `ADR-0014`), shared across normal, chunked, and DDL commits.
-///
-/// Under `ResidentMeta` / `ConflictTable` pressure (for example between background GC ticks or
-/// under `Maintenance::Manual`), also refreshes `conflict_horizon` with an O(1) non-expiring
-/// peek of the oldest active read-write snapshot pin so aggressive pruning actually reclaims
-/// obsolete entries rather than spinning against a stale horizon.
-pub(super) fn pressure_scaled_prune_budget(engine: &crate::EngineInner, recorded: usize) -> usize {
-    let base_batch = engine.config.test_conflict_prune_batch();
-    let resident_share = engine
-        .lsm_env
-        .memory
-        .share(rizzdb_core::MemoryClass::ResidentMeta);
-    let conflict_bytes = engine.lsm_env.counters.conflict_bytes();
-    let over_half = conflict_bytes > resident_share / 2
-        || engine
-            .lsm_env
-            .memory
-            .is_over_share(rizzdb_core::MemoryClass::ResidentMeta);
-    if over_half && conflict_bytes > 0 {
-        let conflict = engine
-            .snapshots
-            .registry
-            .current_horizons(&engine.commit.visible_ts)
-            .conflict;
-        engine
-            .snapshots
-            .conflict_horizon
-            .fetch_max(conflict.get(), std::sync::atomic::Ordering::Release);
-    }
-    let batch = if conflict_bytes > resident_share {
-        base_batch.saturating_mul(16)
-    } else if over_half {
-        base_batch.saturating_mul(4)
-    } else {
-        base_batch
-    };
-    crate::conflict::ConflictTable::prune_budget(batch, recorded)
-}
-
-/// Validates encoded primary-key and secondary ordered-index key lengths for one write operation
-/// before appending a chunked WAL frame (`docs/internals/storage-and-wal.md`, `ADR-0081`).
-fn check_write_encoded_key_lens(
-    t: TableId,
-    id: RowId,
-    op: &WriteOp,
-    def: &rizzdb_core::TableDef,
-    ixs: &[OrderedIx],
-    indexes: &rizzdb_index::ordered::TxnIndexes,
-    blob_reader: &dyn rizzdb_core::BlobReader,
-) -> Result<()> {
-    if let WriteOp::Insert(row) = op
-        && def.primary_key_index.is_some()
-        && let Some(pk) = def.key_of(row)
-    {
-        rizzdb_core::check_encoded_key_len(
-            pk.as_bytes()
-                .len()
-                .saturating_add(rizzdb_core::key::ROW_SUFFIX),
-        )?;
-    }
-    let active_ixs: Vec<OrderedIx>;
-    let ixs: &[OrderedIx] = if let WriteOp::Patch(_, changed, ..) = op {
-        active_ixs = ixs
-            .iter()
-            .filter(|ix| {
-                ix.referenced_columns().iter().any(|c| changed.contains(c))
-                    || indexes.has_old_for(t, id, ix.id)
-            })
-            .cloned()
-            .collect();
-        &active_ixs
-    } else {
-        ixs
-    };
-    if ixs.is_empty()
-        || !ixs
-            .iter()
-            .any(|ix| ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions())
-    {
-        return Ok(());
-    }
-    let after = match op {
-        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => row,
-        WriteOp::Delete(..) | WriteOp::Cancelled => return Ok(()),
-    };
-    let resolved = if after.has_blobs() {
-        let mut ix_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
-        let mut plain_var_cols: Vec<rizzdb_core::ColumnId> = Vec::new();
-        for ix in ixs {
-            if ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions() {
-                for &c in ix.referenced_columns() {
-                    if !ix_cols.contains(&c) {
-                        ix_cols.push(c);
-                    }
-                }
-                if let Some(plain) = ix.plain_full_columns()
-                    && ix.has_variable_key_column()
-                {
-                    for &c in plain {
-                        if !plain_var_cols.contains(&c) {
-                            plain_var_cols.push(c);
-                        }
-                    }
-                }
-            }
-        }
-        for &c in &plain_var_cols {
-            if let Some((_, bref)) = after.blob_at(c.index()) {
-                rizzdb_core::check_encoded_key_len(bref.len as usize)?;
-            }
-        }
-        // blob-budget: commit-path index validation runs outside query ReadBudget
-        Some(crate::blobs::resolve_row_slots(
-            after,
-            &ix_cols,
-            blob_reader,
-        )?)
-    } else {
-        None
-    };
-    let row = resolved.as_deref().unwrap_or(after);
-    for ix in ixs {
-        if ix.has_variable_key_column() || ix.is_partial() || ix.has_expressions() {
-            ix.check_row_key_len(def, row)?;
-        }
-    }
-    Ok(())
 }
 
 /// Builds primary-key and secondary ordered-index deltas for one row mutation, enforcing the
@@ -2428,63 +1415,6 @@ pub(crate) type BuiltChunkMutation = (
     Vec<crate::authority::IndexDelta>,
 );
 
-/// Builds one chunked WAL mutation along with its rollback-free `OwnedPrev` metadata,
-/// optional patch after-image, and ordered-index deltas (shared by chunked WAL prepare and
-/// chunked publish, `ADR-0081`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_chunk_mutation(
-    t: TableId,
-    id: RowId,
-    op: WriteOp,
-    def: &rizzdb_core::TableDef,
-    ixs: &[OrderedIx],
-    indexes: &rizzdb_index::ordered::TxnIndexes,
-    blob_reader: Option<&dyn rizzdb_core::BlobReader>,
-    build_deltas: bool,
-) -> Result<BuiltChunkMutation> {
-    let deltas = if !build_deltas {
-        Vec::new()
-    } else {
-        row_ordered_index_deltas(t, id, &op, def, ixs, indexes, blob_reader, None, false)?
-    };
-    let prev = op.prev_len().map(|len| {
-        let key = match &op {
-            WriteOp::Delete(key, _) => key.clone(),
-            _ => None,
-        };
-        OwnedPrev {
-            len,
-            key,
-            ts: Timestamp::ZERO,
-            row: None,
-        }
-    });
-    let (wal_op, image) = match op {
-        WriteOp::Insert(row) | WriteOp::Update(row, _) => (MutationOp::Put(row), None),
-        WriteOp::Patch(row, changed, _, base_ts) => {
-            let slots = changed
-                .iter()
-                .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
-                .collect();
-            (MutationOp::Patch { base_ts, slots }, Some(row))
-        }
-        WriteOp::Delete(..) => (MutationOp::Delete, None),
-        WriteOp::Cancelled => {
-            unreachable!("Cancelled writes are filtered before build_chunk_mutation")
-        }
-    };
-    Ok((
-        RowMutation {
-            table: t,
-            row_id: id,
-            op: wal_op,
-        },
-        prev,
-        image,
-        deltas,
-    ))
-}
-
 /// Coalesces sub-batch `(IndexId, Vec<C>, M)` entries appended at `start..` so each derived
 /// index appears at most once per commit, keeping `apply_prepared` snapshot publication and
 /// delta-freeze boundaries atomic per `commit_ts`.
@@ -2510,46 +1440,10 @@ fn coalesce_prepared_by_index<C, M>(
     }
 }
 
-#[cfg(test)]
-mod txn_spill_resources_tests {
-    use super::TxnSpillResources;
-    use rizzdb_core::ctx::SharedResources;
-    use rizzdb_core::{Error, MemoryClass, MemoryManager, MemoryShares, TrackedVec};
-
-    #[test]
-    fn txn_spill_resources_lock_free_contract() {
-        let shares = MemoryShares::from_budget(64 * 1024).with_txn_spill(4_096);
-        let mgr = MemoryManager::with_shares(64 * 1024, shares);
-        let shared = TxnSpillResources::new_shared(mgr.clone(), SharedResources::default());
-        let res = shared.get();
-
-        assert!(res.statement().is_some());
-        assert!(res.tracked_resources().is_some());
-        assert!(res.metered());
-        assert_eq!(res.remaining_bytes(), Some(4_096));
-
-        res.reserve(1_024).unwrap();
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 1_024);
-        assert!(matches!(
-            res.reserve(4_000),
-            Err(Error::MemoryBudgetExceeded { .. })
-        ));
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 1_024);
-        res.release(5_000);
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
-
-        {
-            let mut tv: TrackedVec<u8> = TrackedVec::new_query(res.tracked_resources());
-            tv.try_reserve_exact(1_024).unwrap();
-            assert!(mgr.used(MemoryClass::TxnSpill) >= 1_024);
-            assert!(tv.try_reserve_exact(8_192).is_err());
-        }
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
-
-        // Residual bytes held in TxnSpillResources are refunded on Drop.
-        res.reserve(512).unwrap();
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 512);
-        drop(shared);
-        assert_eq!(mgr.used(MemoryClass::TxnSpill), 0);
-    }
+/// Captures a wall-clock instant strictly for lock/commit-phase breakdown metrics (never used for
+/// transaction semantics or ordering).
+#[inline]
+#[allow(clippy::disallowed_methods)] // Clock seam: measurement only
+pub(super) fn measure_now() -> std::time::Instant {
+    std::time::Instant::now()
 }

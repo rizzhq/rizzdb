@@ -122,10 +122,11 @@ fn loom_expired_commit_never_validates_against_a_pruned_table() {
         let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
         // A commit at 2 changed row 0 after the transaction's read_ts 1.
         let mut table = ConflictTable::default();
+        let ct = crate::catalog::CommittedTableId::ZERO;
         table.record(
             Timestamp::new(2),
-            [(T, id(0))],
-            [(T, rizzdb_core::IndexId::ZERO, Key::from_bytes(&[0]))],
+            [(ct, id(0))],
+            [(ct, rizzdb_core::IndexId::ZERO, Key::from_bytes(&[0]))],
         );
         visible.store(2, Ordering::Release);
         let section = Arc::new(Mutex::new(table));
@@ -146,7 +147,7 @@ fn loom_expired_commit_never_validates_against_a_pruned_table() {
             let _flag = rizzdb_sync::locks::enter_commit_section();
             prune_then_check_liveness(&mut table, &conflict_horizon, 1_024, || pin.check_live())
                 .and_then(|()| {
-                    if table.row_changed_after(T, id(0), Timestamp::new(1)) {
+                    if table.row_changed_after(ct, id(0), Timestamp::new(1)) {
                         Err(Error::WriteConflict {
                             table: T,
                             target: ConflictTarget::Row(id(0)),

@@ -91,6 +91,10 @@ pub(crate) struct StagedCatalog {
     pub(crate) staged_seq_overrides: std::sync::Arc<
         std::sync::Mutex<std::collections::BTreeMap<String, rizzdb_core::SequenceDef>>,
     >,
+    /// External FK parent tables resolved at the exact step each `VALIDATE CONSTRAINT` op ran
+    /// (immune to subsequent `RENAME CONSTRAINT` / `RENAME TABLE` / `RENAME COLUMN` in the same
+    /// transaction).
+    pub(crate) validated_fk_parents: Vec<TableId>,
 }
 
 impl StagedCatalog {
@@ -126,8 +130,10 @@ pub(crate) struct DdlUndoMark {
     sequences_len: usize,
     enums_len: usize,
     comments_len: usize,
+    dml_fences_len: usize,
     lifecycle_len: usize,
     ops_len: usize,
+    validated_fk_parents_len: usize,
     version: CatalogVersion,
     next_table_id: u32,
     next_index_id: u32,
@@ -155,13 +161,201 @@ impl<'e> Txn<'e> {
         self.has_any_writes() || self.has_staged_ddl()
     }
 
-    /// Whether `index` was staged inside this transaction (virtual `IndexId` not yet published to
-    /// the engine's live index registries).
+    /// Whether `index` was staged inside this transaction (either carrying `IndexId::STAGED_ID_BIT`
+    /// prior to commit remapping, or `>= base_index_count` after remapping in `commit_with_ddl`).
     pub(crate) fn is_staged_index(&self, index: IndexId) -> bool {
+        index.is_staged()
+            || self
+                .state
+                .staged_ddl
+                .as_ref()
+                .is_some_and(|s| index.get() >= s.base_index_count)
+    }
+
+    /// Next transaction-local staged `TableId` raw value (`STAGED_ID_BIT | local_offset`).
+    #[inline]
+    pub(super) fn next_staged_table_id(&self) -> u32 {
         self.state
             .staged_ddl
             .as_ref()
-            .is_some_and(|s| index.get() >= s.base_index_count)
+            .map_or(TableId::STAGED_ID_BIT, |s| s.next_table_id)
+    }
+
+    /// Next transaction-local staged `IndexId` raw value (`STAGED_ID_BIT | local_offset`).
+    #[inline]
+    pub(super) fn next_staged_index_id(&self) -> u32 {
+        self.state
+            .staged_ddl
+            .as_ref()
+            .map_or(IndexId::STAGED_ID_BIT, |s| s.next_index_id)
+    }
+
+    /// Maps a staged `TableId` produced inside this transaction to the dense committed `TableId`
+    /// it will receive upon commit (`base_table_count + local_offset`), returning committed IDs
+    /// unchanged.
+    #[inline]
+    pub(crate) fn resolve_committed_table_id(&self, id: TableId) -> TableId {
+        if !id.is_staged() {
+            return id;
+        }
+        let base = self
+            .state
+            .staged_ddl
+            .as_ref()
+            .expect("staged TableId requires initialized staged_ddl")
+            .base_table_count;
+        id.remap_staged(base)
+            .expect("staged TableId offset fits committed namespace")
+    }
+
+    /// Maps a staged `IndexId` produced inside this transaction to the dense committed `IndexId`
+    /// it will receive upon commit (`base_index_count + local_offset`), returning committed IDs
+    /// unchanged.
+    #[inline]
+    pub(crate) fn resolve_committed_index_id(&self, id: IndexId) -> IndexId {
+        if !id.is_staged() {
+            return id;
+        }
+        let base = self
+            .state
+            .staged_ddl
+            .as_ref()
+            .expect("staged IndexId requires initialized staged_ddl")
+            .base_index_count;
+        id.remap_staged(base)
+            .expect("staged IndexId offset fits committed namespace")
+    }
+
+    /// Remaps every transaction-local staged `TableId` and `IndexId` (`STAGED_ID_BIT | k`) to its
+    /// dense committed ID (`base_count + k`) across all transaction and overlay structures at the
+    /// start of `commit_with_ddl` (before `prepare_dml_payload()`).
+    pub(super) fn remap_staged_ids_to_committed(&mut self) -> Result<()> {
+        let (base_t, base_i) = {
+            let staged = self
+                .state
+                .staged_ddl
+                .as_deref()
+                .expect("remap_staged_ids_to_committed requires staged_ddl");
+            (staged.base_table_count, staged.base_index_count)
+        };
+        let overflow = || Error::InvalidSchema {
+            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+            message: "committed table or index identifier space exhausted".to_owned(),
+        };
+
+        // 1. Remap `StagedCatalog` structures.
+        {
+            let staged = self
+                .state
+                .staged_ddl
+                .as_deref_mut()
+                .expect("staged_ddl checked above");
+            for op in &mut staged.ops {
+                op.remap_staged_ids(base_t, base_i).ok_or_else(overflow)?;
+            }
+            staged
+                .overlay
+                .catalog
+                .remap_staged_ids(base_t, base_i)
+                .ok_or_else(overflow)?;
+
+            let mut new_tables = BTreeMap::new();
+            for (t, tbl) in std::mem::take(&mut staged.overlay.tables) {
+                new_tables.insert(t.remap_staged(base_t).ok_or_else(overflow)?, tbl);
+            }
+            staged.overlay.tables = new_tables;
+
+            let mut new_created = BTreeSet::new();
+            for t in std::mem::take(&mut staged.created_tables) {
+                new_created.insert(t.remap_staged(base_t).ok_or_else(overflow)?);
+            }
+            staged.created_tables = new_created;
+
+            let mut new_unique_tables = BTreeSet::new();
+            for t in std::mem::take(&mut staged.unique_index_tables) {
+                new_unique_tables.insert(t.remap_staged(base_t).ok_or_else(overflow)?);
+            }
+            staged.unique_index_tables = new_unique_tables;
+
+            let mut new_unique_existing = FxMap::with_capacity(staged.staged_unique_existing.len());
+            for ((idx, key), row) in std::mem::take(&mut staged.staged_unique_existing) {
+                new_unique_existing
+                    .insert((idx.remap_staged(base_i).ok_or_else(overflow)?, key), row);
+            }
+            staged.staged_unique_existing = new_unique_existing;
+
+            if let Some((idx, _)) = &mut staged.drop_index_failure {
+                *idx = idx.remap_staged(base_i).ok_or_else(overflow)?;
+            }
+            if let Ok(mut overrides) = staged.staged_seq_overrides.lock() {
+                for def in overrides.values_mut() {
+                    def.remap_staged_ids(base_t).ok_or_else(overflow)?;
+                }
+            }
+            for t in &mut staged.validated_fk_parents {
+                *t = t.remap_staged(base_t).ok_or_else(overflow)?;
+            }
+        }
+
+        // 2. Remap `TxnMutableState` DML & blob structures.
+        self.state
+            .overlay
+            .remap_unspilled_staged_tables(base_t)
+            .ok_or_else(overflow)?;
+
+        let mut new_preimages = BTreeMap::new();
+        for ((t, r), row) in std::mem::take(&mut self.state.delete_preimages) {
+            new_preimages.insert((t.remap_staged(base_t).ok_or_else(overflow)?, r), row);
+        }
+        self.state.delete_preimages = new_preimages;
+
+        let mut new_own_keys = FxMap::with_capacity(self.state.own_keys.len());
+        for (t, keys) in std::mem::take(&mut self.state.own_keys) {
+            new_own_keys.insert(t.remap_staged(base_t).ok_or_else(overflow)?, keys);
+        }
+        self.state.own_keys = new_own_keys;
+
+        self.state
+            .indexes
+            .remap_staged_ids(base_t, base_i)
+            .ok_or_else(overflow)?;
+
+        let mut new_key_refs = BTreeSet::new();
+        for (t, i, k) in std::mem::take(&mut self.state.key_refs) {
+            new_key_refs.insert((
+                t.remap_staged(base_t).ok_or_else(overflow)?,
+                i.remap_staged(base_i).ok_or_else(overflow)?,
+                k,
+            ));
+        }
+        self.state.key_refs = new_key_refs;
+
+        let mut new_ref_counts = FxMap::with_capacity(self.state.key_ref_counts.len());
+        for ((t, i), cnt) in std::mem::take(&mut self.state.key_ref_counts) {
+            new_ref_counts.insert(
+                (
+                    t.remap_staged(base_t).ok_or_else(overflow)?,
+                    i.remap_staged(base_i).ok_or_else(overflow)?,
+                ),
+                cnt,
+            );
+        }
+        self.state.key_ref_counts = new_ref_counts;
+
+        let mut new_ref_overflow = BTreeSet::new();
+        for (t, i) in std::mem::take(&mut self.state.key_ref_overflow) {
+            new_ref_overflow.insert((
+                t.remap_staged(base_t).ok_or_else(overflow)?,
+                i.remap_staged(base_i).ok_or_else(overflow)?,
+            ));
+        }
+        self.state.key_ref_overflow = new_ref_overflow;
+
+        if let Some(blobs) = self.state.staged_blobs.as_mut() {
+            blobs.remap_staged_tables(base_t).ok_or_else(overflow)?;
+        }
+
+        Ok(())
     }
 
     /// Looks up a committed owner row recorded when staging `CREATE UNIQUE INDEX` on an existing
@@ -290,6 +484,11 @@ impl<'e> Txn<'e> {
                 .comments
                 .partition_point(|e| e.version <= base_version);
             overlay.catalog.comments.truncate(c_end);
+            let f_end = overlay
+                .catalog
+                .dml_fences
+                .partition_point(|e| e.version <= base_version);
+            overlay.catalog.dml_fences.truncate(f_end);
             let base_table_count = overlay
                 .catalog
                 .tables
@@ -318,8 +517,8 @@ impl<'e> Txn<'e> {
                 base_version,
                 base_table_count,
                 base_index_count,
-                next_table_id: base_table_count,
-                next_index_id: base_index_count,
+                next_table_id: TableId::STAGED_ID_BIT,
+                next_index_id: IndexId::STAGED_ID_BIT,
                 next_enum_id: base_enum_count,
                 ops: Vec::new(),
                 created_tables: BTreeSet::new(),
@@ -335,6 +534,7 @@ impl<'e> Txn<'e> {
                 staged_seq_overrides: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::BTreeMap::new(),
                 )),
+                validated_fk_parents: Vec::new(),
             }));
         }
         Ok(self
@@ -365,8 +565,10 @@ impl<'e> Txn<'e> {
             sequences_len: s.overlay.catalog.sequences.len(),
             enums_len: s.overlay.catalog.enums.len(),
             comments_len: s.overlay.catalog.comments.len(),
+            dml_fences_len: s.overlay.catalog.dml_fences.len(),
             lifecycle_len: s.overlay.catalog.lifecycle.len(),
             ops_len: s.ops.len(),
+            validated_fk_parents_len: s.validated_fk_parents.len(),
             version: s.version,
             next_table_id: s.next_table_id,
             next_index_id: s.next_index_id,
@@ -395,6 +597,7 @@ impl<'e> Txn<'e> {
         s.overlay.catalog.sequences.truncate(mark.sequences_len);
         s.overlay.catalog.enums.truncate(mark.enums_len);
         s.overlay.catalog.comments.truncate(mark.comments_len);
+        s.overlay.catalog.dml_fences.truncate(mark.dml_fences_len);
         s.overlay.catalog.lifecycle.truncate(mark.lifecycle_len);
         if mark.ops_len < s.ops.len() {
             let mut guard = s
@@ -408,10 +611,13 @@ impl<'e> Txn<'e> {
             }
         }
         s.ops.truncate(mark.ops_len);
+        s.validated_fk_parents
+            .truncate(mark.validated_fk_parents_len);
         s.version = mark.version;
         let prev_next_table = mark.next_table_id;
+        let prev_next_index = mark.next_index_id;
         s.next_table_id = prev_next_table;
-        s.next_index_id = mark.next_index_id;
+        s.next_index_id = prev_next_index;
         s.next_enum_id = mark.next_enum_id;
         s.overlay.tables.retain(|id, _| id.get() < prev_next_table);
         for t in mark.added_created_tables {
@@ -443,5 +649,10 @@ impl<'e> Txn<'e> {
         if s.ops.is_empty() {
             self.state.staged_ddl = None;
         }
+        // Defense in depth: strip any staged entries >= rolled-back cursors from key_ref_overflow.
+        self.state.key_ref_overflow.retain(|(t, idx)| {
+            (!t.is_staged() || t.get() < prev_next_table)
+                && (!idx.is_staged() || idx.get() < prev_next_index)
+        });
     }
 }

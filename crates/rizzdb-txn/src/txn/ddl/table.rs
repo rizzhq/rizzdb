@@ -55,38 +55,20 @@ impl<'e> Txn<'e> {
         let (def, index_defs) = {
             let store = self.catalog_view();
             let ver = self.effective_catalog_version();
-            let next_tid = self.state.staged_ddl.as_ref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .tables
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0)
-                },
-                |s| s.next_table_id,
-            );
+            let next_tid = self.next_staged_table_id();
             let id = TableId::new(next_tid);
+            if !id.is_staged() {
+                return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many staged tables".to_owned(),
+                });
+            }
             for fk in &mut constraints.foreign_keys {
                 if fk.parent_table == rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL {
                     fk.parent_table = id;
                 }
             }
-            let base_idx = self.state.staged_ddl.as_ref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .indexes
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0) as usize
-                },
-                |s| s.next_index_id as usize,
-            );
+            let base_idx = self.next_staged_index_id() as usize;
             let has_pk = !input.primary_key.is_empty();
             let pk_offset = usize::from(has_pk);
             let primary_key_index = if has_pk {
@@ -381,21 +363,16 @@ impl<'e> Txn<'e> {
             if name_taken && if_not_exists {
                 return Ok(None);
             }
-            let next_idx = self.state.staged_ddl.as_ref().map_or_else(
-                || {
-                    store
-                        .catalog
-                        .indexes
-                        .iter()
-                        .take_while(|e| e.version <= ver)
-                        .map(|e| e.def.id.get().saturating_add(1))
-                        .max()
-                        .unwrap_or(0)
-                },
-                |s| s.next_index_id,
-            );
+            let next_idx = self.next_staged_index_id();
+            let idx_id = IndexId::new(next_idx);
+            if !idx_id.is_staged() {
+                return Err(Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "too many staged indexes".to_owned(),
+                });
+            }
             let idx_def = IndexDef {
-                id: IndexId::new(next_idx),
+                id: idx_id,
                 name: name.to_owned(),
                 table,
                 kind,

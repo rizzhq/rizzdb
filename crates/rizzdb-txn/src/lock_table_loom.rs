@@ -17,13 +17,14 @@
 use std::time::Duration;
 
 use rizzdb_core::ctx::SharedResources;
-use rizzdb_core::{Error, LockMode, LockWait, RowId, TableId, TxnId};
+use rizzdb_core::{Error, LockMode, LockWait, RowId, TxnId};
 use rizzdb_sync::clock::{Clock, MonoTime};
 use rizzdb_sync::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, check_model, lock};
 
 use super::{AcquireResult, RowLockTable, TableLockMode};
+use crate::catalog::CommittedTableId;
 
-const T: TableId = TableId::ZERO;
+const T: CommittedTableId = CommittedTableId::ZERO;
 const R1: RowId = RowId::new(1);
 const R2: RowId = RowId::new(2);
 const TX1: TxnId = TxnId::new(1);
@@ -287,7 +288,7 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
         );
         assert_eq!(
             tx3_x,
-            Err(Error::LockNotAvailable { table: T }),
+            Err(Error::LockNotAvailable { table: T.raw() }),
             "TX1 lost its pre-existing Shared lock after upgrade outcome {upg:?}"
         );
 
@@ -305,10 +306,10 @@ fn loom_upgrade_cancel_preserves_shared_lock() {
                     &stmt0,
                     &*clock,
                 );
-                assert_eq!(tx3_s, Err(Error::LockNotAvailable { table: T }));
+                assert_eq!(tx3_s, Err(Error::LockNotAvailable { table: T.raw() }));
             }
             Err(Error::LockNotAvailable { table }) => {
-                assert_eq!(table, T);
+                assert_eq!(table, T.raw());
                 // Upgrade timed out: TX1 kept Shared, so TX3 Shared NoWait MUST succeed.
                 let tx3_s = lt
                     .acquire_row(

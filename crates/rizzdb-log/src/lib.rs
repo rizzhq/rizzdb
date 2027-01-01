@@ -37,8 +37,8 @@ pub use meta::{CatalogLifecycle, DurableMeta, TableMeta};
 #[cfg(feature = "testing")]
 pub use probe::{Phase, PhaseProbe};
 pub use record::{
-    CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation, TxnAbortRecord,
-    TxnChunkRecord, TxnCommitRecord,
+    CatalogChange, CatalogConflictContract, CatalogRecord, CommitRecord, MutationOp, Record,
+    RowMutation, TxnAbortRecord, TxnChunkRecord, TxnCommitRecord,
 };
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::{CrashMode, IoDelayHook, SimBatchFaults, SimHold, SimHolds, SimVfs};

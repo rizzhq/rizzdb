@@ -94,7 +94,9 @@ impl EngineInner {
 
     /// Number of keys in a table's key index (tests and measurements).
     pub fn key_index_len(&self, table: TableId) -> usize {
-        self.table(table).map_or(0, |t| t.key_count())
+        crate::catalog::CommittedTableId::try_new(table)
+            .and_then(|ct| self.table(ct))
+            .map_or(0, |t| t.key_count())
     }
 
     /// The latest committed version of every live row with its commit timestamp, at
@@ -107,7 +109,9 @@ impl EngineInner {
         &self,
         table: TableId,
     ) -> Result<Vec<(rizzdb_core::RowId, Timestamp, rizzdb_core::Row)>> {
-        let Some(t) = self.table(table) else {
+        let Some(t) =
+            crate::catalog::CommittedTableId::try_new(table).and_then(|ct| self.table(ct))
+        else {
             return Ok(Vec::new());
         };
         // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
@@ -142,12 +146,15 @@ impl EngineInner {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn sink_calls(&self, table: TableId) -> Option<crate::SinkCalls> {
-        self.table(table)?.sink_calls()
+        self.table(crate::catalog::CommittedTableId::try_new(table)?)?
+            .sink_calls()
     }
 
     /// Number of versions held for a table (tests and measurements).
     pub fn version_count(&self, table: TableId) -> usize {
-        self.table(table).map_or(0, |t| t.version_count())
+        crate::catalog::CommittedTableId::try_new(table)
+            .and_then(|ct| self.table(ct))
+            .map_or(0, |t| t.version_count())
     }
 
     /// Unified point-in-time observability snapshot covering commit watermarks, WAL bytes,

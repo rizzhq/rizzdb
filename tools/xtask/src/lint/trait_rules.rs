@@ -670,7 +670,10 @@ pub(super) const REGULATED_TRAITS: &[TraitConformanceSpec] = &[
         enrolled: &[
             ("crates/rizzdb-core/src/ctx.rs", "Unmetered"),
             ("crates/rizzdb-core/src/ctx.rs", "OnIndexCancelResources"),
-            ("crates/rizzdb-txn/src/txn/commit.rs", "TxnSpillResources"),
+            (
+                "crates/rizzdb-txn/src/txn/commit_chunked.rs",
+                "TxnSpillResources",
+            ),
             ("crates/rizzdb-txn/src/txn/mod.rs", "EnumOverlayResources"),
             ("crates/rizzdb-txn/src/verify/mod.rs", "VerifyResources"),
             ("crates/rizzdb-exec/src/ctx.rs", "QueryCtxBudget"),

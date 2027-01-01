@@ -41,6 +41,16 @@ impl<'e> Txn<'e> {
         self.writable()?;
         self.enter()?;
 
+        // Staged tables created inside this transaction are transaction-private: no other
+        // transaction can observe or lock their rows, so skip the global RowLockTable and
+        // ConflictTable entirely (`ADR-0060`).
+        let Some(committed_table) = self.base_committed_table(table) else {
+            if table.is_staged() && self.catalog_view().tables.contains_key(&table) {
+                return Ok(rizzdb_core::LockOutcome::Acquired);
+            }
+            return Err(Error::UnknownTable { table });
+        };
+
         // Check if already held at >= mode (table-escalated or row-level), and read current
         // per-table lock state without holding `self.state.row_locks` across any lock-table wait.
         let (cur_table, table_covers_row, cur_table_rows, had_row, has_exclusive_row) = {
@@ -49,16 +59,19 @@ impl<'e> Txn<'e> {
                 // Only an explicit row lock on `(table, id)` already ran `row_changed_after` for
                 // `id`. An escalated table lock (`S`/`X`) covers the lock acquisition but MUST
                 // still run `row_changed_after(table, id, read_ts)` below.
-                if locks.row_mode(table, id).is_some_and(|m| m >= mode) {
+                if locks
+                    .row_mode(committed_table, id)
+                    .is_some_and(|m| m >= mode)
+                {
                     return Ok(rizzdb_core::LockOutcome::Acquired);
                 }
-                let tm = locks.table_mode(table);
+                let tm = locks.table_mode(committed_table);
                 (
                     tm,
                     tm.is_some_and(|m| m.covers_row(mode)),
-                    locks.table_row_count(table),
-                    locks.row_mode(table, id).is_some(),
-                    locks.has_exclusive_row(table),
+                    locks.table_row_count(committed_table),
+                    locks.row_mode(committed_table, id).is_some(),
+                    locks.has_exclusive_row(committed_table),
                 )
             } else {
                 (None, false, 0, false, false)
@@ -88,7 +101,7 @@ impl<'e> Txn<'e> {
             };
             let res = self.engine.row_locks.acquire_table_mode(
                 self.txn_id,
-                table,
+                committed_table,
                 target_table_mode,
                 wait,
                 self.lock_timeout,
@@ -108,12 +121,12 @@ impl<'e> Txn<'e> {
                             Arc::clone(&self.engine.row_locks),
                         ))
                     });
-                    locks.record_table_escalation(table, target_table_mode)
+                    locks.record_table_escalation(committed_table, target_table_mode)
                 };
                 if !prev_rows.is_empty() {
                     self.engine
                         .row_locks
-                        .release_rows(self.txn_id, table, &prev_rows);
+                        .release_rows(self.txn_id, committed_table, &prev_rows);
                 }
             }
             (false, res)
@@ -125,7 +138,7 @@ impl<'e> Txn<'e> {
             });
             let res = self.engine.row_locks.acquire_row(
                 self.txn_id,
-                table,
+                committed_table,
                 id,
                 mode,
                 cur_table,
@@ -146,15 +159,19 @@ impl<'e> Txn<'e> {
                         Arc::clone(&self.engine.row_locks),
                     ))
                 });
-                if let Err(e) = locks.record_row(table, id, mode, &stmt) {
+                if let Err(e) = locks.record_row(committed_table, id, mode, &stmt) {
                     drop(guard);
                     if !had_row {
-                        self.engine.row_locks.release_row(self.txn_id, table, id);
-                    }
-                    if need_table_intent {
                         self.engine
                             .row_locks
-                            .restore_table_mode(self.txn_id, table, cur_table);
+                            .release_row(self.txn_id, committed_table, id);
+                    }
+                    if need_table_intent {
+                        self.engine.row_locks.restore_table_mode(
+                            self.txn_id,
+                            committed_table,
+                            cur_table,
+                        );
                     }
                     return Err(e);
                 }
@@ -168,15 +185,21 @@ impl<'e> Txn<'e> {
 
         let release_newly_acquired_row = || {
             if newly_acquired_row {
-                self.engine.row_locks.release_row(self.txn_id, table, id);
+                self.engine
+                    .row_locks
+                    .release_row(self.txn_id, committed_table, id);
                 let table_update = {
                     let mut guard = self.state.row_locks.lock();
-                    guard.as_mut().and_then(|locks| locks.remove_row(table, id))
+                    guard
+                        .as_mut()
+                        .and_then(|locks| locks.remove_row(committed_table, id))
                 };
                 if let Some(new_table_mode) = table_update {
-                    self.engine
-                        .row_locks
-                        .restore_table_mode(self.txn_id, table, new_table_mode);
+                    self.engine.row_locks.restore_table_mode(
+                        self.txn_id,
+                        committed_table,
+                        new_table_mode,
+                    );
                 }
             }
         };
@@ -192,9 +215,10 @@ impl<'e> Txn<'e> {
                 release_newly_acquired_row();
                 return Err(Error::Poisoned);
             };
-            let changed = section
-                .conflicts
-                .row_changed_after(table, id, self.snapshot.read_ts);
+            let changed =
+                section
+                    .conflicts
+                    .row_changed_after(committed_table, id, self.snapshot.read_ts);
             drop(section);
             if let Err(e) = self.pin.check_live() {
                 release_newly_acquired_row();

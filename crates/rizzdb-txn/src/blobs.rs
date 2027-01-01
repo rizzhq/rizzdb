@@ -315,6 +315,20 @@ impl StagedBlobs {
             })
             .collect()
     }
+
+    /// Remaps every staged [`TableId`] in `active` and `finished` blob entries to its dense
+    /// committed ID at the start of `commit_with_ddl` (`ADR-0060`).
+    pub(crate) fn remap_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
+        let mut new_active = BTreeMap::new();
+        for (table, writer) in std::mem::take(&mut self.active) {
+            new_active.insert(table.remap_staged(base_table_count)?, writer);
+        }
+        self.active = new_active;
+        for entry in &mut self.finished {
+            entry.table = entry.table.remap_staged(base_table_count)?;
+        }
+        Some(())
+    }
 }
 
 impl Drop for StagedBlobs {

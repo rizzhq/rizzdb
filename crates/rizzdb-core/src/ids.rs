@@ -124,6 +124,119 @@ impl ColumnId {
     }
 }
 
+impl TableId {
+    /// High-bit tag partitioning uncommitted transaction-local staged `TableId`s from committed
+    /// dense `0..N` `TableId`s (`ADR-0060`).
+    ///
+    /// - Committed IDs occupy `0 ..= 0x7FFF_FFFE` (`bit 31 == 0`).
+    /// - Staged IDs occupy `0x8000_0000 ..= 0xFFFE_FFFF` (`STAGED_ID_BIT | local_offset`).
+    /// - `u32::MAX` (`0xFFFF_FFFF`) remains reserved for
+    ///   [`crate::ForeignKeyConstraint::SELF_TABLE_SENTINEL`].
+    pub const STAGED_ID_BIT: u32 = 1 << 31;
+
+    /// Largest local offset permitted in a staged `TableId` (keeps `u32::MAX` reserved).
+    pub const MAX_STAGED_OFFSET: u32 = 0x7FFE_FFFF;
+
+    /// Whether this `TableId` belongs to the uncommitted staged-DDL namespace (excludes
+    /// `SELF_TABLE_SENTINEL = u32::MAX`).
+    #[inline]
+    #[must_use]
+    pub const fn is_staged(self) -> bool {
+        (self.0 & Self::STAGED_ID_BIT) != 0 && self.0 != u32::MAX
+    }
+
+    /// Returns the 0-based transaction-local offset if `self` is a staged `TableId`.
+    #[inline]
+    #[must_use]
+    pub const fn staged_offset(self) -> Option<u32> {
+        if self.is_staged() {
+            Some(self.0 & !Self::STAGED_ID_BIT)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a staged `TableId` from a 0-based transaction-local offset, or `None` if it
+    /// would collide with `SELF_TABLE_SENTINEL`.
+    #[inline]
+    #[must_use]
+    pub const fn from_staged_offset(offset: u32) -> Option<Self> {
+        if offset <= Self::MAX_STAGED_OFFSET {
+            Some(Self(Self::STAGED_ID_BIT | offset))
+        } else {
+            None
+        }
+    }
+
+    /// Remaps a staged `TableId` (`STAGED_ID_BIT | k`) to its dense committed `TableId`
+    /// (`base_table_count + k`), returning `self` unchanged for committed IDs or `None` on
+    /// committed-namespace overflow.
+    #[inline]
+    #[must_use]
+    pub const fn remap_staged(self, base_table_count: u32) -> Option<Self> {
+        match self.staged_offset() {
+            Some(k) => match base_table_count.checked_add(k) {
+                Some(committed) if committed < Self::STAGED_ID_BIT => Some(Self(committed)),
+                _ => None,
+            },
+            None => Some(self),
+        }
+    }
+}
+
+impl IndexId {
+    /// High-bit tag partitioning uncommitted transaction-local staged `IndexId`s from committed
+    /// dense `0..N` `IndexId`s (`ADR-0060`).
+    pub const STAGED_ID_BIT: u32 = 1 << 31;
+
+    /// Largest local offset permitted in a staged `IndexId`.
+    pub const MAX_STAGED_OFFSET: u32 = 0x7FFE_FFFF;
+
+    /// Whether this `IndexId` belongs to the uncommitted staged-DDL namespace.
+    #[inline]
+    #[must_use]
+    pub const fn is_staged(self) -> bool {
+        (self.0 & Self::STAGED_ID_BIT) != 0 && self.0 != u32::MAX
+    }
+
+    /// Returns the 0-based transaction-local offset if `self` is a staged `IndexId`.
+    #[inline]
+    #[must_use]
+    pub const fn staged_offset(self) -> Option<u32> {
+        if self.is_staged() {
+            Some(self.0 & !Self::STAGED_ID_BIT)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a staged `IndexId` from a 0-based transaction-local offset.
+    #[inline]
+    #[must_use]
+    pub const fn from_staged_offset(offset: u32) -> Option<Self> {
+        if offset <= Self::MAX_STAGED_OFFSET {
+            Some(Self(Self::STAGED_ID_BIT | offset))
+        } else {
+            None
+        }
+    }
+
+    /// Remaps a staged `IndexId` (`STAGED_ID_BIT | k`) to its dense committed `IndexId`
+    /// (`base_index_count + k`), returning `self` unchanged for committed IDs or `None` on
+    /// committed-namespace overflow.
+    #[inline]
+    #[must_use]
+    pub const fn remap_staged(self, base_index_count: u32) -> Option<Self> {
+        match self.staged_offset() {
+            Some(k) => match base_index_count.checked_add(k) {
+                Some(committed) if committed < Self::STAGED_ID_BIT => Some(Self(committed)),
+                _ => None,
+            },
+            None => Some(self),
+        }
+    }
+}
+
 /// Stable logical identity of a row (README invariant 4).
 ///
 /// Independent of physical location. `sequence` is allocated per table at insert time,

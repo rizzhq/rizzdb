@@ -22,7 +22,8 @@ impl EngineInner {
 
     /// Runs `f` on the LSM hooks of `table`, if it is an LSM table.
     fn with_lsm_probe<R>(&self, table: TableId, f: impl FnOnce(LsmHooks<'_>) -> R) -> Result<R> {
-        let t = self.table(table).ok_or_else(|| not_lsm(table))?;
+        let ct = crate::catalog::CommittedTableId::try_new(table).ok_or_else(|| not_lsm(table))?;
+        let t = self.table(ct).ok_or_else(|| not_lsm(table))?;
         let probe = t.lsm().ok_or_else(|| not_lsm(table))?;
         Ok(f(probe))
     }

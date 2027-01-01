@@ -1,6 +1,8 @@
 //! Transactions: net-effect write sets, overlaid reads, writes and commit.
 
 pub(crate) mod commit;
+mod commit_chunked;
+mod commit_validator;
 mod ddl;
 mod overlay;
 mod read;
@@ -700,6 +702,23 @@ impl<'e> Txn<'e> {
     /// `visible_ts` (the coverage upper bound) and, for a read of `table`, that the table's
     /// lower bound (read before the re-check) is at or below `read_ts`: a pin live
     /// after that read was live during it.
+    /// Returns `Some(CommittedTableId)` iff `table` is a committed table belonging to this
+    /// transaction's base snapshot (`!table.is_staged()` and present in `self.catalog.tables`).
+    ///
+    /// Rejects both transaction-private staged tables (`STAGED_ID_BIT`) and tables committed by
+    /// concurrent sessions after this transaction began.
+    #[inline]
+    pub(crate) fn base_committed_table(
+        &self,
+        table: TableId,
+    ) -> Option<crate::catalog::CommittedTableId> {
+        let committed = crate::catalog::CommittedTableId::try_new(table)?;
+        self.catalog
+            .tables
+            .contains_key(&table)
+            .then_some(committed)
+    }
+
     pub(crate) fn guarded<R>(
         &self,
         table: Option<TableId>,
@@ -714,7 +733,7 @@ impl<'e> Txn<'e> {
             self.snapshot.read_ts
         );
         let result = f();
-        let lower = match table {
+        let lower = match table.and_then(|t| self.base_committed_table(t)) {
             Some(t) if cfg!(debug_assertions) && result.is_ok() => {
                 self.engine.table(t).map(|a| a.reader.lower())
             }

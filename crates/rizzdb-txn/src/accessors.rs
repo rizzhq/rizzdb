@@ -45,7 +45,9 @@ impl EngineInner {
     #[doc(hidden)]
     #[cfg(feature = "testing")]
     pub fn test_advance_table_sequence(&self, table: TableId, min_next: u64) -> Result<()> {
-        let tbl = self.table(table).ok_or(Error::UnknownTable { table })?;
+        let ct = crate::catalog::CommittedTableId::try_new(table)
+            .ok_or(Error::UnknownTable { table })?;
+        let tbl = self.table(ct).ok_or(Error::UnknownTable { table })?;
         tbl.sink.advance_sequence(min_next);
         Ok(())
     }
@@ -433,7 +435,8 @@ impl EngineInner {
         // `None` while the table's lower bound is above it: a table created by a DDL whose
         // snapshot is in the cell but whose `visible_ts` is not published yet.
         let upper = self.visible_ts();
-        let lower = self.table(table)?.reader.lower();
+        let ct = crate::catalog::CommittedTableId::try_new(table)?;
+        let lower = self.table(ct)?.reader.lower();
         (lower <= upper).then_some(rizzdb_core::SnapshotInterval { lower, upper })
     }
 
@@ -502,10 +505,9 @@ impl CheckpointSource for EngineSource<'_> {
         if let Some(hook) = &self.hook {
             hook(self.engine);
         }
-        let t = self
-            .engine
-            .table(table)
+        let ct = crate::catalog::CommittedTableId::try_new(table)
             .ok_or(Error::UnknownTable { table })?;
+        let t = self.engine.table(ct).ok_or(Error::UnknownTable { table })?;
         self.engine.debug_assert_readable(self.ts);
         let mut chunk =
             crate::table::scan_chunk(&*t.reader, self.ts, after, self.engine.work_batch())?;

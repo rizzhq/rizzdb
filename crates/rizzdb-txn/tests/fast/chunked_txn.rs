@@ -1263,7 +1263,9 @@ fn spilled_writes_with_staged_ddl_unspills_or_rejects_without_data_loss() {
     let base_rows = rtx.scan(tid).unwrap();
     assert_eq!(base_rows.len(), 80, "zero spilled rows may be dropped");
     assert_eq!(base_rows[0].1.values()[2], Value::Int64(7));
-    assert_eq!(rtx.scan(tid_extra).unwrap().len(), 1);
+    assert!(tid_extra.is_staged());
+    let committed_extra = rtx.table("extra").unwrap();
+    assert_eq!(rtx.scan(committed_extra).unwrap().len(), 1);
     let base_val_idx = rtx.index("base_val_idx").unwrap();
     assert_eq!(
         rtx.index_range_count(base_val_idx, &rizzdb_core::KeyRange::all())

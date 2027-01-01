@@ -64,6 +64,20 @@ impl CommentTarget {
             }
         }
     }
+
+    /// Remaps any staged [`TableId`] or [`IndexId`] inside `self` to its dense committed ID.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        match self {
+            Self::Table(t) | Self::Column { table: t, .. } | Self::Constraint { table: t, .. } => {
+                *t = t.remap_staged(base_table_count)?;
+            }
+            Self::Index(i) => {
+                *i = i.remap_staged(base_index_count)?;
+            }
+            Self::View(_) | Self::ViewColumn { .. } | Self::Schema(_) | Self::Enum(_) => {}
+        }
+        Some(())
+    }
 }
 
 /// Validates an optional comment text payload (empty strings must be normalized to `None`).

@@ -341,4 +341,19 @@ impl WriteOverlay {
         );
         &self.writes
     }
+
+    /// Remaps staged [`TableId`] keys in `self.writes` to dense committed IDs at the start of
+    /// `commit_with_ddl` (caller has proved `!is_spilled()`).
+    pub(super) fn remap_unspilled_staged_tables(&mut self, base_table_count: u32) -> Option<()> {
+        debug_assert!(
+            self.spilled.is_none(),
+            "remap_unspilled_staged_tables called while spilled runs exist"
+        );
+        let mut remapped = BTreeMap::new();
+        for ((t, id), op) in std::mem::take(&mut self.writes) {
+            remapped.insert((t.remap_staged(base_table_count)?, id), op);
+        }
+        self.writes = remapped;
+        Some(())
+    }
 }

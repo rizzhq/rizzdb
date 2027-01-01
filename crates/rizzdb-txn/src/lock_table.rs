@@ -13,11 +13,12 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use rizzdb_core::ctx::SharedResources;
-use rizzdb_core::{Error, LockMode, LockWait, Result, RowId, TableId, TxnId};
+use rizzdb_core::{Error, LockMode, LockWait, Result, RowId, TxnId};
 use rizzdb_sync::locks::{KeyedRankedMutex, RankedMutex, rank};
 use rizzdb_sync::sync::{Arc, AtomicBool, Condvar, Ordering};
 
 use crate::Clock;
+use crate::catalog::CommittedTableId;
 
 /// Number of table-lock shards (power of two).
 #[cfg(not(loom))]
@@ -420,13 +421,13 @@ impl<M: LockModeOps> LockEntry<M> {
 
 #[derive(Clone, Copy, Debug)]
 enum EntryTarget {
-    Table(TableId),
-    Row(TableId, RowId),
+    Table(CommittedTableId),
+    Row(CommittedTableId, RowId),
 }
 
 #[inline]
-fn table_shard_index(table: TableId, shard_count: usize) -> usize {
-    let mut x = table.get() as u64;
+fn table_shard_index(table: CommittedTableId, shard_count: usize) -> usize {
+    let mut x = table.raw().get() as u64;
     x ^= x >> 16;
     x = x.wrapping_mul(0x045d_9f3b);
     x ^= x >> 16;
@@ -434,9 +435,9 @@ fn table_shard_index(table: TableId, shard_count: usize) -> usize {
 }
 
 #[inline]
-fn row_shard_index(table: TableId, row: RowId, shard_count: usize) -> usize {
+fn row_shard_index(table: CommittedTableId, row: RowId, shard_count: usize) -> usize {
     // Mix table and row bits (SplitMix64 finalizer).
-    let mut x = ((table.get() as u64) << 32) ^ row.sequence;
+    let mut x = ((table.raw().get() as u64) << 32) ^ row.sequence;
     x ^= x >> 30;
     x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x ^= x >> 27;
@@ -445,15 +446,15 @@ fn row_shard_index(table: TableId, row: RowId, shard_count: usize) -> usize {
     (x as usize) % shard_count
 }
 
-type TableShardMap = FxMap<TableId, LockEntry<TableLockMode>>;
-type RowShardMap = FxMap<(TableId, RowId), LockEntry<LockMode>>;
+type TableShardMap = FxMap<CommittedTableId, LockEntry<TableLockMode>>;
+type RowShardMap = FxMap<(CommittedTableId, RowId), LockEntry<LockMode>>;
 
 /// Engine-wide sharded multi-granularity lock table (`ADR-0082`).
 #[derive(Debug)]
 pub(crate) struct RowLockTable {
     /// Sharded table-level locks (`IS`, `IX`, `S`, `X`), ranked by ascending shard index (`ADR-0019`).
     table_shards: Box<[KeyedRankedMutex<TableShardMap, { rank::TABLE_LOCK_SHARD }>]>,
-    /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(TableId, RowId)`, ranked by
+    /// Sharded row-level locks (`Shared`, `Exclusive`) keyed by `(CommittedTableId, RowId)`, ranked by
     /// ascending shard index (`ADR-0019`).
     row_shards: Box<[KeyedRankedMutex<RowShardMap, { rank::ROW_LOCK_SHARD }>]>,
     /// Lazy-registered wait-for graph for single-shard deadlock detection (`rank::WAIT_GRAPH`).
@@ -526,7 +527,7 @@ impl RowLockTable {
         self.closed.store(true, Ordering::Release);
         for shard in self.table_shards.iter() {
             let map = shard.lock();
-            let mut keys: Vec<TableId> = map.keys().copied().collect();
+            let mut keys: Vec<CommittedTableId> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
                 if let Some(entry) = map.get(&k) {
@@ -538,7 +539,7 @@ impl RowLockTable {
         }
         for shard in self.row_shards.iter() {
             let map = shard.lock();
-            let mut keys: Vec<(TableId, RowId)> = map.keys().copied().collect();
+            let mut keys: Vec<(CommittedTableId, RowId)> = map.keys().copied().collect();
             keys.sort_unstable();
             for k in keys {
                 if let Some(entry) = map.get(&k) {
@@ -555,7 +556,7 @@ impl RowLockTable {
     pub(crate) fn acquire_table_mode(
         &self,
         txn: TxnId,
-        table: TableId,
+        table: CommittedTableId,
         mode: TableLockMode,
         wait: LockWait,
         timeout: Option<Duration>,
@@ -570,7 +571,7 @@ impl RowLockTable {
     fn acquire_table_mode_until(
         &self,
         txn: TxnId,
-        table: TableId,
+        table: CommittedTableId,
         mode: TableLockMode,
         wait: LockWait,
         deadline: Option<crate::MonoTime>,
@@ -605,7 +606,7 @@ impl RowLockTable {
                     if entry.is_empty() {
                         map.remove(&table);
                     }
-                    return Err(Error::LockNotAvailable { table });
+                    return Err(Error::LockNotAvailable { table: table.raw() });
                 }
                 LockWait::SkipLocked => {
                     if entry.is_empty() {
@@ -654,7 +655,7 @@ impl RowLockTable {
     pub(crate) fn acquire_row(
         &self,
         txn: TxnId,
-        table: TableId,
+        table: CommittedTableId,
         row: RowId,
         mode: LockMode,
         prev_table_mode: Option<TableLockMode>,
@@ -707,7 +708,7 @@ impl RowLockTable {
     fn acquire_row_only_until(
         &self,
         txn: TxnId,
-        table: TableId,
+        table: CommittedTableId,
         row: RowId,
         mode: LockMode,
         wait: LockWait,
@@ -743,7 +744,7 @@ impl RowLockTable {
                     if entry.is_empty() {
                         map.remove(&(table, row));
                     }
-                    return Err(Error::LockNotAvailable { table });
+                    return Err(Error::LockNotAvailable { table: table.raw() });
                 }
                 LockWait::SkipLocked => {
                     if entry.is_empty() {
@@ -787,7 +788,7 @@ impl RowLockTable {
     pub(crate) fn restore_table_mode(
         &self,
         txn: TxnId,
-        table: TableId,
+        table: CommittedTableId,
         mode: Option<TableLockMode>,
     ) {
         let shard = &self.table_shards[table_shard_index(table, self.table_shards.len())];
@@ -810,7 +811,7 @@ impl RowLockTable {
 
     /// Releases a single row lock held by `txn` (used when `SKIP LOCKED` detects a newer version
     /// after acquiring a lock or on reservation failure).
-    pub(crate) fn release_row(&self, txn: TxnId, table: TableId, row: RowId) {
+    pub(crate) fn release_row(&self, txn: TxnId, table: CommittedTableId, row: RowId) {
         let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
         let mut map = shard.lock();
         if let Some(entry) = map.get_mut(&(table, row)) {
@@ -824,7 +825,7 @@ impl RowLockTable {
 
     /// Releases all individual row locks on `table` held by `txn` (used right after `txn`
     /// escalates to a table-level `S`/`X` lock on `table`).
-    pub(crate) fn release_rows(&self, txn: TxnId, table: TableId, rows: &[RowId]) {
+    pub(crate) fn release_rows(&self, txn: TxnId, table: CommittedTableId, rows: &[RowId]) {
         for &row in rows {
             let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
             let mut map = shard.lock();
@@ -843,7 +844,12 @@ impl RowLockTable {
 
     /// Releases all row locks and table locks (intent and escalated) held by `txn` at
     /// transaction end (after publish or rollback; `ADR-0082`).
-    pub(crate) fn release_all(&self, txn: TxnId, rows: &[(TableId, RowId)], tables: &[TableId]) {
+    pub(crate) fn release_all(
+        &self,
+        txn: TxnId,
+        rows: &[(CommittedTableId, RowId)],
+        tables: &[CommittedTableId],
+    ) {
         for &(table, row) in rows {
             let shard = &self.row_shards[row_shard_index(table, row, self.row_shards.len())];
             let mut map = shard.lock();
@@ -957,7 +963,7 @@ impl RowLockTable {
 
     fn cancel_row_waiter(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         row: RowId,
         txn: TxnId,
         node: &Arc<WaiterNode>,
@@ -975,7 +981,7 @@ impl RowLockTable {
 
     fn cancel_table_waiter(
         &self,
-        table: TableId,
+        table: CommittedTableId,
         txn: TxnId,
         node: &Arc<WaiterNode>,
         prev_mode: Option<TableLockMode>,
@@ -998,7 +1004,7 @@ impl RowLockTable {
         txn: TxnId,
         target: EntryTarget,
         node: &Arc<WaiterNode>,
-        table: TableId,
+        table: CommittedTableId,
         deadline: Option<crate::MonoTime>,
         stmt: &SharedResources,
         clock: &dyn Clock,
@@ -1028,7 +1034,7 @@ impl RowLockTable {
             if let Some(dl) = deadline
                 && now >= dl
             {
-                return Err(Error::LockNotAvailable { table });
+                return Err(Error::LockNotAvailable { table: table.raw() });
             }
 
             // Lazy wait-graph registration & cycle check once `deadlock_timeout` has elapsed.
@@ -1124,14 +1130,14 @@ pub(crate) struct TxnLocks {
     txn: TxnId,
     lock_table: std::sync::Arc<RowLockTable>,
     /// Row locks held by this transaction: `(table, row) -> mode`.
-    rows: FxMap<(TableId, RowId), LockMode>,
+    rows: FxMap<(CommittedTableId, RowId), LockMode>,
     /// Per-table list of row IDs locked by this transaction (for O(k) escalation cleanup).
-    per_table: FxMap<TableId, Vec<RowId>>,
+    per_table: FxMap<CommittedTableId, Vec<RowId>>,
     /// Per-table count of `Exclusive` row locks held by this transaction (so escalating to table
     /// lock or removing a skipped row knows in O(1) whether `IntentExclusive` is still needed).
-    exclusive_rows: FxMap<TableId, usize>,
+    exclusive_rows: FxMap<CommittedTableId, usize>,
     /// Table-level locks held by this transaction (`IS`, `IX`, `S`, or `X`).
-    tables: FxMap<TableId, TableLockMode>,
+    tables: FxMap<CommittedTableId, TableLockMode>,
     /// Memory reservations charged for row locks against statements' `SharedResources`,
     /// released on escalation or transaction end.
     reserved: Vec<(SharedResources, usize)>,
@@ -1160,25 +1166,25 @@ impl TxnLocks {
         self.rows.is_empty() && self.tables.is_empty()
     }
 
-    pub(crate) fn table_mode(&self, table: TableId) -> Option<TableLockMode> {
+    pub(crate) fn table_mode(&self, table: CommittedTableId) -> Option<TableLockMode> {
         self.tables.get(&table).copied()
     }
 
-    pub(crate) fn row_mode(&self, table: TableId, row: RowId) -> Option<LockMode> {
+    pub(crate) fn row_mode(&self, table: CommittedTableId, row: RowId) -> Option<LockMode> {
         self.rows.get(&(table, row)).copied()
     }
 
-    pub(crate) fn table_row_count(&self, table: TableId) -> usize {
+    pub(crate) fn table_row_count(&self, table: CommittedTableId) -> usize {
         self.per_table.get(&table).map_or(0, Vec::len)
     }
 
-    pub(crate) fn has_exclusive_row(&self, table: TableId) -> bool {
+    pub(crate) fn has_exclusive_row(&self, table: CommittedTableId) -> bool {
         self.exclusive_rows.get(&table).copied().unwrap_or(0) > 0
     }
 
     pub(crate) fn record_row(
         &mut self,
-        table: TableId,
+        table: CommittedTableId,
         row: RowId,
         mode: LockMode,
         stmt: &SharedResources,
@@ -1221,7 +1227,7 @@ impl TxnLocks {
     /// if the table's intent lock in `RowLockTable` should be updated/released accordingly.
     pub(crate) fn remove_row(
         &mut self,
-        table: TableId,
+        table: CommittedTableId,
         row: RowId,
     ) -> Option<Option<TableLockMode>> {
         let old = self.rows.remove(&(table, row))?;
@@ -1273,7 +1279,7 @@ impl TxnLocks {
     /// IDs on `table` to release from the global lock table.
     pub(crate) fn record_table_escalation(
         &mut self,
-        table: TableId,
+        table: CommittedTableId,
         mode: TableLockMode,
     ) -> Vec<RowId> {
         debug_assert!(mode.is_escalated());
@@ -1312,9 +1318,9 @@ impl TxnLocks {
     /// Releases all locks from `self.lock_table` and returns all memory reservations.
     fn release_all_inner(&mut self) {
         if !self.is_empty() {
-            let mut rows: Vec<(TableId, RowId)> = self.rows.keys().copied().collect();
+            let mut rows: Vec<(CommittedTableId, RowId)> = self.rows.keys().copied().collect();
             rows.sort_unstable();
-            let mut tables: Vec<TableId> = self.tables.keys().copied().collect();
+            let mut tables: Vec<CommittedTableId> = self.tables.keys().copied().collect();
             tables.sort_unstable();
             self.lock_table.release_all(self.txn, &rows, &tables);
             self.rows.clear();

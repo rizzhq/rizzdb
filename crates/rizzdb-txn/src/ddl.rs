@@ -207,13 +207,14 @@ impl EngineInner {
         if_not_exists: bool,
     ) -> Result<Option<(TableId, Timestamp)>> {
         self.run_autocommit_ddl(|tx| {
-            tx.create_table_with_unique_indexes(
+            let opt = tx.create_table_with_unique_indexes(
                 input.clone(),
                 storage_override,
                 constraints.clone(),
                 unique_indexes.clone(),
                 if_not_exists,
-            )
+            )?;
+            Ok(opt.map(|id| tx.resolve_committed_table_id(id)))
         })
     }
 
@@ -295,14 +296,15 @@ impl EngineInner {
         columns: &[BitmapColumn],
     ) -> Result<(IndexId, Timestamp)> {
         self.run_autocommit_ddl(|tx| {
-            tx.create_index_def(
+            let opt = tx.create_index_def(
                 name,
                 table,
                 IndexKind::Bitmap {
                     columns: columns.to_vec(),
                 },
                 false,
-            )
+            )?;
+            Ok(opt.map(|id| tx.resolve_committed_index_id(id)))
         })
         .map(|opt| opt.expect("create_bitmap_index always commits or errors"))
     }
@@ -920,7 +922,10 @@ impl EngineInner {
         };
 
         let (new_table_id, commit_ts) = self
-            .run_autocommit_ddl(|tx| tx.truncate_table(table).map(Some))?
+            .run_autocommit_ddl(|tx| {
+                let id = tx.truncate_table(table)?;
+                Ok(Some(tx.resolve_committed_table_id(id)))
+            })?
             .expect("truncate_table always commits or errors");
         Ok((new_table_id, approx_rows, commit_ts))
     }

@@ -1349,3 +1349,262 @@ fn shuttle_unique_index_auto_drop_reports_unique_violation() {
         },
     );
 }
+
+/// Concurrent `ADD CHECK` / `ADD FOREIGN KEY` / `TRUNCATE` racing DML `INSERT` and parent
+/// `DELETE` must never allow both conflicting transactions to commit (`ADR-0017`, `ADR-0060`).
+#[test]
+fn shuttle_concurrent_constraint_ddl_and_dml_preserve_invariants() {
+    use rizzdb_core::{CheckConstraint, ForeignKeyAction, ForeignKeyConstraint};
+
+    check_pct(
+        "shuttle_concurrent_constraint_ddl_and_dml_preserve_invariants",
+        3,
+        24,
+        || {
+            let vfs = SimVfs::new(0xF101_0001);
+            let cfg = lsm_config(LsmConfig::tiny());
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (parent, _) = engine.create_table(kv_table("parent")).unwrap();
+            let (child, _) = engine.create_table(kv_table("child")).unwrap();
+            let p1 = {
+                let mut tx = engine.begin();
+                let rid = tx.insert(parent, kv_row(1, 10)).unwrap();
+                tx.insert(child, kv_row(100, 1)).unwrap();
+                tx.commit().unwrap();
+                rid
+            };
+
+            let dml_del_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fk_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let check_dml_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let check_ddl_committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            // Thread 1: deletes parent row 1 (if FK is not yet visible in its snapshot) and
+            // inserts a negative value into child (if CHECK is not yet visible in its snapshot),
+            // mirroring SQL-layer constraint enforcement at the transaction's snapshot.
+            let e1 = Arc::clone(&engine);
+            let d1 = Arc::clone(&dml_del_committed);
+            let c1 = Arc::clone(&check_dml_committed);
+            let h1 = thread::spawn(move || {
+                let mut tx_del = e1.begin();
+                let fk_visible = !tx_del
+                    .table_def(child)
+                    .unwrap()
+                    .constraints
+                    .foreign_keys
+                    .is_empty();
+                if !fk_visible && tx_del.delete(parent, p1).is_ok() {
+                    if tx_del.commit().is_ok() {
+                        d1.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                } else {
+                    tx_del.abort();
+                }
+                let mut tx_bad = e1.begin();
+                let check_visible = !tx_bad
+                    .table_def(child)
+                    .unwrap()
+                    .constraints
+                    .checks
+                    .is_empty();
+                if !check_visible && tx_bad.insert(child, kv_row(200, -5)).is_ok() {
+                    if tx_bad.commit().is_ok() {
+                        c1.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                } else {
+                    tx_bad.abort();
+                }
+            });
+
+            // Thread 2: stages and commits validated ADD FOREIGN KEY on child -> parent.
+            let e2 = Arc::clone(&engine);
+            let f2 = Arc::clone(&fk_committed);
+            let h2 = thread::spawn(move || {
+                let mut tx = e2.begin();
+                // Simulate SQL validation: verify every child row's parent exists in snapshot.
+                let children = tx.scan(child).unwrap();
+                let parents = tx.scan(parent).unwrap();
+                let parent_keys: std::collections::BTreeSet<i64> = parents
+                    .iter()
+                    .filter_map(|(_, r)| match r.values()[0] {
+                        Value::Int64(k) => Some(k),
+                        _ => None,
+                    })
+                    .collect();
+                let valid = children.iter().all(|(_, r)| match r.values()[1] {
+                    Value::Int64(pid) => parent_keys.contains(&pid),
+                    _ => true,
+                });
+                if !valid {
+                    tx.abort();
+                    return;
+                }
+                tx.add_foreign_key_constraint(
+                    child,
+                    ForeignKeyConstraint {
+                        name: Some("child_fk".to_owned()),
+                        columns: vec![ColumnId::new(1)],
+                        parent_table: parent,
+                        parent_columns: vec![ColumnId::ZERO],
+                        on_delete: ForeignKeyAction::Restrict,
+                        on_update: ForeignKeyAction::Restrict,
+                        validated: true,
+                    },
+                )
+                .unwrap();
+                if tx.commit().is_ok() {
+                    f2.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+
+            // Thread 3: validates and commits ADD CHECK (v > 0) on child.
+            let e3 = Arc::clone(&engine);
+            let cd3 = Arc::clone(&check_ddl_committed);
+            let h3 = thread::spawn(move || {
+                let mut tx = e3.begin();
+                let valid = tx
+                    .scan(child)
+                    .unwrap()
+                    .iter()
+                    .all(|(_, r)| match r.values()[1] {
+                        Value::Int64(v) => v > 0,
+                        _ => true,
+                    });
+                if !valid {
+                    tx.abort();
+                    return;
+                }
+                tx.add_check_constraint(
+                    child,
+                    CheckConstraint {
+                        name: Some("v_pos".to_owned()),
+                        expr: "v > 0".to_owned(),
+                        validated: true,
+                    },
+                )
+                .unwrap();
+                if tx.commit().is_ok() {
+                    cd3.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+            h3.join().unwrap();
+
+            // Mutual exclusion invariants:
+            // 1. Validated FK and parent DELETE of referenced row 1 can NEVER both commit.
+            assert!(
+                !(fk_committed.load(std::sync::atomic::Ordering::Acquire)
+                    && dml_del_committed.load(std::sync::atomic::Ordering::Acquire)),
+                "validated ADD FK and concurrent parent DELETE both committed"
+            );
+            // 2. Validated CHECK (v > 0) and INSERT (v = -5) can NEVER both commit.
+            assert!(
+                !(check_ddl_committed.load(std::sync::atomic::Ordering::Acquire)
+                    && check_dml_committed.load(std::sync::atomic::Ordering::Acquire)),
+                "validated ADD CHECK and concurrent violating INSERT both committed"
+            );
+        },
+    );
+}
+
+/// Concurrent staged `CREATE TABLE` + `lock_row` racing committed `CREATE TABLE` + `lock_row`
+/// must never alias `TableId`, panic in `Txn::guarded`, or leak row locks (`ADR-0060`).
+#[test]
+fn shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table() {
+    use rizzdb_core::{LockMode, LockOutcome, LockWait};
+
+    check_pct(
+        "shuttle_staged_table_and_row_locks_never_alias_concurrent_create_table",
+        3,
+        24,
+        || {
+            let vfs = SimVfs::new(0xF202_0001);
+            let cfg = lsm_config(LsmConfig::tiny());
+            let engine = Arc::new(Engine::create(shared(&vfs), cfg).unwrap());
+            let (_base, _) = engine.create_table(kv_table("base")).unwrap();
+
+            // Thread 1: stages private table, inserts, locks row 0 with SkipLocked & NoWait, commits.
+            let e1 = Arc::clone(&engine);
+            let h1 = thread::spawn(move || {
+                let mut tx = e1.begin();
+                let st = tx
+                    .create_table_with_unique_indexes(
+                        kv_table("staged_t1"),
+                        None,
+                        rizzdb_core::TableConstraints::default(),
+                        vec![],
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(st.is_staged());
+                let rid = tx.insert(st, kv_row(1, 100)).unwrap();
+                assert_eq!(
+                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::SkipLocked)
+                        .unwrap(),
+                    LockOutcome::Acquired
+                );
+                assert_eq!(
+                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::NoWait)
+                        .unwrap(),
+                    LockOutcome::Acquired
+                );
+                let _ = tx.update(st, rid, kv_row(1, 101));
+                let _ = tx.commit();
+            });
+
+            // Thread 2: concurrently creates & commits a table at the same base slot, inserts & locks.
+            let e2 = Arc::clone(&engine);
+            let h2 = thread::spawn(move || {
+                if let Ok((tid, _)) = e2.create_table(kv_table("committed_t2")) {
+                    let mut tx = e2.begin();
+                    let rid = tx.insert(tid, kv_row(1, 200)).unwrap();
+                    assert_eq!(
+                        tx.lock_row(tid, rid, LockMode::Exclusive, LockWait::NoWait)
+                            .unwrap(),
+                        LockOutcome::Acquired
+                    );
+                    tx.commit().unwrap();
+                }
+            });
+
+            // Thread 3: also stages a second concurrent private table + savepoint rollback.
+            let e3 = Arc::clone(&engine);
+            let h3 = thread::spawn(move || {
+                let mut tx = e3.begin();
+                let sp = tx.savepoint();
+                let st = tx
+                    .create_table_with_unique_indexes(
+                        kv_table("staged_t3"),
+                        None,
+                        rizzdb_core::TableConstraints::default(),
+                        vec![],
+                        false,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(st.is_staged());
+                let rid = tx.insert(st, kv_row(1, 300)).unwrap();
+                assert_eq!(
+                    tx.lock_row(st, rid, LockMode::Exclusive, LockWait::SkipLocked)
+                        .unwrap(),
+                    LockOutcome::Acquired
+                );
+                tx.rollback_to(sp);
+                tx.abort();
+            });
+
+            h1.join().unwrap();
+            h2.join().unwrap();
+            h3.join().unwrap();
+
+            assert!(!engine.poisoned());
+            assert!(
+                engine.inner_row_locks_is_empty(),
+                "RowLockTable must have zero leaked locks after concurrent staged DDL"
+            );
+        },
+    );
+}

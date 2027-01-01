@@ -171,6 +171,12 @@ impl<'e> Txn<'e> {
     /// `MAX_TXN_KEY_REFS_PER_INDEX` or `TxnSpill` budget (even under active savepoints, since
     /// conservative overflow is monotonic and SI-safe across savepoint rollback).
     pub(super) fn record_key_ref(&mut self, table: TableId, index: rizzdb_core::IndexId, key: Key) {
+        // Transaction-private staged tables have zero committed rows and cannot be concurrently
+        // mutated or deleted by any other transaction; skipping them prevents unrolled-back
+        // `key_ref_overflow` entries for rolled-back staged tables from ever leaking into commit.
+        if table.is_staged() {
+            return;
+        }
         const MAX_TXN_KEY_REFS_PER_INDEX: usize = 4_096;
         if self.state.key_ref_overflow.contains(&(table, index)) {
             return;

@@ -16,7 +16,7 @@ boundaries as bare parameters):
 | --- | --- | --- |
 | `Timestamp(u64)` | `0` = initial; first commit `1` | Monotonic, dense, assigned solely by the commit sequencer ([ADR-0003](../adr/0003-single-commit-sequencer.md)) |
 | `TxnId(u64)` | Monotonic `u64` | Never used as commit order; never reused across durable records (including orphan `KIND_TXN_CHUNK`/`KIND_TXN_ABORT`); freshly allocated on row-lock retry |
-| `TableId(u32)`, `IndexId(u32)` | Monotonic `u32` | Sequential catalog IDs; staged virtual IDs match committed IDs under FCW |
+| `TableId(u32)`, `IndexId(u32)` | Committed `0..0x7FFF_FFFF`; staged `STAGED_ID_BIT \| offset` | Dense sequential committed IDs; uncommitted staged DDL uses disjoint `bit 31` (`0x8000_0000..=0xFFFE_FFFF`, excluding `SELF_TABLE_SENTINEL = u32::MAX`) and remaps to `base_count + offset` on commit under FCW |
 | `ColumnId(u16)` | Monotonic append-only per table | Stable across `ADD`/`DROP`/`RENAME COLUMN` so existing `.run` files are never rewritten ([ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md)) |
 | `RowId { sequence: u64 }` | 8 B table-local monotonic `u64` | Allocated at insert time; once durable, never reused even after delete and GC |
 | `CatalogVersion(u64)` | Incremented per DDL commit | Uniquely determined by `read_ts` because DDL consumes a `commit_ts` |
@@ -97,9 +97,20 @@ allowed; aborts (`Error::WriteConflict`, SQLSTATE `40001`) are final at the stor
     `assert_unique_index_exists`, savepoint-restored). Referencing a key freed after `read_ts` or
     freeing a key referenced after `read_ts` aborts with `WriteConflict`, preventing orphaned
     children under SI in either commit order while allowing concurrent non-key parent updates.
-  - *Table-level:* `ConflictTable::record_bulk_load` fences concurrent writers predating a direct
-    bulk load; staged `DROP TABLE`/`TRUNCATE` and `CREATE UNIQUE INDEX` abort with `40001` if
-    table `last_mutation` or bulk load `> read_ts`.
+  - *Table-level & DDL–DML fences (`CommitValidator`, `crates/rizzdb-txn/src/txn/commit_validator.rs`):*
+    `ConflictTable`, `RowLockTable`, `TxnLocks`, and `EngineInner::table` accept only
+    `CommittedTableId` (preventing staged IDs from entering global tables).
+    `ConflictTable::record_bulk_load` fences concurrent writers predating a direct bulk load, and
+    `ConflictTable::last_index_ref_ts` provides O(1) `any_index_referenced_after` checks so
+    `DROP TABLE` / `TRUNCATE` / table rewrites abort with `40001` if a concurrent child commit
+    asserted `key_refs` after `read_ts`. Exhaustive `SchemaChange::conflict_contract` and
+    `CatalogChange::conflict_contract` classifiers drive both `validate_staged_ddl` (checking
+    `last_mutation` / bulk load / `any_index_referenced_after` for `DROP TABLE`, `TRUNCATE`, table
+    rewrites, `NOT NULL` without default, `CREATE UNIQUE INDEX`, validated `ADD CHECK`, validated
+    `ADD FOREIGN KEY` child & parent, and `VALIDATE CONSTRAINT` table & FK parent) and
+    `Catalog::dml_fences` (`table_dml_fence_version` fences all concurrent DML writes **including
+    `WriteOp::Delete`** on unspilled and chunked commits, while physical `shape_version` remains
+    puts-only).
 
 ## 4. `SnapshotRegistry`, Two Horizons, and Pin Policy
 
@@ -207,10 +218,18 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
 
 - **Staged DDL overlay ([ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)):**
   `Txn` holds an optional `StagedCatalog` (`None` on DML-only txns) mutating a private
-  `CatalogSnapshot` with virtual sequential IDs, `EphemeralTable` for uncommitted tables, and O(1)
-  undo marks for `ROLLBACK`/`SAVEPOINT`. All synchronous autocommit DDL (`run_autocommit_ddl`,
-  retrying on catalog `WriteConflict`/`SnapshotTooOld`) and transactional `TRUNCATE` execute
-  through this single engine; only async online ordered-index creation stays separate.
+  `CatalogSnapshot` with disjoint staged IDs (`STAGED_ID_BIT = 1 << 31`, offsets
+  `0..=MAX_STAGED_OFFSET`, keeping `u32::MAX` as `SELF_TABLE_SENTINEL`), `EphemeralTable` for
+  uncommitted tables, and O(1) undo marks for `ROLLBACK`/`SAVEPOINT`. `Txn::lock_row` and
+  `record_key_ref` short-circuit on staged tables so uncommitted objects never touch global
+  `RowLockTable` or `ConflictTable` (enforced via `CommittedTableId`). At `commit_with_ddl` entry,
+  `Txn::remap_staged_ids_to_committed` remaps every staged `TableId`/`IndexId` across `StagedCatalog`
+  (including `ViewDef::deps`, `SequenceDef::owned_by_id`, `CommentTarget`, and
+  `validated_fk_parents`), `WriteOverlay`, `TxnIndexes`, `key_refs*`, and `StagedBlobs` to dense
+  `base_count + offset`, asserted staged-ID-free (`!cat_rec.change.has_staged_ids()`) before WAL
+  append. All synchronous autocommit DDL (`run_autocommit_ddl`, retrying on catalog
+  `WriteConflict`/`SnapshotTooOld`) and transactional `TRUNCATE` execute through this single engine;
+  only async online ordered-index creation stays separate.
 - **Commit atomicity & shared definitions:** Staged DDL checks `latest_catalog_version ==
   base_version` inside a drained `CommitSection` (else `40001`). Pure DDL writes one
   `Record::Catalog` (`CatalogChange::Batch` v7); mixed DDL+DML writes one `KIND_CATALOG_AND_COMMIT`

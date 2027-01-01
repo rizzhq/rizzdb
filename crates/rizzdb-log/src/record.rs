@@ -296,6 +296,38 @@ pub enum CatalogChange {
     Batch(Vec<CatalogChange>),
 }
 
+/// Exhaustive MVCC conflict contract for one or more [`CatalogChange`] operations (`ADR-0017`,
+/// `ADR-0060`). Every variant of [`CatalogChange`] is explicitly classified with zero `_ =>`
+/// wildcards so adding a new DDL variant requires defining its concurrency contract.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogConflictContract {
+    /// Tables that must receive a DML constraint/FK fence (`Catalog::table_dml_fence_version`)
+    /// so any concurrent DML transaction (including `DELETE`s) whose snapshot predates this DDL
+    /// aborts with `SchemaChanged`.
+    pub fences_dml_on: Vec<TableId>,
+    /// Existing tables that must have had no concurrent DML mutation or bulk load after `read_ts`
+    /// (FCW `WriteConflict`).
+    pub requires_unmutated: Vec<TableId>,
+    /// Existing tables that must have had no concurrent FK child key-existence reference after
+    /// `read_ts` (`ConflictTable::any_index_referenced_after`, FCW `WriteConflict`).
+    pub requires_no_index_refs: Vec<TableId>,
+    /// `(table, constraint_name)` pairs from `ValidateConstraint` whose named constraint must be
+    /// inspected on the table's definition so any referenced FK parent table is added to both
+    /// `fences_dml_on` and `requires_unmutated`.
+    pub validates_constraints: Vec<(TableId, String)>,
+}
+
+impl CatalogConflictContract {
+    fn extend(&mut self, other: Self) {
+        self.fences_dml_on.extend(other.fences_dml_on);
+        self.requires_unmutated.extend(other.requires_unmutated);
+        self.requires_no_index_refs
+            .extend(other.requires_no_index_refs);
+        self.validates_constraints
+            .extend(other.validates_constraints);
+    }
+}
+
 impl CatalogChange {
     /// Returns the slice of atomic catalog operations carried by this change (the batch's inner
     /// slice for [`CatalogChange::Batch`], or a 1-element slice of `self` otherwise).
@@ -303,6 +335,208 @@ impl CatalogChange {
         match self {
             CatalogChange::Batch(ops) => ops.as_slice(),
             other => std::slice::from_ref(other),
+        }
+    }
+
+    /// Returns the exhaustive MVCC conflict contract for `self` (zero `_ =>` wildcards).
+    #[must_use]
+    pub fn conflict_contract(&self) -> CatalogConflictContract {
+        let mut out = CatalogConflictContract::default();
+        match self {
+            CatalogChange::CreateTable(def)
+            | CatalogChange::CreateTableWithIndexes { table: def, .. } => {
+                for fk in &def.constraints.foreign_keys {
+                    if fk.parent_table != rizzdb_core::ForeignKeyConstraint::SELF_TABLE_SENTINEL
+                        && fk.parent_table != def.id
+                    {
+                        out.fences_dml_on.push(fk.parent_table);
+                    }
+                }
+            }
+            CatalogChange::CreateIndex(def) => {
+                if def.is_unique() {
+                    out.requires_unmutated.push(def.table);
+                }
+            }
+            CatalogChange::DropTable { table } => {
+                out.requires_unmutated.push(*table);
+                out.requires_no_index_refs.push(*table);
+            }
+            CatalogChange::AlterTable { table, change } => {
+                let c = change.conflict_contract(*table);
+                if c.fences_concurrent_dml_on_table {
+                    out.fences_dml_on.push(*table);
+                }
+                if let Some(parent) = c.fences_concurrent_dml_on_fk_parent {
+                    out.fences_dml_on.push(parent);
+                }
+                if c.requires_table_unmutated_since_read_ts {
+                    out.requires_unmutated.push(*table);
+                }
+                if let Some(parent) = c.requires_fk_parent_unmutated {
+                    out.requires_unmutated.push(parent);
+                }
+                if c.validates_constraint_by_name
+                    && let rizzdb_core::SchemaChange::ValidateConstraint { name } = change
+                {
+                    out.validates_constraints.push((*table, name.clone()));
+                }
+            }
+            CatalogChange::DropIndex { .. }
+            | CatalogChange::IndexReady { .. }
+            | CatalogChange::IndexFailed { .. }
+            | CatalogChange::RenameIndex { .. }
+            | CatalogChange::CreateView(_)
+            | CatalogChange::DropView { .. }
+            | CatalogChange::CreateSchema { .. }
+            | CatalogChange::DropSchema { .. }
+            | CatalogChange::CreateSequence(_)
+            | CatalogChange::AlterSequence(_)
+            | CatalogChange::DropSequence { .. }
+            | CatalogChange::CreateEnum(_)
+            | CatalogChange::AlterEnum(_)
+            | CatalogChange::DropEnum { .. }
+            | CatalogChange::SetComment { .. } => {}
+            CatalogChange::Batch(ops) => {
+                for op in ops {
+                    out.extend(op.conflict_contract());
+                }
+            }
+        }
+        out
+    }
+
+    /// Remaps every staged [`TableId`] and [`rizzdb_core::IndexId`] inside `self` to its dense
+    /// committed ID (exhaustive — zero `_ =>` wildcards).
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        match self {
+            CatalogChange::CreateTable(def) => {
+                def.remap_staged_ids(base_table_count, base_index_count)?;
+            }
+            CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                table.remap_staged_ids(base_table_count, base_index_count)?;
+                for idx in indexes {
+                    idx.remap_staged_ids(base_table_count, base_index_count)?;
+                }
+            }
+            CatalogChange::CreateIndex(idx) => {
+                idx.remap_staged_ids(base_table_count, base_index_count)?;
+            }
+            CatalogChange::DropIndex { index }
+            | CatalogChange::IndexReady { index }
+            | CatalogChange::IndexFailed { index, .. }
+            | CatalogChange::RenameIndex { index, .. } => {
+                *index = index.remap_staged(base_index_count)?;
+            }
+            CatalogChange::DropTable { table } => {
+                *table = table.remap_staged(base_table_count)?;
+            }
+            CatalogChange::AlterTable { table, change } => {
+                *table = table.remap_staged(base_table_count)?;
+                change.remap_staged_ids(base_table_count)?;
+            }
+            CatalogChange::SetComment { target, .. } => {
+                target.remap_staged_ids(base_table_count, base_index_count)?;
+            }
+            CatalogChange::Batch(ops) => {
+                for op in ops {
+                    op.remap_staged_ids(base_table_count, base_index_count)?;
+                }
+            }
+            CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                def.remap_staged_ids(base_table_count)?;
+            }
+            CatalogChange::CreateView(def) => {
+                def.remap_staged_ids(base_table_count)?;
+            }
+            CatalogChange::DropView { .. }
+            | CatalogChange::CreateSchema { .. }
+            | CatalogChange::DropSchema { .. }
+            | CatalogChange::DropSequence { .. }
+            | CatalogChange::CreateEnum(_)
+            | CatalogChange::AlterEnum(_)
+            | CatalogChange::DropEnum { .. } => {}
+        }
+        Some(())
+    }
+
+    /// Returns `true` if any [`TableId`] or [`rizzdb_core::IndexId`] inside `self` still carries
+    /// `STAGED_ID_BIT` (used to enforce that zero staged IDs ever reach the WAL).
+    #[must_use]
+    pub fn has_staged_ids(&self) -> bool {
+        let table_has = |def: &TableDef| {
+            def.id.is_staged()
+                || def
+                    .primary_key_index
+                    .is_some_and(rizzdb_core::IndexId::is_staged)
+                || def
+                    .constraints
+                    .foreign_keys
+                    .iter()
+                    .any(|fk| fk.parent_table.is_staged())
+        };
+        let index_has = |idx: &IndexDef| idx.id.is_staged() || idx.table.is_staged();
+        match self {
+            CatalogChange::CreateTable(def) => table_has(def),
+            CatalogChange::CreateTableWithIndexes { table, indexes } => {
+                table_has(table) || indexes.iter().any(index_has)
+            }
+            CatalogChange::CreateIndex(idx) => index_has(idx),
+            CatalogChange::DropIndex { index }
+            | CatalogChange::IndexReady { index }
+            | CatalogChange::IndexFailed { index, .. }
+            | CatalogChange::RenameIndex { index, .. } => index.is_staged(),
+            CatalogChange::DropTable { table } => table.is_staged(),
+            CatalogChange::AlterTable { table, change } => {
+                table.is_staged()
+                    || match change {
+                        rizzdb_core::SchemaChange::AddForeignKey { fk } => {
+                            fk.parent_table.is_staged()
+                        }
+                        rizzdb_core::SchemaChange::DropForeignKeysReferencing { parent_table } => {
+                            parent_table.is_staged()
+                        }
+                        rizzdb_core::SchemaChange::AddColumn { .. }
+                        | rizzdb_core::SchemaChange::AddColumnBounded { .. }
+                        | rizzdb_core::SchemaChange::RenameColumn { .. }
+                        | rizzdb_core::SchemaChange::DropColumn { .. }
+                        | rizzdb_core::SchemaChange::SetColumnDefault { .. }
+                        | rizzdb_core::SchemaChange::DropColumnDefault { .. }
+                        | rizzdb_core::SchemaChange::RenameTable { .. }
+                        | rizzdb_core::SchemaChange::AddCheck { .. }
+                        | rizzdb_core::SchemaChange::DropCheck { .. }
+                        | rizzdb_core::SchemaChange::DropForeignKey { .. }
+                        | rizzdb_core::SchemaChange::RenameConstraint { .. }
+                        | rizzdb_core::SchemaChange::ValidateConstraint { .. } => false,
+                    }
+            }
+            CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
+                def.owned_by_id.is_some_and(|(t, _)| t.is_staged())
+            }
+            CatalogChange::CreateView(def) => def.deps.iter().any(|dep| {
+                matches!(
+                    dep,
+                    rizzdb_core::ViewDep::Table { table_id, .. } if table_id.is_staged()
+                )
+            }),
+            CatalogChange::SetComment { target, .. } => match target {
+                rizzdb_core::CommentTarget::Table(t)
+                | rizzdb_core::CommentTarget::Column { table: t, .. }
+                | rizzdb_core::CommentTarget::Constraint { table: t, .. } => t.is_staged(),
+                rizzdb_core::CommentTarget::Index(i) => i.is_staged(),
+                rizzdb_core::CommentTarget::Schema(_)
+                | rizzdb_core::CommentTarget::View(_)
+                | rizzdb_core::CommentTarget::ViewColumn { .. }
+                | rizzdb_core::CommentTarget::Enum(_) => false,
+            },
+            CatalogChange::Batch(ops) => ops.iter().any(Self::has_staged_ids),
+            CatalogChange::DropView { .. }
+            | CatalogChange::CreateSchema { .. }
+            | CatalogChange::DropSchema { .. }
+            | CatalogChange::DropSequence { .. }
+            | CatalogChange::CreateEnum(_)
+            | CatalogChange::AlterEnum(_)
+            | CatalogChange::DropEnum { .. } => false,
         }
     }
 }

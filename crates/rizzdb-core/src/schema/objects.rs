@@ -144,6 +144,18 @@ pub struct ViewDef {
     pub deps: Vec<ViewDep>,
 }
 
+impl ViewDef {
+    /// Remaps any staged [`TableId`] inside `deps` (`ViewDep::Table`) to its dense committed ID.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+        for dep in &mut self.deps {
+            if let ViewDep::Table { table_id, .. } = dep {
+                *table_id = table_id.remap_staged(base_table_count)?;
+            }
+        }
+        Some(())
+    }
+}
+
 /// Splits an internal object key (`"users"` or `"analytics.events"`) into `(schema, name)`.
 /// Unqualified keys live in the `"public"` schema.
 #[must_use]
@@ -304,6 +316,14 @@ impl SequenceDef {
                 .as_ref()
                 .is_some_and(|(t, _)| t.eq_ignore_ascii_case(table_name))
         }
+    }
+
+    /// Remaps any staged owning [`TableId`] in `owned_by_id` to its dense committed ID.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+        if let Some((tid, _)) = &mut self.owned_by_id {
+            *tid = tid.remap_staged(base_table_count)?;
+        }
+        Some(())
     }
 
     /// Returns the inclusive `(min, max)` integer bounds for a sequence's backing integer type.
@@ -492,6 +512,13 @@ impl IndexKind {
 }
 
 impl IndexDef {
+    /// Remaps any staged [`IndexId`] or [`TableId`] inside `self` to its dense committed ID.
+    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+        self.id = self.id.remap_staged(base_index_count)?;
+        self.table = self.table.remap_staged(base_table_count)?;
+        Some(())
+    }
+
     /// A bitmap index on `column`.
     pub fn bitmap(id: IndexId, name: &str, table: TableId, column: ColumnId) -> Self {
         Self {

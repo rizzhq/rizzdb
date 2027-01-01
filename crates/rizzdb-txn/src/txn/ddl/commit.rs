@@ -25,6 +25,9 @@ impl<'e> Txn<'e> {
         if let Err(e) = self.finish_staged_blobs() {
             return (Err(e), None);
         }
+        if let Err(e) = self.remap_staged_ids_to_committed() {
+            return (Err(e), None);
+        }
         let staged = self
             .state
             .staged_ddl
@@ -39,7 +42,7 @@ impl<'e> Txn<'e> {
             .unspilled_writes()
             .keys()
             .map(|(t, _)| *t)
-            .filter(|t| t.get() < staged.base_table_count)
+            .filter(|t| !staged.created_tables.contains(t))
             .collect();
         for &t in &existing_written_ids {
             let table = self.catalog.table(t).clone();
@@ -84,7 +87,7 @@ impl<'e> Txn<'e> {
             freed_len,
             self.state.key_refs.len(),
         );
-        let budget = crate::txn::commit::pressure_scaled_prune_budget(engine, recorded);
+        let budget = crate::txn::commit_validator::pressure_scaled_prune_budget(engine, recorded);
         let live_res = prune_then_check_liveness(
             &mut section.conflicts,
             &engine.snapshots.conflict_horizon,
@@ -130,70 +133,40 @@ impl<'e> Txn<'e> {
             );
         }
 
-        // FCW 2: Reject if any existing table receiving a staged `CREATE UNIQUE INDEX` was mutated
-        // concurrently after `read_ts`.
-        for &t in &staged.unique_index_tables {
-            if section.catalog.last_mutation(t) > self.snapshot.read_ts
-                || section
-                    .conflicts
-                    .table_bulk_loaded_after(t, self.snapshot.read_ts)
-            {
-                return (
-                    Err(Error::WriteConflict {
-                        table: t,
-                        target: ConflictTarget::Row(RowId::new(0)),
-                    }),
-                    Some(trace),
-                );
-            }
-        }
-
-        // FCW 2b: a dropped table (`DROP TABLE`/`TRUNCATE`) or a table receiving a `NOT NULL`
-        // column without a `DEFAULT` (validated empty at `read_ts`) must have had no commit after
-        // `read_ts` (first committer wins, ADR-0017).
-        for op in &staged.ops {
-            let needs_unmutated = match op {
-                CatalogChange::DropTable { table: t } => Some(*t),
-                CatalogChange::AlterTable {
-                    table: t,
-                    change:
-                        SchemaChange::AddColumn { column, default }
-                        | SchemaChange::AddColumnBounded {
-                            column, default, ..
-                        },
-                } if !column.nullable && *default == Value::Null => Some(*t),
-                _ => None,
+        // FCW 2: Validate all staged DDL operations against concurrent DML mutations, bulk loads,
+        // and FK child `key_refs` after `read_ts` via the unified `CommitValidator`
+        // (`ADR-0017`, `ADR-0060`).
+        let dml_fence_tables =
+            match crate::txn::commit_validator::CommitValidator::validate_staged_ddl(
+                staged,
+                &section,
+                latest_ver,
+                self.snapshot.read_ts,
+            ) {
+                Ok(tables) => tables,
+                Err(e) => return (Err(e), Some(trace)),
             };
-            if let Some(t) = needs_unmutated
-                && t.get() < staged.base_table_count
-                && (section.catalog.last_mutation(t) > self.snapshot.read_ts
-                    || section
-                        .conflicts
-                        .table_bulk_loaded_after(t, self.snapshot.read_ts))
-            {
-                return (
-                    Err(Error::WriteConflict {
-                        table: t,
-                        target: ConflictTarget::Row(RowId::new(0)),
-                    }),
-                    Some(trace),
-                );
-            }
-        }
 
         // FCW 3: Validate buffered DML writes, `staged_unique_building`, `index_complete`
         // (docs/internals/indexes-and-segments.md), and `key_refs` against `section.conflicts`.
         if !section.staged_unique_building.is_empty() {
             for &(t, _) in self.state.overlay.unspilled_writes().keys() {
-                if section.staged_unique_building.contains_key(&t) {
+                if !staged.created_tables.contains(&t)
+                    && section.staged_unique_building.contains_key(&t)
+                {
                     return (Err(Error::SchemaChanged { table: t }), Some(trace));
                 }
             }
         }
         if let Some(prep) = &dml_prep {
-            if let Err(e) =
-                self.validate_dml_conflicts(&section.conflicts, &prep.keys, &prep.tuples)
-            {
+            if let Err(e) = self.validate_dml_conflicts(
+                &section.conflicts,
+                &section.catalog,
+                latest_ver,
+                &staged.created_tables,
+                &prep.keys,
+                &prep.tuples,
+            ) {
                 return (Err(e), Some(trace));
             }
             for t in &prep.tuples.taken {
@@ -205,14 +178,24 @@ impl<'e> Txn<'e> {
                     .and_then(|d| d.primary_key_index)
                     == Some(t.index);
                 if !is_pk
-                    && t.table.get() < staged.base_table_count
-                    && t.index.get() < staged.base_index_count
+                    && !staged.created_tables.contains(&t.table)
+                    && !self.is_staged_index(t.index)
                     && section.catalog.table(t.table).sink.index_complete(t.index)
                     && !self.state.indexes.probed_complete(t.table, t.row, t.index)
                 {
                     return (Err(Error::SchemaChanged { table: t.table }), Some(trace));
                 }
             }
+        } else if self.has_key_refs()
+            && let Err(e) = self.validate_index_and_key_ref_conflicts(
+                &section.conflicts,
+                &section.catalog,
+                latest_ver,
+                &staged.created_tables,
+                &Default::default(),
+            )
+        {
+            return (Err(e), Some(trace));
         }
 
         // Fold any uncommitted `nextval`/`setval` advances on staged sequences into `commit_ops`.
@@ -251,10 +234,18 @@ impl<'e> Txn<'e> {
             catalog_version: cat_version,
             change,
         };
+        debug_assert!(
+            !cat_rec.change.has_staged_ids(),
+            "engine bug: staged TableId/IndexId escaped into WAL CatalogRecord: {cat_rec:?}"
+        );
         let cat_record = Record::Catalog(cat_rec.clone());
 
         let (commit_record, final_ts) = if let Some(prep) = dml_prep {
             let commit_ts = cat_ts.next();
+            debug_assert!(
+                prep.mutations.iter().all(|m| !m.table.is_staged()),
+                "engine bug: staged TableId escaped into WAL CommitRecord"
+            );
             let commit_rec = CommitRecord {
                 commit_ts,
                 txn_id: self.txn_id,
@@ -568,7 +559,7 @@ impl<'e> Txn<'e> {
                         .table(*table)
                         .sink
                         .schema_changed(&evolved, cat_ts);
-                    if table.get() < staged.base_table_count {
+                    if !staged.created_tables.contains(table) {
                         altered_existing_tables = true;
                     }
                     next_snap.catalog.add_table(CatalogEntry {
@@ -672,6 +663,15 @@ impl<'e> Txn<'e> {
                 _ => {}
             }
         }
+        for table in dml_fence_tables {
+            next_snap
+                .catalog
+                .add_dml_fence(crate::catalog::DmlFenceEntry {
+                    commit_ts: cat_ts,
+                    version: cat_version,
+                    table,
+                });
+        }
 
         // Record auto-drop build failures BEFORE `swap_for_ddl` so no concurrent
         // `wait_index_ready` can observe `index_dropped == true` before `drop_index_failure` is
@@ -742,6 +742,8 @@ impl<'e> Txn<'e> {
                     }
                 }
             }
+        } else if self.has_key_refs() {
+            self.record_commit_conflicts(&mut section, cat_ts, Default::default());
         }
 
         engine
@@ -909,18 +911,6 @@ impl<'e> Txn<'e> {
 
         // `self.pin` drops here, after all index builds have completed.
         (Ok(Some(final_ts)), Some(trace))
-    }
-
-    pub(super) fn validate_dml_conflicts(
-        &self,
-        conflicts: &crate::conflict::ConflictTable,
-        keys: &[Option<Key>],
-        tuples: &rizzdb_index::ordered::WriteIndexes,
-    ) -> Result<()> {
-        if let Some((table, target)) = self.find_conflict(conflicts, keys, self.snapshot.read_ts) {
-            return Err(Error::WriteConflict { table, target });
-        }
-        self.validate_index_and_key_ref_conflicts(conflicts, tuples)
     }
 }
 
