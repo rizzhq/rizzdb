@@ -275,7 +275,7 @@ object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
 - **JSON path bitmaps (`IndexKind::JsonBitmap`):** `CREATE INDEX … USING BITMAP (json_col)` stores
   `JsonKey(path, typed_scalar) -> Candidates` in `.seg` files ([`segment/json_bitmap/`](../../crates/rizzdb-index/src/segment/json_bitmap/)) with `type_mask`,
   `overflow_any_{add,del}`, and `dirty_by_ts`. `JsonBitmapSnapshot` enforces `&dyn Resources` budgeting and
-  cancellation and feeds `JsonBitmapScan` and `JsonBitmapFacetAggregate` ([`BitmapGroupTarget::Json`](../../crates/rizzdb-exec/src/access/bitmap.rs#BitmapGroupTarget::Json)).
+  cancellation and feeds `JsonBitmapScan` and `JsonBitmapFacetAggregate` ([`BitmapGroupTarget::Json`](../../crates/rizzdb-exec/src/access/bitmap.rs)).
 
 ## 8. Persistent Full-Text Search & Block-Max WAND
 

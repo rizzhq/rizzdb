@@ -92,10 +92,10 @@ pub(crate) fn user_doc_leaks(src: &Source) -> BTreeSet<usize> {
     bad
 }
 
-/// Extracts raw markdown link targets `(line_1based, raw_target)` from `src`, skipping
-/// fenced code blocks and inline code spans. Handles both inline `[text](target)` links
-/// and reference definitions `[id]: target`.
-pub(crate) fn markdown_link_targets(src: &Source) -> Vec<(usize, String)> {
+/// Extracts markdown links `(line_1based, label, raw_target)` from `src`, skipping
+/// fenced code blocks and inline code spans. Handles both inline `[label](target)` links
+/// and reference definitions `[id]: target` (empty label).
+fn markdown_links(src: &Source) -> Vec<(usize, String, String)> {
     let mut out = Vec::new();
     let mut in_fence = false;
     for (idx, line) in src.lines.iter().enumerate() {
@@ -117,50 +117,74 @@ pub(crate) fn markdown_link_targets(src: &Source) -> Vec<(usize, String)> {
                 .and_then(|s| s.split_once('>').map(|(a, _)| a))
                 .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
             if !target.is_empty() {
-                out.push((idx + 1, target.to_owned()));
+                out.push((idx + 1, String::new(), target.to_owned()));
             }
             continue;
         }
         let bytes = line.as_bytes();
         let mut i = 0;
         let mut in_code = false;
+        let mut open_bracket: Option<usize> = None;
         while i < bytes.len() {
             if bytes[i] == b'`' {
                 in_code = !in_code;
                 i += 1;
                 continue;
             }
-            if !in_code && bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
-                let start = i + 2;
-                let mut depth = 1usize;
-                let mut j = start;
-                while j < bytes.len() && depth > 0 {
-                    match bytes[j] {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
+            if !in_code && bytes[i] == b'[' {
+                open_bracket = Some(i);
+                i += 1;
+                continue;
+            }
+            if !in_code && bytes[i] == b']' {
+                if bytes.get(i + 1) == Some(&b'(') {
+                    let start = i + 2;
+                    let mut depth = 1usize;
+                    let mut j = start;
+                    while j < bytes.len() && depth > 0 {
+                        match bytes[j] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            j += 1;
+                        }
                     }
-                    if depth > 0 {
-                        j += 1;
+                    if depth == 0 {
+                        let label = open_bracket
+                            .map(|o| line[o + 1..i].trim().to_owned())
+                            .unwrap_or_default();
+                        let raw = line[start..j].trim();
+                        let target = raw
+                            .strip_prefix('<')
+                            .and_then(|s| s.split_once('>').map(|(a, _)| a))
+                            .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
+                        if !target.is_empty() {
+                            out.push((idx + 1, label, target.to_owned()));
+                        }
+                        open_bracket = None;
+                        i = j + 1;
+                        continue;
                     }
                 }
-                if depth == 0 {
-                    let raw = line[start..j].trim();
-                    let target = raw
-                        .strip_prefix('<')
-                        .and_then(|s| s.split_once('>').map(|(a, _)| a))
-                        .unwrap_or_else(|| raw.split_whitespace().next().unwrap_or(""));
-                    if !target.is_empty() {
-                        out.push((idx + 1, target.to_owned()));
-                    }
-                    i = j + 1;
-                    continue;
-                }
+                open_bracket = None;
             }
             i += 1;
         }
     }
     out
+}
+
+/// Extracts raw markdown link targets `(line_1based, raw_target)` from `src`, skipping
+/// fenced code blocks and inline code spans. Handles both inline `[text](target)` links
+/// and reference definitions `[id]: target`.
+#[cfg(test)]
+pub(crate) fn markdown_link_targets(src: &Source) -> Vec<(usize, String)> {
+    markdown_links(src)
+        .into_iter()
+        .map(|(line, _, target)| (line, target))
+        .collect()
 }
 
 /// Computes the GitHub-compatible heading anchor slug for a Markdown heading line body.
@@ -259,23 +283,43 @@ fn heading_anchors(text: &str) -> BTreeSet<String> {
     anchors
 }
 
+fn extract_symbol_label(label: &str) -> Option<&str> {
+    let inner = label.strip_prefix('`')?.strip_suffix('`')?;
+    if inner.contains('`') {
+        return None;
+    }
+    let sym = inner.strip_suffix("()").unwrap_or(inner);
+    if sym.is_empty() || sym.contains(['/', '.', ' ', '\t', '*', '<', '>']) {
+        return None;
+    }
+    if sym.split("::").all(|seg| {
+        let b = seg.as_bytes();
+        !b.is_empty()
+            && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+            && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    }) {
+        Some(sym)
+    } else {
+        None
+    }
+}
+
 fn check_target_anchor(
     target_path: &Path,
     frag: &str,
     cache: &mut std::collections::HashMap<std::path::PathBuf, BTreeSet<String>>,
-    syms: &mut WorkspaceSymbols,
-) -> Res<bool> {
+) -> bool {
     if is_github_line_anchor(frag) {
-        return Ok(true);
+        return true;
     }
     let Some(ext) = target_path.extension().and_then(|e| e.to_str()) else {
-        return Ok(true);
+        return true;
     };
     if ext == "rs" {
-        return syms.check_rs_anchor(target_path, frag);
+        return false;
     }
     if ext != "md" {
-        return Ok(true);
+        return true;
     }
     let key = target_path
         .canonicalize()
@@ -285,14 +329,15 @@ fn check_target_anchor(
             .map(|t| heading_anchors(&t))
             .unwrap_or_default()
     });
-    Ok(anchors.contains(&frag.to_lowercase()))
+    anchors.contains(&frag.to_lowercase())
 }
 
 const SELF_REPO_URL_PREFIX: &str = "https://github.com/rizzhq/rizzdb/";
 
 /// Reports broken, escaping, or anchor-mismatched markdown links in `path`.
-/// Validates Markdown heading anchors (`*.md#heading`) and Rust symbol anchors
-/// (`*.rs#Symbol` / `*.rs#Type::member`) against the target file's AST.
+/// Validates Markdown heading anchors (`*.md#heading`) and verifies that links to `.rs` files
+/// carrying a backtick Rust symbol label (e.g. `` [`Reactor`](../../crates/.../reactor.rs) ``)
+/// actually define that symbol in the target file.
 pub(crate) fn broken_links(
     root: &Path,
     path: &Path,
@@ -303,7 +348,7 @@ pub(crate) fn broken_links(
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut bad = Vec::new();
-    for (line, target) in markdown_link_targets(src) {
+    for (line, label, target) in markdown_links(src) {
         if target.starts_with("mailto:") {
             continue;
         }
@@ -349,10 +394,18 @@ pub(crate) fn broken_links(
                 ));
             } else if let Some(frag) = frag
                 && !frag.is_empty()
-                && !check_target_anchor(&resolved, frag, anchor_cache, syms)?
+                && !check_target_anchor(&resolved, frag, anchor_cache)
             {
                 bad.push(format!(
                     "{}:{}: broken anchor `#{frag}` in `{target}`",
+                    src.rel, line
+                ));
+            } else if resolved.extension().is_some_and(|e| e == "rs")
+                && let Some(sym) = extract_symbol_label(&label)
+                && !syms.check_rs_symbol(&resolved, sym)?
+            {
+                bad.push(format!(
+                    "{}:{}: linked symbol `{sym}` not defined in `{target}`",
                     src.rel, line
                 ));
             }
@@ -369,7 +422,7 @@ pub(crate) fn broken_links(
         if path_part.is_empty() {
             if let Some(frag) = frag
                 && !frag.is_empty()
-                && !check_target_anchor(path, frag, anchor_cache, syms)?
+                && !check_target_anchor(path, frag, anchor_cache)
             {
                 bad.push(format!(
                     "{}:{}: broken same-file anchor `#{frag}`",
@@ -394,10 +447,20 @@ pub(crate) fn broken_links(
         }
         if let Some(frag) = frag
             && !frag.is_empty()
-            && !check_target_anchor(&resolved, frag, anchor_cache, syms)?
+            && !check_target_anchor(&resolved, frag, anchor_cache)
         {
             bad.push(format!(
                 "{}:{}: broken anchor `#{frag}` in `{target}`",
+                src.rel, line
+            ));
+            continue;
+        }
+        if resolved.extension().is_some_and(|e| e == "rs")
+            && let Some(sym) = extract_symbol_label(&label)
+            && !syms.check_rs_symbol(&resolved, sym)?
+        {
+            bad.push(format!(
+                "{}:{}: linked symbol `{sym}` not defined in `{target}`",
                 src.rel, line
             ));
         }
@@ -637,13 +700,16 @@ Inline `[ignore](missing.md)` code span.
 [dup-ok](docs/guide.md#setup--options-1)
 [self-ok](#home)
 [line-ok](docs/guide.md#L3-L5)
-[rs-sym-ok](src/reactor.rs#Reactor)
-[rs-method-ok](src/reactor.rs#Reactor::poll)
+[`Reactor`](src/reactor.rs)
+[`Reactor::poll`](src/reactor.rs)
+[`reactor::Reactor`](src/reactor.rs)
+[`reactor.rs`](src/reactor.rs)
 [gh-ok](https://github.com/rizzhq/rizzdb/blob/main/docs/guide.md#setup--options)
 [gh-tree-ok](https://github.com/rizzhq/rizzdb/tree/main/docs)
 [bad-path](docs/missing.md)
 [bad-anchor](docs/guide.md#nope)
-[bad-rs-sym](src/reactor.rs#MissingSym)
+[bad-rs-anchor](src/reactor.rs#Reactor)
+[`MissingSym`](src/reactor.rs)
 [bad-self](#nope)
 [bad-file](file:///tmp/x.md)
 [bad-gh-blob](https://github.com/rizzhq/rizzdb/blob/main/docs)
@@ -655,12 +721,13 @@ Inline `[ignore](missing.md)` code span.
         let mut syms = WorkspaceSymbols::default();
         let errs = broken_links(&tmp, &readme, &src, &mut cache, &mut syms).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(errs.len(), 7, "unexpected errs: {errs:#?}");
+        assert_eq!(errs.len(), 8, "unexpected errs: {errs:#?}");
         assert!(errs.iter().any(|e| e.contains("docs/missing.md")));
         assert!(errs.iter().any(|e| e.contains("broken anchor `#nope`")));
+        assert!(errs.iter().any(|e| e.contains("broken anchor `#Reactor`")));
         assert!(
             errs.iter()
-                .any(|e| e.contains("broken anchor `#MissingSym`"))
+                .any(|e| e.contains("linked symbol `MissingSym` not defined"))
         );
         assert!(
             errs.iter()

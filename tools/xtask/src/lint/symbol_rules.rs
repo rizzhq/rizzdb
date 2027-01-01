@@ -119,16 +119,26 @@ impl FileSymbols {
         Self::parse_str(&path.display().to_string(), &text)
     }
 
-    /// Checks whether `#frag` matches a symbol defined directly in this `.rs` file.
-    /// Supports `#Type`, `#fn_name`, `#CONST`, `#Variant`, `#method`, and `#Owner::member`.
-    pub(crate) fn contains_anchor(&self, frag: &str) -> bool {
-        if let Some((owner, member)) = frag.rsplit_once("::") {
-            return self
+    /// Checks whether `sym` matches a symbol defined directly in this `.rs` file.
+    /// Supports `Type`, `fn_name`, `CONST`, `Variant`, `method`, `Owner::member`, and
+    /// `<file_stem>::item` (e.g. `row_cursor::BATCH_BYTES` in `row_cursor.rs`).
+    pub(crate) fn contains_symbol(&self, sym: &str, file_stem: Option<&str>) -> bool {
+        if let Some((owner, member)) = sym.rsplit_once("::") {
+            if self
                 .members
                 .get(owner)
-                .is_some_and(|set| set.contains(member));
+                .is_some_and(|set| set.contains(member))
+            {
+                return true;
+            }
+            if file_stem == Some(owner)
+                && (self.items.contains(member) || self.top_level.contains(member))
+            {
+                return true;
+            }
+            return false;
         }
-        self.items.contains(frag) || self.members.values().any(|set| set.contains(frag))
+        self.items.contains(sym) || self.members.values().any(|set| set.contains(sym))
     }
 
     fn collect_items(&mut self, items: &[Item], is_top: bool) {
@@ -416,15 +426,25 @@ impl WorkspaceSymbols {
         Ok(ws)
     }
 
-    pub(crate) fn check_rs_anchor(&mut self, target_path: &Path, frag: &str) -> Res<bool> {
+    pub(crate) fn check_rs_symbol(&mut self, target_path: &Path, sym: &str) -> Res<bool> {
+        let stem = target_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| {
+                if s == "mod" {
+                    target_path.parent()?.file_name()?.to_str()
+                } else {
+                    Some(s)
+                }
+            });
         let key = target_path
             .canonicalize()
             .unwrap_or_else(|_| target_path.to_path_buf());
         if let Some(syms) = self.file_cache.get(&key) {
-            return Ok(syms.contains_anchor(frag));
+            return Ok(syms.contains_symbol(sym, stem));
         }
         let syms = FileSymbols::parse_path(target_path)?;
-        let found = syms.contains_anchor(frag);
+        let found = syms.contains_symbol(sym, stem);
         self.file_cache.insert(key, syms);
         Ok(found)
     }
@@ -766,17 +786,18 @@ mod tests {
 }
 ";
         let syms = FileSymbols::parse_str("test.rs", code).unwrap();
-        assert!(syms.contains_anchor("Status"));
-        assert!(syms.contains_anchor("Status::Active"));
-        assert!(syms.contains_anchor("Status::Failed"));
-        assert!(syms.contains_anchor("Status::Failed::reason"));
-        assert!(syms.contains_anchor("Engine"));
-        assert!(syms.contains_anchor("Engine::limit"));
-        assert!(syms.contains_anchor("Engine::MAX_SIZE"));
-        assert!(syms.contains_anchor("Engine::open"));
-        assert!(syms.contains_anchor("Engine::read_at"));
-        assert!(!syms.contains_anchor("OnlyInTests"));
-        assert!(!syms.contains_anchor("Engine::missing"));
+        assert!(syms.contains_symbol("Status", Some("test")));
+        assert!(syms.contains_symbol("Status::Active", Some("test")));
+        assert!(syms.contains_symbol("Status::Failed", Some("test")));
+        assert!(syms.contains_symbol("Status::Failed::reason", Some("test")));
+        assert!(syms.contains_symbol("Engine", Some("test")));
+        assert!(syms.contains_symbol("Engine::limit", Some("test")));
+        assert!(syms.contains_symbol("Engine::MAX_SIZE", Some("test")));
+        assert!(syms.contains_symbol("Engine::open", Some("test")));
+        assert!(syms.contains_symbol("Engine::read_at", Some("test")));
+        assert!(syms.contains_symbol("test::Engine", Some("test")));
+        assert!(!syms.contains_symbol("OnlyInTests", Some("test")));
+        assert!(!syms.contains_symbol("Engine::missing", Some("test")));
     }
 
     #[test]

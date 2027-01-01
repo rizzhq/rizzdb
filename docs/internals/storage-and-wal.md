@@ -55,7 +55,7 @@ referenced in the manifest by `FileRef { id: FileId, len: u64, footer_crc: u32 }
 | WAL loss report | `lost-*.{wal,report,done}` | `RZLOST\0\x01` | Report body + 4 B CRC-32C (`InvalidRecordPolicy::StopBefore`) |
 | Temp spill files | Query / txn / index spills | `RZSPLQ\0\x01` / `RZSPLT\0\x01` / `RZSPLI\0\x01` | Length/count-covered CRC-32C frames; poisoned on write error |
 
-- **Format refusal & bootstrap:** `ManifestV2::decode_outcome` and [`segment::classify`](../../crates/rizzdb-log/src/wal/segment.rs#classify) refuse older or
+- **Format refusal & bootstrap:** `ManifestV2::decode_outcome` and [`segment::classify`](../../crates/rizzdb-log/src/wal/segment.rs) refuse older or
   newer format bytes (including legacy `NXMAN\0\0` and `NXWAL\0\0`) with
   `Error::UnsupportedFormat { file, kind, found, expected }`. Legacy manifest format bytes `1..9`
   are never skipped as torn fallbacks or deleted by bootstrap (`create` returns `DatabaseExists`);

@@ -7,7 +7,7 @@ Engine internals are documented in two complementary layers:
 1. **Living specifications (`docs/internals/`)** — the current single source of truth for how each
    subsystem works today (formats, invariants, state machines, bounds, and verification). Updated
    in place whenever the engine changes; `cargo xtask check-disallowed` verifies every cited
-   source/config/workflow link (including optional `<file>.rs#<Symbol>` anchors) and every qualified
+   source/config/workflow link (including backtick symbol labels on `.rs` links) and every qualified
    Rust symbol (`<Type>::<member>`, `<Type>::{<a>, <b>}`, `<mod>::<item>`) against the workspace AST.
 2. **Architecture Decision Records ([`docs/adr/`](../adr/README.md))** — concise, immutable
    records of foundational, hard-to-reverse architectural decisions explaining *why* a design was
