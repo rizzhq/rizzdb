@@ -77,32 +77,54 @@ fn parse_pg_re_flags(
     Ok(out)
 }
 
+/// One matching step in the input text: `(orig_byte_start, orig_byte_end, folded_char)`.
+///
+/// For case-insensitive non-ASCII text, a single source character whose Unicode lowercase expands
+/// to multiple codepoints (e.g. `'İ'` -> `'i'`, `'\u{307}'`) produces one entry per lowered
+/// codepoint sharing the source character's `(orig_byte_start, orig_byte_end)` UTF-8 span. This
+/// keeps PikeVM (`regexp_match`/`regexp_replace`) 100% consistent with `~*` (`regex.rs`) while
+/// guaranteeing every capture offset lands on a valid UTF-8 character boundary of `text`.
+type CharStep = (usize, usize, char);
+
 fn collect_char_positions<'a>(
     rc: &'a dyn Resources,
     text: &str,
     start_byte: usize,
-) -> Result<(Vec<(usize, char)>, Reservation<'a>)> {
+    case_insensitive: bool,
+) -> Result<(Vec<CharStep>, Reservation<'a>)> {
     rc.check_cancel()?;
     let slice = &text[start_byte..];
+    let expand_unicode = case_insensitive && !slice.is_ascii();
+    let max_entries = if expand_unicode {
+        slice.len().saturating_mul(3)
+    } else {
+        slice.len()
+    };
     let mut guard = Reservation::new(rc);
     if rc.metered() {
-        guard.grow(
-            slice
-                .len()
-                .saturating_mul(std::mem::size_of::<(usize, char)>()),
-        )?;
+        guard.grow(max_entries.saturating_mul(std::mem::size_of::<CharStep>()))?;
     }
     let mut positions = Vec::with_capacity(slice.len().min(4096));
     for (idx, (rel, ch)) in slice.char_indices().enumerate() {
         if (idx & 0xff) == 0 {
             rc.check_cancel()?;
         }
-        positions.push((start_byte + rel, ch));
+        let b_start = start_byte + rel;
+        let b_end = b_start + ch.len_utf8();
+        if expand_unicode {
+            for lc in ch.to_lowercase() {
+                positions.push((b_start, b_end, lc));
+            }
+        } else if case_insensitive {
+            positions.push((b_start, b_end, ch.to_ascii_lowercase()));
+        } else {
+            positions.push((b_start, b_end, ch));
+        }
     }
     Ok((positions, guard))
 }
 
-/// Linear-time PikeVM capture match starting at or after the first entry in `char_positions`.
+/// Linear-time PikeVM capture match starting at or after `start_byte` over `char_positions`.
 ///
 /// Returns `Ok(Some(slots))` where `slots.len() == (num_captures + 1) * 2` holding start/end byte
 /// offsets (with `slots[0..2]` = full match, `slots[2*k..2*k+2]` = capture group `k`).
@@ -110,7 +132,8 @@ fn pike_find_first(
     re: &CompiledRegex,
     rc: &dyn Resources,
     text: &str,
-    char_positions: &[(usize, char)],
+    start_byte: usize,
+    char_positions: &[CharStep],
 ) -> Result<Option<Vec<Option<usize>>>> {
     let n_slots = (usize::from(re.num_captures) + 1) * 2;
     let n_states = re.insts.len();
@@ -131,21 +154,6 @@ fn pike_find_first(
 
     let mut best: Option<Vec<Option<usize>>> = None;
     let end_byte = text.len();
-
-    let is_line_start = |pos: usize| -> bool {
-        if pos == 0 {
-            true
-        } else {
-            re.line_anchors && text.as_bytes().get(pos.wrapping_sub(1)) == Some(&b'\n')
-        }
-    };
-    let is_line_end = |pos: usize| -> bool {
-        if pos == end_byte {
-            true
-        } else {
-            re.line_anchors && text.as_bytes().get(pos) == Some(&b'\n')
-        }
-    };
 
     #[allow(clippy::too_many_arguments)]
     fn add_thread(
@@ -221,15 +229,33 @@ fn pike_find_first(
         if step & 0xff == 0 {
             rc.check_cancel()?;
         }
-        let pos = if step < char_positions.len() {
+        // Continuing threads that just consumed `step - 1` record `prev_end` so mid-expansion
+        // matches close on the source character's UTF-8 end boundary; new threads start at the
+        // current character's UTF-8 start boundary. At normal char boundaries `prev_end == enter_pos`.
+        let enter_pos = if step < char_positions.len() {
             char_positions[step].0
         } else {
             end_byte
         };
-        let at_start = is_line_start(pos);
-        let at_end = is_line_end(pos);
+        let exit_pos = if step > 0 {
+            char_positions[step - 1].1
+        } else {
+            enter_pos
+        };
+        let at_start = if step == 0 {
+            start_byte == 0
+                || (re.line_anchors
+                    && text.as_bytes().get(start_byte.wrapping_sub(1)) == Some(&b'\n'))
+        } else {
+            re.line_anchors && char_positions[step - 1].2 == '\n'
+        };
+        let at_end = if step == char_positions.len() {
+            true
+        } else {
+            re.line_anchors && char_positions[step].2 == '\n'
+        };
 
-        // Start a new match attempt at `pos` only if we haven't already found a match (leftmost-
+        // Start a new match attempt at `step` only if we haven't already found a match (leftmost-
         // first semantics: earlier-starting threads have strictly higher priority).
         epoch = epoch.wrapping_add(1);
         if epoch == 0 {
@@ -244,7 +270,7 @@ fn pike_find_first(
                 rc,
                 pc,
                 slots,
-                pos,
+                exit_pos,
                 at_start,
                 at_end,
                 &mut curr,
@@ -270,7 +296,7 @@ fn pike_find_first(
                 rc,
                 0,
                 init,
-                pos,
+                enter_pos,
                 at_start,
                 at_end,
                 &mut curr,
@@ -300,19 +326,7 @@ fn pike_find_first(
             break;
         }
 
-        let raw_ch = char_positions[step].1;
-        let next_pos = if step + 1 < char_positions.len() {
-            char_positions[step + 1].0
-        } else {
-            end_byte
-        };
-        let next_at_start = is_line_start(next_pos);
-        let next_at_end = is_line_end(next_pos);
-        let cmp_ch = if re.case_insensitive {
-            raw_ch.to_ascii_lowercase()
-        } else {
-            raw_ch
-        };
+        let step_ch = char_positions[step].2;
 
         next.clear();
         epoch = epoch.wrapping_add(1);
@@ -325,22 +339,16 @@ fn pike_find_first(
                 rc.check_cancel()?;
             }
             let ok = match re.insts[pc as usize] {
-                Inst::Char(expected) => {
-                    if re.case_insensitive && !raw_ch.is_ascii() {
-                        raw_ch.to_lowercase().next() == Some(expected)
-                    } else {
-                        cmp_ch == expected
-                    }
-                }
-                Inst::Any => !(re.dot_no_newline && raw_ch == '\n'),
+                Inst::Char(expected) => step_ch == expected,
+                Inst::Any => !(re.dot_no_newline && step_ch == '\n'),
                 Inst::Class(cid) => {
                     let cls = &re.classes[cid as usize];
                     let base = if re.case_insensitive {
-                        cls.matches_case_insensitive(raw_ch)
+                        cls.matches_case_insensitive(step_ch)
                     } else {
-                        cls.matches(raw_ch)
+                        cls.matches(step_ch)
                     };
-                    if re.dot_no_newline && cls.negated && raw_ch == '\n' {
+                    if re.dot_no_newline && cls.negated && step_ch == '\n' {
                         false
                     } else {
                         base
@@ -349,7 +357,6 @@ fn pike_find_first(
                 _ => false,
             };
             if ok {
-                let _ = (next_at_start, next_at_end);
                 next.push((pc + 1, slots));
             }
         }
@@ -366,7 +373,8 @@ fn find_all_matches<'a>(
     start_byte: usize,
     global: bool,
 ) -> Result<(Vec<Vec<Option<usize>>>, Reservation<'a>)> {
-    let (char_positions, _pos_guard) = collect_char_positions(rc, text, start_byte)?;
+    let (char_positions, _pos_guard) =
+        collect_char_positions(rc, text, start_byte, re.case_insensitive)?;
     let mut matches_guard = Reservation::new(rc);
     let metered = rc.metered();
     let mut out = Vec::new();
@@ -377,7 +385,7 @@ fn find_all_matches<'a>(
         while char_idx < char_positions.len() && char_positions[char_idx].0 < pos {
             char_idx += 1;
         }
-        let Some(slots) = pike_find_first(re, rc, text, &char_positions[char_idx..])? else {
+        let Some(slots) = pike_find_first(re, rc, text, pos, &char_positions[char_idx..])? else {
             break;
         };
         let m_start = slots[0].unwrap_or(pos);
@@ -597,8 +605,8 @@ fn eval_regexp_match(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     };
     let parsed = parse_pg_re_flags(rc, flags, false)?;
     let re = compile_regex_with_opts(rc, pattern, parsed.opts)?;
-    let (char_positions, _pos_guard) = collect_char_positions(rc, source, 0)?;
-    let Some(slots) = pike_find_first(&re, rc, source, &char_positions)? else {
+    let (char_positions, _pos_guard) = collect_char_positions(rc, source, 0, re.case_insensitive)?;
+    let Some(slots) = pike_find_first(&re, rc, source, 0, &char_positions)? else {
         return Ok(Value::Null);
     };
     drop(char_positions);
@@ -757,4 +765,94 @@ fn eval_regexp_replace(args: &[Value], rc: &dyn Resources) -> Result<Value> {
     }
     push_repl_chunk(&mut out, &source[cursor..], &mut guard)?;
     Ok(Value::text(&out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regex::pg_regex_match;
+    use rizzdb_core::ctx::Unmetered;
+
+    const RC: &Unmetered = &Unmetered { micros: 0 };
+
+    #[test]
+    fn unicode_case_insensitive_pikevm_matches_tilde_star_parity() {
+        // 'İ' (U+0130) lowers to two codepoints: 'i' + '\u{307}'.
+        // Both ~* and PikeVM must agree on match existence and produce valid UTF-8 slices.
+        assert!(pg_regex_match(RC, "aİb", "İ", true).unwrap());
+        let m = eval_regexp_match(
+            &[Value::text("aİb"), Value::text("İ"), Value::text("i")],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(
+            m,
+            build_pg_array_values(RC, ArrayElemType::Text, &[Value::text("İ")]).unwrap()
+        );
+        let rep = eval_regexp_replace(
+            &[
+                Value::text("aİb"),
+                Value::text("İ"),
+                Value::text("X"),
+                Value::text("i"),
+            ],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(rep, Value::text("aXb"));
+
+        // Anchored '^i$' must reject 'İ' in both ~* and regexp_match.
+        assert!(!pg_regex_match(RC, "İ", "^i$", true).unwrap());
+        let anchored = eval_regexp_match(
+            &[Value::text("İ"), Value::text("^i$"), Value::text("i")],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(anchored, Value::Null);
+
+        // Partial match on the first lowered codepoint keeps valid UTF-8 boundaries and advances.
+        assert!(pg_regex_match(RC, "aİb", "i", true).unwrap());
+        let rep_partial = eval_regexp_replace(
+            &[
+                Value::text("aİb"),
+                Value::text("i"),
+                Value::text("X"),
+                Value::text("gi"),
+            ],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(rep_partial, Value::text("aXb"));
+
+        // Split capture across the two expanded codepoints yields valid UTF-8 slices without panic.
+        let split_cap = eval_regexp_match(
+            &[
+                Value::text("İ"),
+                Value::text("(i)(\u{307})"),
+                Value::text("i"),
+            ],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(
+            split_cap,
+            build_pg_array_values(
+                RC,
+                ArrayElemType::Text,
+                &[Value::text("İ"), Value::text("")],
+            )
+            .unwrap()
+        );
+
+        // 1-to-1 non-ASCII case folding ('É' <-> 'é') preserves original case in captures.
+        let accented = eval_regexp_match(
+            &[Value::text("xÉy"), Value::text("é"), Value::text("i")],
+            RC,
+        )
+        .unwrap();
+        assert_eq!(
+            accented,
+            build_pg_array_values(RC, ArrayElemType::Text, &[Value::text("É")]).unwrap()
+        );
+    }
 }

@@ -36,6 +36,7 @@ SELECT 'foo/bar/baz' ~ '^([^/]+?)(?:/([^/]+?))(?:/([^/]+?))?$' AS nongreedy;
 SELECT regexp_match('foobarbequebaz', '(bar)(beque)');
 SELECT regexp_match('abc', 'xyz');
 SELECT m FROM regexp_matches('a1b2c3', '([a-z])([0-9])', 'g') AS m ORDER BY m;
+SELECT chr(11) ~ '\s', chr(11) ~ '[\s]', chr(12) ~ '\s', chr(12) ~ '[\s]';
 
 -- NULL propagation
 SELECT NULL ~ 'a', 'a' ~ NULL, NULL ~ NULL;

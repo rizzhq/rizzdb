@@ -909,7 +909,14 @@ impl<'a> Parser<'a> {
                     's' => {
                         Self::push_class_ranges(
                             &mut ranges,
-                            &[(' ', ' '), ('\t', '\t'), ('\n', '\n'), ('\r', '\r')],
+                            &[
+                                (' ', ' '),
+                                ('\t', '\t'),
+                                ('\n', '\n'),
+                                ('\r', '\r'),
+                                ('\x0b', '\x0b'),
+                                ('\x0c', '\x0c'),
+                            ],
                         )?;
                         continue;
                     }
@@ -1476,6 +1483,7 @@ mod tests {
         for ws in [' ', '\t', '\n', '\r', '\x0b', '\x0c'] {
             let s = ws.to_string();
             assert!(pg_regex_match(RC, &s, r"^\s$", false).unwrap());
+            assert!(pg_regex_match(RC, &s, r"^[\s]$", false).unwrap());
             assert!(!pg_regex_match(RC, &s, r"^\S$", false).unwrap());
         }
         assert!(pg_regex_match(RC, "7", r"^\d$", false).unwrap());

@@ -432,9 +432,10 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     // when `!has_blank_zero` and `!after_dot`.
     if is_zero && !has_blank_zero && int_digits > 0 && first_zero_slot == int_digits && !after_dot {
         int_slots[int_digits - 1] = Some('0');
-    } else if is_zero && after_dot && first_zero_slot == int_digits {
-        // PG: `to_char(0.5, '9.99')` -> `' .50'`, `to_char(0.5, '0.99')` -> `' 0.50'`
-        if int_digits > 0 && int_trimmed.is_empty() {
+    } else if int_trimmed.is_empty() && after_dot && first_zero_slot == int_digits {
+        // PG: `to_char(0.5, '9.99')` -> `'  .50'`, `to_char(0.5, '0.99')` -> `' 0.50'`,
+        // `to_char(0.5, 'FM9.99')` -> `'.5'`, `to_char(0.0, 'FM9.99')` -> `'0.'`.
+        if int_digits > 0 && !(is_zero && fm) {
             int_slots[int_digits - 1] = None;
         }
     }
