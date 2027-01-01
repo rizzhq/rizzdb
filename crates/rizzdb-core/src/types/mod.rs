@@ -18,6 +18,7 @@ mod datatype;
 mod decimal;
 mod interval_time;
 mod pg_wire;
+mod sample;
 mod temporal;
 #[cfg(kani)]
 pub(crate) use temporal::{civil_from_days, days_from_civil, days_in_month, is_leap};
@@ -312,6 +313,60 @@ impl ArrayElemType {
         }
     }
 
+    /// Number of distinct [`ArrayElemType`] enum variants.
+    pub const VARIANT_COUNT: usize = 17;
+
+    /// Exhaustive `0..VARIANT_COUNT` variant ordinal (zero `_ =>` wildcards so adding a new
+    /// [`ArrayElemType`] variant fails compilation until [`Self::SAMPLE_VARIANTS`] is updated).
+    #[inline]
+    #[must_use]
+    pub const fn variant_ordinal(self) -> usize {
+        match self {
+            Self::Int16 => 0,
+            Self::Int32 => 1,
+            Self::Int64 => 2,
+            Self::Float32 => 3,
+            Self::Float64 => 4,
+            Self::Bool => 5,
+            Self::Text => 6,
+            Self::Json => 7,
+            Self::Decimal { .. } => 8,
+            Self::Date => 9,
+            Self::Timestamp => 10,
+            Self::Bytes => 11,
+            Self::Uuid => 12,
+            Self::Timestamptz => 13,
+            Self::Interval => 14,
+            Self::Time => 15,
+            Self::Enum(_) => 16,
+        }
+    }
+
+    /// One representative sample of every [`ArrayElemType`] variant (compile-time verified
+    /// exhaustive against [`Self::variant_ordinal`]).
+    pub const SAMPLE_VARIANTS: [Self; Self::VARIANT_COUNT] = [
+        Self::Int16,
+        Self::Int32,
+        Self::Int64,
+        Self::Float32,
+        Self::Float64,
+        Self::Bool,
+        Self::Text,
+        Self::Json,
+        Self::Decimal {
+            precision: 18,
+            scale: 4,
+        },
+        Self::Date,
+        Self::Timestamp,
+        Self::Bytes,
+        Self::Uuid,
+        Self::Timestamptz,
+        Self::Interval,
+        Self::Time,
+        Self::Enum(crate::ids::EnumTypeId::new(1)),
+    ];
+
     /// Converts this element type back to its scalar [`DataType`].
     #[inline]
     pub const fn to_data_type(self) -> DataType {
@@ -336,6 +391,20 @@ impl ArrayElemType {
         }
     }
 }
+
+const _: () = {
+    let mut seen = 0u32;
+    let mut i = 0;
+    while i < ArrayElemType::SAMPLE_VARIANTS.len() {
+        let ord = ArrayElemType::SAMPLE_VARIANTS[i].variant_ordinal();
+        assert!(ord < ArrayElemType::VARIANT_COUNT);
+        let bit = 1u32 << ord;
+        assert!(seen & bit == 0);
+        seen |= bit;
+        i += 1;
+    }
+    assert!(seen == (1u32 << ArrayElemType::VARIANT_COUNT) - 1);
+};
 
 /// The physical type of a data type (ADR-0026 decision 2): what storage, kernels and the key
 /// encoding dispatch on. Physical order equals logical order for every data type.

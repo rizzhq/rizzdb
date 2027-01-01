@@ -345,15 +345,8 @@ fn verify_row_ordered_indexes(
 
         if oix.unique
             && tuple.iter().all(|v| !matches!(v, Value::Null))
-            && let (Ok(lo), Ok(hi)) = (
-                Key::encode_index(key_cols, &tuple, RowId::new(0)),
-                Key::encode_index(key_cols, &tuple, RowId::new(u64::MAX)),
-            )
+            && let Ok(range) = KeyRange::index_prefix(key_cols, &tuple)
         {
-            let range = KeyRange {
-                lower: std::ops::Bound::Included(lo),
-                upper: std::ops::Bound::Included(hi),
-            };
             match ro.index_range_count(ix.id, &range) {
                 Ok(cnt) if cnt != 1 => report.findings.push(VerifyFinding {
                     kind: VerifyFindingKind::IndexMismatch,

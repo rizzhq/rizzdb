@@ -244,3 +244,18 @@ Replaces `SyncReps` publish apply with bounded signed-delta updates on derived s
 ### 2026-12-22 — [ADR-0101](0101-read-only-offline-verify-via-copy-on-write-vfs.md)
 
 Exposes `RecoveryReport::discarded_tail_bytes` and verifies raw WAL tails (`require_clean_tail = true`) during read-only offline `verify`.
+
+### 2026-12-31
+
+Refines Decision 5's torn-group rule under [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md) non-timestamped `TxnChunk` / `TxnAbort` frames so recovery never inspects unverified torn bytes at `pos`:
+
+- `torn_group_window` decides solely from CRC-verified frames after `pos`: every surviving frame
+  must carry `synced_through < torn` (`torn = last_ts + 1`) and every timestamped post-tear frame
+  must satisfy `ts >= min_ts` while advancing `min_ts = ts + 1` (rejecting both `ts < torn` and
+  duplicate or regressing post-tear timestamps as `WalCorrupted`).
+- Allowing the first surviving unsynced post-tear frame to carry `ts == torn` with
+  `synced_through < torn` recovers cleanly when a sparse-sector crash zeroes or corrupts the header
+  of an unsynced `TxnChunk` / `TxnAbort` preceding an unsynced `Single(torn)` or `TxnCommit(torn)`.
+- Covered-segment chunk scanning (`WalReader::scan_covered_segment_for_chunks`) propagates
+  `Vfs::open_read` I/O errors directly as `Error::Io` rather than skipping the segment.
+

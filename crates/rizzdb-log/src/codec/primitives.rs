@@ -209,93 +209,240 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Canonical 1-byte value/blob wire tags for row and WAL encoding (`0..=23`).
+///
+/// Centralizing every inline and out-of-row tag in a single `#[repr(u8)]` enum eliminates raw
+/// numeric tag drift across `put_value`, `get_value`, `skip_value`, `pass_value`, and `check_row`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueTag {
+    /// `Value::Null`
+    Null = 0,
+    /// `Value::Bool`
+    Bool = 1,
+    /// `Value::Int64`
+    Int64 = 2,
+    /// `Value::Float64`
+    Float64 = 3,
+    /// `Value::Text`
+    Text = 4,
+    /// `Value::Json`
+    Json = 5,
+    /// Narrow `Value::Decimal` (`units` fits in `i64`)
+    Decimal64 = 6,
+    /// `Value::Date` (`i32` days since epoch)
+    DateDays = 7,
+    /// `Value::Timestamp` (`i64` microseconds since epoch)
+    TimestampMicros = 8,
+    /// `Value::Bytes`
+    Bytes = 9,
+    /// Wide `Value::Decimal` (`units` requires `i128`)
+    Decimal128 = 10,
+    /// Out-of-row `Value::Text` [`BlobRef`] (`ADR-0089`)
+    BlobText = 11,
+    /// Out-of-row `Value::Json` [`BlobRef`] (`ADR-0089`)
+    BlobJson = 12,
+    /// Out-of-row `Value::Bytes` [`BlobRef`] (`ADR-0089`)
+    BlobBytes = 13,
+    /// `Value::Int16`
+    Int16 = 14,
+    /// `Value::Int32`
+    Int32 = 15,
+    /// `Value::Float32`
+    Float32 = 16,
+    /// `Value::Uuid`
+    Uuid = 17,
+    /// `Value::Timestamptz`
+    Timestamptz = 18,
+    /// `Value::Array`
+    Array = 19,
+    /// Out-of-row `Value::Array` [`BlobRef`] (`ADR-0089`, `ADR-0104`)
+    BlobArray = 20,
+    /// `Value::Time` (`ADR-0127`)
+    Time = 21,
+    /// `Value::Interval` (`ADR-0127`)
+    Interval = 22,
+    /// `Value::Enum` (`ADR-0130`)
+    Enum = 23,
+}
+
+impl ValueTag {
+    /// Decodes a raw wire tag byte into a [`ValueTag`].
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => Self::Null,
+            1 => Self::Bool,
+            2 => Self::Int64,
+            3 => Self::Float64,
+            4 => Self::Text,
+            5 => Self::Json,
+            6 => Self::Decimal64,
+            7 => Self::DateDays,
+            8 => Self::TimestampMicros,
+            9 => Self::Bytes,
+            10 => Self::Decimal128,
+            11 => Self::BlobText,
+            12 => Self::BlobJson,
+            13 => Self::BlobBytes,
+            14 => Self::Int16,
+            15 => Self::Int32,
+            16 => Self::Float32,
+            17 => Self::Uuid,
+            18 => Self::Timestamptz,
+            19 => Self::Array,
+            20 => Self::BlobArray,
+            21 => Self::Time,
+            22 => Self::Interval,
+            23 => Self::Enum,
+            _ => return None,
+        })
+    }
+
+    /// Raw wire byte representation of `self`.
+    #[inline]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Whether this tag represents an out-of-row [`BlobRef`] (`ADR-0089`).
+    #[inline]
+    #[must_use]
+    pub const fn is_blob(self) -> bool {
+        matches!(
+            self,
+            Self::BlobText | Self::BlobJson | Self::BlobBytes | Self::BlobArray
+        )
+    }
+
+    /// Converts an out-of-row blob tag to its [`BlobKind`], or `None` for inline tags.
+    #[inline]
+    #[must_use]
+    pub const fn blob_kind(self) -> Option<BlobKind> {
+        match self {
+            Self::BlobText => Some(BlobKind::Text),
+            Self::BlobJson => Some(BlobKind::Json),
+            Self::BlobBytes => Some(BlobKind::Bytes),
+            Self::BlobArray => Some(BlobKind::Array),
+            _ => None,
+        }
+    }
+}
+
+/// Value tag for an out-of-row [`Value::Text`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_TEXT: u8 = ValueTag::BlobText.as_u8();
+/// Value tag for an out-of-row [`Value::Json`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_JSON: u8 = ValueTag::BlobJson.as_u8();
+/// Value tag for an out-of-row [`Value::Bytes`] [`BlobRef`] (`ADR-0089`).
+pub const TAG_BLOB_BYTES: u8 = ValueTag::BlobBytes.as_u8();
+/// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `ADR-0104`).
+pub const TAG_BLOB_ARRAY: u8 = ValueTag::BlobArray.as_u8();
+
+const _: () = {
+    let mut b = 0u8;
+    while b <= 23 {
+        let Some(tag) = ValueTag::from_u8(b) else {
+            panic!("missing ValueTag discriminant");
+        };
+        assert!(tag.as_u8() == b);
+        b += 1;
+    }
+    assert!(ValueTag::from_u8(24).is_none());
+    assert!(BlobKind::Text.codec_tag() == TAG_BLOB_TEXT);
+    assert!(BlobKind::Json.codec_tag() == TAG_BLOB_JSON);
+    assert!(BlobKind::Bytes.codec_tag() == TAG_BLOB_BYTES);
+    assert!(BlobKind::Array.codec_tag() == TAG_BLOB_ARRAY);
+};
+
 /// Encodes a value.
 pub fn put_value(w: &mut Writer, v: &Value) {
     match v {
-        Value::Null => w.u8(0),
+        Value::Null => w.u8(ValueTag::Null.as_u8()),
         Value::Bool(b) => {
-            w.u8(1);
+            w.u8(ValueTag::Bool.as_u8());
             w.u8(u8::from(*b));
         }
         Value::Int64(n) => {
-            w.u8(2);
+            w.u8(ValueTag::Int64.as_u8());
             w.i64(*n);
         }
         Value::Float64(f) => {
-            w.u8(3);
+            w.u8(ValueTag::Float64.as_u8());
             w.u64(f.get().to_bits());
         }
         Value::Text(s) => {
-            w.u8(4);
+            w.u8(ValueTag::Text.as_u8());
             w.str(s);
         }
         Value::Json(j) => {
-            w.u8(5);
+            w.u8(ValueTag::Json.as_u8());
             w.str(j.as_str());
         }
         Value::Decimal(d) => match i64::try_from(d.units()) {
             Ok(units) => {
-                w.u8(6);
+                w.u8(ValueTag::Decimal64.as_u8());
                 w.u8(d.scale());
                 w.i64(units);
             }
             Err(_) => {
-                w.u8(10);
+                w.u8(ValueTag::Decimal128.as_u8());
                 w.u8(d.scale());
                 w.i128(d.units());
             }
         },
         Value::Date(d) => {
-            w.u8(7);
+            w.u8(ValueTag::DateDays.as_u8());
             w.u32(u32::from_le_bytes(d.days().to_le_bytes()));
         }
         Value::Timestamp(t) => {
-            w.u8(8);
+            w.u8(ValueTag::TimestampMicros.as_u8());
             w.i64(t.micros());
         }
         Value::Bytes(b) => {
-            w.u8(9);
+            w.u8(ValueTag::Bytes.as_u8());
             w.len(b.len());
             w.raw(b);
         }
         Value::Int16(n) => {
-            w.u8(14);
+            w.u8(ValueTag::Int16.as_u8());
             w.i16(*n);
         }
         Value::Int32(n) => {
-            w.u8(15);
+            w.u8(ValueTag::Int32.as_u8());
             w.i32(*n);
         }
         Value::Float32(f) => {
-            w.u8(16);
+            w.u8(ValueTag::Float32.as_u8());
             w.u32(f.get().to_bits());
         }
         Value::Uuid(b) => {
-            w.u8(17);
+            w.u8(ValueTag::Uuid.as_u8());
             w.raw(b);
         }
         Value::Timestamptz(t) => {
-            w.u8(18);
+            w.u8(ValueTag::Timestamptz.as_u8());
             w.i64(t.micros());
         }
         Value::Array(a) => {
             let bytes = a.as_bytes();
-            w.u8(19);
+            w.u8(ValueTag::Array.as_u8());
             w.len(bytes.len());
             w.raw(bytes);
         }
         Value::Time(t) => {
-            w.u8(TAG_TIME);
+            w.u8(ValueTag::Time.as_u8());
             w.i64(t.micros());
         }
         Value::Interval(iv) => {
-            w.u8(TAG_INTERVAL);
+            w.u8(ValueTag::Interval.as_u8());
             w.i64(iv.micros());
             w.i32(iv.days());
             w.i32(iv.months());
         }
         Value::Enum(ev) => {
-            w.u8(TAG_ENUM);
+            w.u8(ValueTag::Enum.as_u8());
             w.u32(ev.type_id.get());
             w.i64(ev.sort_order);
         }
@@ -309,11 +456,16 @@ fn get_days(r: &mut Reader<'_>) -> DecodeResult<i32> {
 
 /// Decodes a value.
 pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
-    Ok(match r.u8()? {
-        0 => Value::Null,
-        1 => Value::Bool(r.bool()?),
-        2 => Value::Int64(r.i64()?),
-        3 => {
+    let raw_tag = r.u8()?;
+    let tag = ValueTag::from_u8(raw_tag).ok_or(CodecError::InvalidTag {
+        what: "value tag",
+        tag: raw_tag,
+    })?;
+    Ok(match tag {
+        ValueTag::Null => Value::Null,
+        ValueTag::Bool => Value::Bool(r.bool()?),
+        ValueTag::Int64 => Value::Int64(r.i64()?),
+        ValueTag::Float64 => {
             let bits = r.u64()?;
             let f = F64::new(f64::from_bits(bits));
             if f.get().to_bits() != bits {
@@ -321,8 +473,8 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             }
             Value::Float64(f)
         }
-        4 => Value::Text(Arc::from(r.str()?)),
-        5 => {
+        ValueTag::Text => Value::Text(Arc::from(r.str()?)),
+        ValueTag::Json => {
             let text = r.str()?;
             let json = Json::parse(&text).map_err(|_| CodecError::InvalidJson)?;
             if json.as_str() != text {
@@ -330,17 +482,21 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             }
             Value::Json(json)
         }
-        6 => {
+        ValueTag::Decimal64 => {
             let scale = r.u8()?;
             Value::decimal(i128::from(r.i64()?), scale).map_err(|_| CodecError::InvalidDecimal)?
         }
-        7 => Value::date_days(get_days(r)?).map_err(|_| CodecError::InvalidDate)?,
-        8 => Value::timestamp_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
-        9 => {
+        ValueTag::DateDays => {
+            Value::date_days(get_days(r)?).map_err(|_| CodecError::InvalidDate)?
+        }
+        ValueTag::TimestampMicros => {
+            Value::timestamp_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?
+        }
+        ValueTag::Bytes => {
             let n = r.u32()? as usize;
             Value::bytes(r.bytes(n)?)
         }
-        10 => {
+        ValueTag::Decimal128 => {
             let scale = r.u8()?;
             let units = r.i128()?;
             if i64::try_from(units).is_ok() {
@@ -348,9 +504,9 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             }
             Value::decimal(units, scale).map_err(|_| CodecError::InvalidDecimal)?
         }
-        14 => Value::Int16(r.i16()?),
-        15 => Value::Int32(r.i32()?),
-        16 => {
+        ValueTag::Int16 => Value::Int16(r.i16()?),
+        ValueTag::Int32 => Value::Int32(r.i32()?),
+        ValueTag::Float32 => {
             let bits = r.u32()?;
             let f = F32::new(f32::from_bits(bits));
             if f.get().to_bits() != bits {
@@ -358,75 +514,40 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             }
             Value::Float32(f)
         }
-        17 => {
+        ValueTag::Uuid => {
             let raw: [u8; 16] = r.bytes(16)?.try_into().expect("16 bytes");
             Value::Uuid(raw)
         }
-        18 => Value::timestamptz_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
-        19 => {
+        ValueTag::Timestamptz => {
+            Value::timestamptz_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?
+        }
+        ValueTag::Array => {
             let n = r.u32()? as usize;
             let raw = r.bytes(n)?;
             let arr = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
                 .map_err(|_| CodecError::InvalidArray)?;
             Value::Array(arr)
         }
-        TAG_TIME => Value::time_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
-        TAG_INTERVAL => {
+        ValueTag::Time => Value::time_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?,
+        ValueTag::Interval => {
             let micros = r.i64()?;
             let days = r.i32()?;
             let months = r.i32()?;
             Value::interval(months, days, micros)
         }
-        TAG_ENUM => {
+        ValueTag::Enum => {
             let type_id = rizzdb_core::EnumTypeId::new(r.u32()?);
             let sort_order = r.i64()?;
             Value::enum_val(type_id, sort_order)
         }
-        t => {
+        ValueTag::BlobText | ValueTag::BlobJson | ValueTag::BlobBytes | ValueTag::BlobArray => {
             return Err(CodecError::InvalidTag {
                 what: "value tag",
-                tag: t,
+                tag: raw_tag,
             });
         }
     })
 }
-
-/// Value tag for an out-of-row [`Value::Text`] [`BlobRef`] (`ADR-0089`).
-pub const TAG_BLOB_TEXT: u8 = 11;
-/// Value tag for an out-of-row [`Value::Json`] [`BlobRef`] (`ADR-0089`).
-pub const TAG_BLOB_JSON: u8 = 12;
-/// Value tag for an out-of-row [`Value::Bytes`] [`BlobRef`] (`ADR-0089`).
-pub const TAG_BLOB_BYTES: u8 = 13;
-/// Value tag for an out-of-row [`Value::Array`] [`BlobRef`] (`ADR-0089`, `ADR-0104`).
-pub const TAG_BLOB_ARRAY: u8 = 20;
-/// Value tag for [`Value::Time`] (`ADR-0127`).
-const TAG_TIME: u8 = 21;
-/// Value tag for [`Value::Interval`] (`ADR-0127`).
-const TAG_INTERVAL: u8 = 22;
-/// Value tag for [`Value::Enum`] (`ADR-0130`).
-const TAG_ENUM: u8 = 23;
-
-const _: () = {
-    assert!(
-        TAG_TIME != TAG_BLOB_TEXT
-            && TAG_TIME != TAG_BLOB_JSON
-            && TAG_TIME != TAG_BLOB_BYTES
-            && TAG_TIME != TAG_BLOB_ARRAY
-    );
-    assert!(
-        TAG_INTERVAL != TAG_BLOB_TEXT
-            && TAG_INTERVAL != TAG_BLOB_JSON
-            && TAG_INTERVAL != TAG_BLOB_BYTES
-            && TAG_INTERVAL != TAG_BLOB_ARRAY
-    );
-    assert!(
-        TAG_ENUM != TAG_BLOB_TEXT
-            && TAG_ENUM != TAG_BLOB_JSON
-            && TAG_ENUM != TAG_BLOB_BYTES
-            && TAG_ENUM != TAG_BLOB_ARRAY
-    );
-    assert!(TAG_TIME != TAG_INTERVAL && TAG_TIME != TAG_ENUM && TAG_INTERVAL != TAG_ENUM);
-};
 
 /// Encodes an out-of-row blob reference (`1 + 24` bytes, `ADR-0089`).
 pub fn put_blob_ref(w: &mut Writer, kind: BlobKind, bref: BlobRef) {
@@ -458,9 +579,14 @@ pub fn get_value_or_blob(
     r: &mut Reader<'_>,
     blobs: Option<&dyn BlobReader>,
 ) -> std::result::Result<Value, DecodeError> {
-    if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
+    if let Some(kind) = r
+        .data
+        .get(r.pos)
+        .copied()
+        .and_then(ValueTag::from_u8)
+        .and_then(ValueTag::blob_kind)
+    {
         r.pos += 1;
-        let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
         let bref = get_blob_ref(r)?;
         let reader = blobs.ok_or_else(|| {
             DecodeError::Corrupt(format!(
@@ -477,7 +603,12 @@ pub fn get_value_or_blob(
 pub fn collect_blob_ids_from_row_bytes(r: &mut Reader<'_>, out: &mut Vec<u64>) -> DecodeResult<()> {
     let n = r.count(1)?;
     for _ in 0..n {
-        if let Some(&(TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
+        if r.data
+            .get(r.pos)
+            .copied()
+            .and_then(ValueTag::from_u8)
+            .is_some_and(ValueTag::is_blob)
+        {
             r.pos += 1;
             let bref = get_blob_ref(r)?;
             out.push(bref.file_id);
@@ -560,9 +691,14 @@ pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
     let mut values = Vec::with_capacity(n);
     let mut blobs: Vec<(u16, BlobKind, BlobRef)> = Vec::new();
     for slot in 0..n {
-        if let Some(&tag @ (TAG_BLOB_TEXT..=TAG_BLOB_BYTES | TAG_BLOB_ARRAY)) = r.data.get(r.pos) {
+        if let Some(kind) = r
+            .data
+            .get(r.pos)
+            .copied()
+            .and_then(ValueTag::from_u8)
+            .and_then(ValueTag::blob_kind)
+        {
             r.pos += 1;
-            let kind = BlobKind::from_codec_tag(tag).expect("checked tag range");
             let bref = get_blob_ref(r)?;
             let slot_u16 = u16::try_from(slot)
                 .map_err(|_| CodecError::Corrupt("blob slot exceeds u16::MAX"))?;
@@ -596,42 +732,47 @@ pub fn arc_str_heap(len: usize) -> usize {
 /// The framing rule that failed.
 #[inline]
 pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
-    Ok(match r.u8()? {
-        0 => 0,
-        1 => {
+    let raw_tag = r.u8()?;
+    let tag = ValueTag::from_u8(raw_tag).ok_or(CodecError::InvalidTag {
+        what: "value tag",
+        tag: raw_tag,
+    })?;
+    Ok(match tag {
+        ValueTag::Null => 0,
+        ValueTag::Bool => {
             r.bool()?;
             0
         }
-        2 => {
+        ValueTag::Int64 => {
             r.i64()?;
             0
         }
-        3 => {
+        ValueTag::Float64 => {
             let bits = r.u64()?;
             if F64::new(f64::from_bits(bits)).get().to_bits() != bits {
                 return Err(CodecError::NonCanonicalFloat);
             }
             0
         }
-        4 | 5 | 9 => {
+        ValueTag::Text | ValueTag::Json | ValueTag::Bytes => {
             let n = r.count(1)?;
             r.bytes(n)?;
             arc_str_heap(n)
         }
-        6 => {
+        ValueTag::Decimal64 => {
             let scale = r.u8()?;
             Decimal::new(i128::from(r.i64()?), scale).map_err(|_| CodecError::InvalidDecimal)?;
             0
         }
-        7 => {
+        ValueTag::DateDays => {
             Date::from_days(get_days(r)?).map_err(|_| CodecError::InvalidDate)?;
             0
         }
-        8 => {
+        ValueTag::TimestampMicros => {
             TimestampMicros::from_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?;
             0
         }
-        10 => {
+        ValueTag::Decimal128 => {
             let scale = r.u8()?;
             let units = r.i128()?;
             if i64::try_from(units).is_ok() {
@@ -640,58 +781,52 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             Decimal::new(units, scale).map_err(|_| CodecError::InvalidDecimal)?;
             0
         }
-        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => {
+        ValueTag::BlobText | ValueTag::BlobJson | ValueTag::BlobBytes | ValueTag::BlobArray => {
             let _ = get_blob_ref(r)?;
             32
         }
-        14 => {
+        ValueTag::Int16 => {
             r.i16()?;
             0
         }
-        15 => {
+        ValueTag::Int32 => {
             r.i32()?;
             0
         }
-        16 => {
+        ValueTag::Float32 => {
             let bits = r.u32()?;
             if F32::new(f32::from_bits(bits)).get().to_bits() != bits {
                 return Err(CodecError::NonCanonicalFloat32);
             }
             0
         }
-        17 => {
+        ValueTag::Uuid => {
             r.bytes(16)?;
             0
         }
-        18 => {
+        ValueTag::Timestamptz => {
             TimestampMicros::from_micros(r.i64()?).map_err(|_| CodecError::InvalidTimestamp)?;
             0
         }
-        19 => {
+        ValueTag::Array => {
             let n = r.u32()? as usize;
             let raw = r.bytes(n)?;
             let _ = rizzdb_core::ArrayVal::from_bytes(Arc::from(raw))
                 .map_err(|_| CodecError::InvalidArray)?;
             arc_str_heap(n)
         }
-        TAG_TIME => {
+        ValueTag::Time => {
             rizzdb_core::TimeMicros::from_micros(r.i64()?)
                 .map_err(|_| CodecError::InvalidTimestamp)?;
             0
         }
-        TAG_INTERVAL => {
+        ValueTag::Interval => {
             r.bytes(16)?;
             0
         }
-        TAG_ENUM => {
+        ValueTag::Enum => {
             r.bytes(12)?;
             0
-        }
-        t => {
-            return Err(CodecError::InvalidTag {
-                what: "value tag",
-                tag: t,
-            });
         }
     })
 }
@@ -711,14 +846,14 @@ pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
         // others, and any value that is cut short or malformed, by `skip_value` itself.
         let p = r.pos;
         let rest = data.len() - p;
-        match data.get(p) {
-            Some(0) => r.pos = p + 1,
-            Some(2) if rest >= 9 => r.pos = p + 9,
-            Some(14) if rest >= 3 => r.pos = p + 3,
-            Some(15) if rest >= 5 => r.pos = p + 5,
-            Some(17) if rest >= 17 => r.pos = p + 17,
-            Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
-            Some(4 | 5 | 9) if rest >= 5 => {
+        match data.get(p).copied().and_then(ValueTag::from_u8) {
+            Some(ValueTag::Null) => r.pos = p + 1,
+            Some(ValueTag::Int64) if rest >= 9 => r.pos = p + 9,
+            Some(ValueTag::Int16) if rest >= 3 => r.pos = p + 3,
+            Some(ValueTag::Int32) if rest >= 5 => r.pos = p + 5,
+            Some(ValueTag::Uuid) if rest >= 17 => r.pos = p + 17,
+            Some(ValueTag::Bool) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
+            Some(ValueTag::Text | ValueTag::Json | ValueTag::Bytes) if rest >= 5 => {
                 let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes"));
                 let len = len as usize;
                 if len > rest - 5 {
@@ -746,14 +881,14 @@ pub fn skip_row_framing(r: &mut Reader<'_>) -> DecodeResult<usize> {
     for _ in 0..n {
         let p = r.pos;
         let rest = data.len() - p;
-        match data.get(p) {
-            Some(0) => r.pos = p + 1,
-            Some(2) if rest >= 9 => r.pos = p + 9,
-            Some(14) if rest >= 3 => r.pos = p + 3,
-            Some(15) if rest >= 5 => r.pos = p + 5,
-            Some(17) if rest >= 17 => r.pos = p + 17,
-            Some(1) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
-            Some(4 | 5 | 9) if rest >= 5 => {
+        match data.get(p).copied().and_then(ValueTag::from_u8) {
+            Some(ValueTag::Null) => r.pos = p + 1,
+            Some(ValueTag::Int64) if rest >= 9 => r.pos = p + 9,
+            Some(ValueTag::Int16) if rest >= 3 => r.pos = p + 3,
+            Some(ValueTag::Int32) if rest >= 5 => r.pos = p + 5,
+            Some(ValueTag::Uuid) if rest >= 17 => r.pos = p + 17,
+            Some(ValueTag::Bool) if rest >= 2 && data[p + 1] <= 1 => r.pos = p + 2,
+            Some(ValueTag::Text | ValueTag::Json | ValueTag::Bytes) if rest >= 5 => {
                 let len =
                     u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
                 if len > rest - 5 {
@@ -781,13 +916,13 @@ pub fn skip_row_framing(r: &mut Reader<'_>) -> DecodeResult<usize> {
 pub fn check_row(r: &mut Reader<'_>) -> DecodeResult<()> {
     let n = r.count(1)?;
     for _ in 0..n {
-        match r.data.get(r.pos) {
-            Some(4) => {
+        match r.data.get(r.pos).copied().and_then(ValueTag::from_u8) {
+            Some(ValueTag::Text) => {
                 r.pos += 1;
                 let len = r.count(1)?;
                 std::str::from_utf8(r.bytes(len)?).map_err(|_| CodecError::InvalidUtf8)?;
             }
-            Some(5) => {
+            Some(ValueTag::Json) => {
                 get_value(r)?;
             }
             _ => {
@@ -805,86 +940,89 @@ pub(super) fn pass_value(r: &mut Reader<'_>) -> DecodeResult<()> {
     let data = r.data;
     let p = r.pos;
     let rest = data.len() - p;
-    match data.get(p) {
-        Some(0) => {
-            r.pos = p + 1;
-            return Ok(());
-        }
-        Some(1) if rest >= 2 => {
-            r.pos = p + 2;
-            return Ok(());
-        }
-        Some(14) if rest >= 3 => {
-            r.pos = p + 3;
-            return Ok(());
-        }
-        Some(7 | 15 | 16) if rest >= 5 => {
-            r.pos = p + 5;
-            return Ok(());
-        }
-        Some(2 | 3 | 8) if rest >= 9 => {
-            r.pos = p + 9;
-            return Ok(());
-        }
-        Some(4 | 5 | 9) if rest >= 5 => {
-            let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
-            if len <= rest - 5 {
-                r.pos = p + 5 + len;
+    if let Some(tag) = data.get(p).copied().and_then(ValueTag::from_u8) {
+        match tag {
+            ValueTag::Null => {
+                r.pos = p + 1;
                 return Ok(());
             }
-        }
-        Some(6) if rest >= 10 => {
-            r.pos = p + 10;
-            return Ok(());
-        }
-        Some(&(17 | TAG_INTERVAL)) if rest >= 17 => {
-            r.pos = p + 17;
-            return Ok(());
-        }
-        Some(&(18 | TAG_TIME)) if rest >= 9 => {
-            r.pos = p + 9;
-            return Ok(());
-        }
-        Some(&TAG_ENUM) if rest >= 13 => {
-            r.pos = p + 13;
-            return Ok(());
-        }
-        Some(19) if rest >= 5 => {
-            let len = u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
-            if len <= rest - 5 {
-                r.pos = p + 5 + len;
+            ValueTag::Bool if rest >= 2 => {
+                r.pos = p + 2;
                 return Ok(());
             }
+            ValueTag::Int16 if rest >= 3 => {
+                r.pos = p + 3;
+                return Ok(());
+            }
+            ValueTag::DateDays | ValueTag::Int32 | ValueTag::Float32 if rest >= 5 => {
+                r.pos = p + 5;
+                return Ok(());
+            }
+            ValueTag::Int64
+            | ValueTag::Float64
+            | ValueTag::TimestampMicros
+            | ValueTag::Timestamptz
+            | ValueTag::Time
+                if rest >= 9 =>
+            {
+                r.pos = p + 9;
+                return Ok(());
+            }
+            ValueTag::Text | ValueTag::Json | ValueTag::Bytes | ValueTag::Array if rest >= 5 => {
+                let len =
+                    u32::from_le_bytes(data[p + 1..p + 5].try_into().expect("4 bytes")) as usize;
+                if len <= rest - 5 {
+                    r.pos = p + 5 + len;
+                    return Ok(());
+                }
+            }
+            ValueTag::Decimal64 if rest >= 10 => {
+                r.pos = p + 10;
+                return Ok(());
+            }
+            ValueTag::Enum if rest >= 13 => {
+                r.pos = p + 13;
+                return Ok(());
+            }
+            ValueTag::Uuid | ValueTag::Interval if rest >= 17 => {
+                r.pos = p + 17;
+                return Ok(());
+            }
+            ValueTag::Decimal128 if rest >= 18 => {
+                r.pos = p + 18;
+                return Ok(());
+            }
+            ValueTag::BlobText | ValueTag::BlobJson | ValueTag::BlobBytes | ValueTag::BlobArray
+                if rest > BLOB_REF_LEN =>
+            {
+                r.pos = p + 1 + BLOB_REF_LEN;
+                return Ok(());
+            }
+            _ => {}
         }
-        Some(10) if rest >= 18 => {
-            r.pos = p + 18;
-            return Ok(());
-        }
-        Some(&(TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY))
-            if rest > BLOB_REF_LEN =>
-        {
-            r.pos = p + 1 + BLOB_REF_LEN;
-            return Ok(());
-        }
-        _ => {}
     }
-    let n = match r.u8()? {
-        0 => 0,
-        1 => 1,
-        14 => 2,
-        7 | 15 | 16 => 4,
-        2 | 3 | 8 | 18 | TAG_TIME => 8,
-        TAG_ENUM => 12,
-        4 | 5 | 9 | 19 => r.count(1)?,
-        6 => 9,
-        17 | TAG_INTERVAL => 16,
-        10 => 17,
-        TAG_BLOB_TEXT | TAG_BLOB_JSON | TAG_BLOB_BYTES | TAG_BLOB_ARRAY => BLOB_REF_LEN,
-        t => {
-            return Err(CodecError::InvalidTag {
-                what: "value tag",
-                tag: t,
-            });
+    let raw_tag = r.u8()?;
+    let tag = ValueTag::from_u8(raw_tag).ok_or(CodecError::InvalidTag {
+        what: "value tag",
+        tag: raw_tag,
+    })?;
+    let n = match tag {
+        ValueTag::Null => 0,
+        ValueTag::Bool => 1,
+        ValueTag::Int16 => 2,
+        ValueTag::DateDays | ValueTag::Int32 | ValueTag::Float32 => 4,
+        ValueTag::Int64
+        | ValueTag::Float64
+        | ValueTag::TimestampMicros
+        | ValueTag::Timestamptz
+        | ValueTag::Time => 8,
+        ValueTag::Decimal64 => 9,
+        ValueTag::Enum => 12,
+        ValueTag::Uuid | ValueTag::Interval => 16,
+        ValueTag::Decimal128 => 17,
+        ValueTag::Text | ValueTag::Json | ValueTag::Bytes | ValueTag::Array => r.count(1)?,
+        ValueTag::BlobText | ValueTag::BlobJson | ValueTag::BlobBytes | ValueTag::BlobArray => {
+            BLOB_REF_LEN
         }
     };
     r.bytes(n)?;

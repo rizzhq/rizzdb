@@ -263,13 +263,14 @@ mod unit_tests {
             read_wal(&vfs, Timestamp::ZERO),
             Err(Error::WalCorrupted(_))
         ));
-        // The frame after the tear carries the torn timestamp: not a torn group.
+        // Two surviving post-tear frames with duplicate or regressing timestamps are corruption.
         let (vfs, name) = group(2, 1);
         let mut data = vfs.open(&name).unwrap().read_all().unwrap();
         let h = SegmentHeader::parse(&data).unwrap();
         let second = frame_offsets(&data)[1];
         data.truncate(second);
         data.extend_from_slice(&[0xab; 40]);
+        data.extend_from_slice(&h.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
         data.extend_from_slice(&h.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
         vfs.overwrite(&name, data);
         assert!(matches!(
@@ -1164,7 +1165,8 @@ mod unit_tests {
         let (name, mut data) = last_segment(&vfs);
         data.extend_from_slice(&[0xab; 37]);
         let header = SegmentHeader::parse(&data).unwrap();
-        data.extend_from_slice(&header.frame(&encode_record(&rec(3, 10)), Timestamp::ZERO));
+        // `synced_through = 3 >= torn (= 3)` proves frame 3 was durable past the torn gap.
+        data.extend_from_slice(&header.frame(&encode_record(&rec(3, 10)), Timestamp::new(3)));
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
@@ -1229,7 +1231,7 @@ mod unit_tests {
                 if let Record::Commit(c) = &mut r {
                     c.txn_id = TxnId::new(txn);
                 }
-                inner.frame(&encode_record(&r), Timestamp::ZERO)
+                inner.frame(&encode_record(&r), Timestamp::new(2))
             })
             .find(|f| f.iter().all(u8::is_ascii))
             .unwrap();
@@ -2006,6 +2008,216 @@ mod unit_tests {
         assert_eq!(timestamps(&scan2), vec![1]);
         assert!(scan2.torn_tail);
         assert_eq!(scan2.lost_after_tear, 1);
+
+        // Sparse-sector crash: zero out the entire header and first 2 payload bytes of the torn
+        // `TxnChunk` preceding a valid unsynced `Single(2)`. Recovery must decide solely from
+        // CRC-verified post-tear frames (`synced < torn` and advancing `min_ts`), never by peeking
+        // at unverified torn bytes.
+        let vfs3 = SimVfs::new(8114);
+        let mut w3 = WalWriter::create(Arc::new(vfs3.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w3.append(&rec(1, 10)).unwrap();
+        w3.sync_point().unwrap().sync().unwrap();
+        drop(w3);
+        let (name3, mut data3) = last_segment(&vfs3);
+        let h3 = SegmentHeader::parse(&data3).unwrap();
+        let mut sparse_chunk = h3.frame(
+            &encode_txn_chunk(&crate::record::TxnChunkRecord {
+                txn_id: TxnId::new(9),
+                chunk_no: 0,
+                mutations: vec![RowMutation {
+                    table: TableId::new(0),
+                    row_id: RowId::new(1),
+                    op: MutationOp::Put(Row::new(vec![Value::text(&"x".repeat(600))])),
+                }],
+            }),
+            Timestamp::new(1),
+        );
+        // Zero the first 512 bytes (frame header + payload format/kind header + prefix of body).
+        for b in &mut sparse_chunk[..512] {
+            *b = 0;
+        }
+        data3.extend_from_slice(&sparse_chunk);
+        data3.extend_from_slice(&h3.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
+        vfs3.overwrite(&name3, data3);
+        let scan3 = read_wal(&vfs3, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan3), vec![1]);
+        assert!(scan3.torn_tail);
+        assert_eq!(scan3.lost_after_tear, 1);
+
+        // Regressing timestamps (`ts = 3` then `ts = 2`) among post-tear frames are corruption.
+        let vfs4 = SimVfs::new(8115);
+        let mut w4 = WalWriter::create(Arc::new(vfs4.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w4.append(&rec(1, 10)).unwrap();
+        w4.sync_point().unwrap().sync().unwrap();
+        drop(w4);
+        let (name4, mut data4) = last_segment(&vfs4);
+        let h4 = SegmentHeader::parse(&data4).unwrap();
+        data4.extend_from_slice(&sparse_chunk);
+        data4.extend_from_slice(&h4.frame(&encode_record(&rec(3, 10)), Timestamp::new(1)));
+        data4.extend_from_slice(&h4.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
+        vfs4.overwrite(&name4, data4);
+        assert!(matches!(
+            read_wal(&vfs4, Timestamp::ZERO),
+            Err(Error::WalCorrupted(_))
+        ));
+
+        // A CRC-valid post-tear frame of this segment with `ts == last_ts` (`ts < torn`) must be
+        // caught and rejected as `WalCorrupted` rather than skipped by `plausible_frame_head`.
+        let vfs5 = SimVfs::new(8117);
+        let mut w5 = WalWriter::create(Arc::new(vfs5.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w5.append(&rec(1, 10)).unwrap();
+        w5.sync_point().unwrap().sync().unwrap();
+        drop(w5);
+        let (name5, mut data5) = last_segment(&vfs5);
+        let h5 = SegmentHeader::parse(&data5).unwrap();
+        data5.extend_from_slice(&sparse_chunk);
+        data5.extend_from_slice(&h5.frame(&encode_record(&rec(1, 10)), Timestamp::ZERO));
+        vfs5.overwrite(&name5, data5);
+        assert!(matches!(
+            read_wal(&vfs5, Timestamp::ZERO),
+            Err(Error::WalCorrupted(_))
+        ));
+
+        // A post-tear `WalFrame::Pair(2, 3)` followed by a duplicate `Single(3)` must be rejected
+        // as `WalCorrupted` because `Pair` consumes both timestamps `2` and `3`.
+        let vfs6 = SimVfs::new(8118);
+        let mut w6 = WalWriter::create(Arc::new(vfs6.clone()), Timestamp::new(1), 1 << 20).unwrap();
+        w6.append(&rec(1, 10)).unwrap();
+        w6.sync_point().unwrap().sync().unwrap();
+        drop(w6);
+        let (name6, mut data6) = last_segment(&vfs6);
+        let h6 = SegmentHeader::parse(&data6).unwrap();
+        let cat = crate::record::CatalogRecord {
+            commit_ts: Timestamp::new(2),
+            catalog_version: CatalogVersion::new(1),
+            change: crate::record::CatalogChange::DropTable {
+                table: TableId::new(0),
+            },
+        };
+        let commit = CommitRecord {
+            commit_ts: Timestamp::new(3),
+            txn_id: TxnId::new(10),
+            catalog_version: CatalogVersion::new(1),
+            mutations: Vec::new(),
+        };
+        data6.extend_from_slice(&sparse_chunk);
+        data6.extend_from_slice(&h6.frame(
+            &crate::codec::encode_catalog_and_commit(&cat, &commit),
+            Timestamp::new(1),
+        ));
+        data6.extend_from_slice(&h6.frame(&encode_record(&rec(3, 10)), Timestamp::new(1)));
+        vfs6.overwrite(&name6, data6);
+        assert!(matches!(
+            read_wal(&vfs6, Timestamp::ZERO),
+            Err(Error::WalCorrupted(_))
+        ));
+    }
+
+    /// An `Error::Io` from `Vfs::open_read` while scanning a covered WAL segment for cross-segment
+    /// `TxnChunk` frames must propagate as `Error::Io`, never silently skip the segment and later
+    /// report false `Error::WalCorrupted` on missing chunks — while a covered segment legitimately
+    /// unlinked between `list` and `open_read` (during online `VERIFY`) is skipped cleanly.
+    #[test]
+    fn covered_segment_chunk_scan_propagates_open_read_io_error() {
+        struct FailOpenSegmentVfs {
+            inner: SimVfs,
+            fail_name: String,
+            simulate_pruned: bool,
+        }
+        impl Vfs for FailOpenSegmentVfs {
+            fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+                self.inner.create(name)
+            }
+            fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+                self.inner.open(name)
+            }
+            fn open_read(&self, name: &str) -> Result<Box<dyn crate::vfs::VfsReadFile>> {
+                if name == self.fail_name {
+                    if self.simulate_pruned {
+                        self.inner.remove(name)?;
+                    }
+                    return Err(Error::Io(Box::new(rizzdb_core::IoError {
+                        op: "open_read",
+                        file: name.to_owned(),
+                        message: if self.simulate_pruned {
+                            "pruned covered WAL segment".to_owned()
+                        } else {
+                            "injected EIO on covered WAL segment".to_owned()
+                        },
+                    })));
+                }
+                self.inner.open_read(name)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn remove(&self, name: &str) -> Result<()> {
+                self.inner.remove(name)
+            }
+            fn exists(&self, name: &str) -> Result<bool> {
+                self.inner.exists(name)
+            }
+            fn list(&self) -> Result<Vec<String>> {
+                self.inner.list()
+            }
+            fn sync_dir(&self) -> Result<()> {
+                self.inner.sync_dir()
+            }
+            fn random_u64(&self) -> u64 {
+                self.inner.random_u64()
+            }
+            fn lock(&self) -> Result<Box<dyn crate::vfs::VfsLock>> {
+                self.inner.lock()
+            }
+            fn export(&self, name: &str, len: u64, dest: &dyn Vfs, to: &str) -> Result<u64> {
+                self.inner.export(name, len, dest, to)
+            }
+        }
+
+        let vfs = SimVfs::new(8116);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 220).unwrap();
+        // Segment 1 holds commit ts=1 and a chunk for txn 99; rollover forces ts=2 into segment 2.
+        w.append(&rec(1, 10)).unwrap();
+        w.append_chunk(&crate::record::TxnChunkRecord {
+            txn_id: TxnId::new(99),
+            chunk_no: 0,
+            mutations: vec![RowMutation {
+                table: TableId::new(0),
+                row_id: RowId::new(1),
+                op: MutationOp::Put(Row::new(vec![Value::text(&"a".repeat(120))])),
+            }],
+        })
+        .unwrap();
+        w.append(&rec(2, 10)).unwrap();
+        w.sync_point().unwrap().sync().unwrap();
+        drop(w);
+
+        let segs = list_segments(&vfs).unwrap();
+        assert!(segs.len() >= 2, "expected rollover across >= 2 segments");
+        let covered_name = segs[0].1.clone();
+
+        // Reading after `ts = 1` marks segment 0 as covered; when `open_read` fails with `EIO` on
+        // an existing segment, `WalReader` must propagate `Error::Io`.
+        let wrapped = FailOpenSegmentVfs {
+            inner: vfs.clone(),
+            fail_name: covered_name.clone(),
+            simulate_pruned: false,
+        };
+        let err = read_wal(&wrapped, Timestamp::new(1)).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref io) if io.op == "open_read"),
+            "expected Error::Io(open_read), got {err:?}"
+        );
+
+        // When the covered segment is concurrently pruned (absent when checked via `exists`),
+        // `WalReader` skips it cleanly and still reads segment 1 (`ts = 2`).
+        let pruned = FailOpenSegmentVfs {
+            inner: vfs,
+            fail_name: covered_name,
+            simulate_pruned: true,
+        };
+        let scan = read_wal(&pruned, Timestamp::new(1)).unwrap();
+        assert_eq!(timestamps(&scan), vec![2]);
     }
 }
 

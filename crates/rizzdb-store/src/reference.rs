@@ -77,13 +77,10 @@ struct RefIndex {
 }
 
 impl RefIndex {
-    /// The tuple prefix row `row` holds, or `Ok(None)` when excluded by a partial predicate
-    /// (caller must have resolved any out-of-row blobs on `self.referenced_columns`, or use
-    /// [`Self::prefix_of_resolved`]).
-    fn prefix_of(&self, row: &Row) -> Result<Option<Key>> {
+    fn eval_tuple(&self, row: &Row) -> Result<Option<Vec<Value>>> {
         let values = row.values();
-        let tuple = if values.len() == self.def.columns.len() {
-            rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), values)?
+        if values.len() == self.def.columns.len() {
+            rizzdb_funcs::index_eval::eval_index_tuple(&self.keys, self.predicate.as_ref(), values)
         } else {
             let conformed: Vec<Value> = (0..self.def.columns.len())
                 .map(|i| row.slot(&self.def, ColumnId::new(i as u16)).clone())
@@ -92,19 +89,24 @@ impl RefIndex {
                 &self.keys,
                 self.predicate.as_ref(),
                 &conformed,
-            )?
-        };
-        let Some(tuple) = tuple else {
+            )
+        }
+    }
+
+    /// The entry row `row` holds as row `id`, or `Ok(None)` when excluded by a partial predicate.
+    fn entry_of(&self, row: &Row, id: RowId) -> Result<Option<Key>> {
+        let Some(tuple) = self.eval_tuple(row)? else {
             return Ok(None);
         };
-        Key::encode_index_prefix(&self.cols, &tuple).map(Some)
+        Key::encode_index(&self.cols, &tuple, id).map(Some)
     }
 
     /// Resolves any out-of-row blob slots in `self.referenced_columns` via `blobs` and encodes
-    /// the tuple prefix row `row` holds, or `Ok(None)` when excluded by a partial predicate.
-    fn prefix_of_resolved(
+    /// the full index entry row `row` holds as row `id` (preserving any lossless trailer).
+    fn entry_of_resolved(
         &self,
         row: &Row,
+        id: RowId,
         blobs: Option<&dyn rizzdb_core::BlobReader>,
     ) -> Result<Option<Key>> {
         if let Some(b) = blobs {
@@ -115,20 +117,10 @@ impl RefIndex {
                 b,
                 &mut budget,
             )?;
-            self.prefix_of(resolved.as_ref())
+            self.entry_of(resolved.as_ref(), id)
         } else {
-            self.prefix_of(row)
+            self.entry_of(row, id)
         }
-    }
-
-    /// The entry row `row` holds as row `id`, or `Ok(None)` when excluded by a partial predicate.
-    fn entry_of(&self, row: &Row, id: RowId) -> Result<Option<Key>> {
-        let Some(prefix) = self.prefix_of(row)? else {
-            return Ok(None);
-        };
-        let mut key = prefix.as_bytes().to_vec();
-        key.extend_from_slice(&id.sequence.to_be_bytes());
-        Ok(Some(Key::from_bytes(&key)))
     }
 }
 
@@ -421,7 +413,7 @@ impl Versions {
                 break;
             }
             walked += 1;
-            if bytes.len() != p.len() + 8 {
+            if entry.index_sort_prefix(&idx.cols) != Some(p) {
                 continue;
             }
             let suffix: [u8; 8] = bytes[bytes.len() - 8..]
@@ -429,7 +421,7 @@ impl Versions {
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
             if let Some(row) = self.rows.get(&id).and_then(|chain| visible_in(chain, ts))
-                && idx.prefix_of_resolved(row, blobs)?.as_ref() == Some(prefix)
+                && idx.entry_of_resolved(row, id, blobs)?.as_ref() == Some(entry)
             {
                 return Ok((Some((id, row)), walked));
             }
@@ -821,9 +813,7 @@ impl TableReader for RefAuthority {
                 .expect("an entry suffix");
             let id = RowId::new(u64::from_be_bytes(suffix));
             let holds = match v.rows.get(&id).and_then(|chain| visible_in(chain, ts)) {
-                Some(row) => idx
-                    .prefix_of_resolved(row, blobs)?
-                    .is_some_and(|p| p.as_bytes() == entry.index_prefix()),
+                Some(row) => idx.entry_of_resolved(row, id, blobs)?.as_ref() == Some(entry),
                 None => false,
             };
             if holds {
@@ -972,8 +962,9 @@ impl ChunkSource for RefAuthority {
             if let Some(version) = v.rows.get(&id).and_then(|chain| version_at(chain, ts))
                 && let Some(row) = &version.row
                 && idx
-                    .prefix_of_resolved(row, self.blob_reader.0.as_deref())?
-                    .is_some_and(|p| p.as_bytes() == entry.index_prefix())
+                    .entry_of_resolved(row, id, self.blob_reader.0.as_deref())?
+                    .as_ref()
+                    == Some(entry)
             {
                 let row_bytes = chunked::row_projected_bytes(row, slots);
                 if !chunk.rows.is_empty() && held_bytes.saturating_add(row_bytes) > byte_cap {

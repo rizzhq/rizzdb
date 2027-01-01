@@ -1331,50 +1331,28 @@ fn kani_pg_wire_oid_and_lossless_cast_invariants() {
     use crate::{ArrayElemType, DataType};
 
     // Every scalar `DataType`'s `pg_oid()` roundtrips back to the same type family via `from_pg_oid`.
-    const SCALAR_TYPES: [DataType; 13] = [
-        DataType::Bool,
-        DataType::Bytes,
-        DataType::Int16,
-        DataType::Int32,
-        DataType::Int64,
-        DataType::Float32,
-        DataType::Float64,
-        DataType::Text,
-        DataType::Json,
-        DataType::Date,
-        DataType::Timestamp,
-        DataType::Timestamptz,
-        DataType::Uuid,
-    ];
     let idx: usize = kani::any();
-    kani::assume(idx < SCALAR_TYPES.len());
-    let dt = SCALAR_TYPES[idx];
-    assert_eq!(DataType::from_pg_oid(dt.pg_oid()), Some(dt));
+    kani::assume(idx < DataType::SCALAR_SAMPLE_TYPES.len());
+    let dt = DataType::SCALAR_SAMPLE_TYPES[idx];
+    let back = DataType::from_pg_oid(dt.pg_oid());
+    match dt {
+        DataType::Decimal { .. } => assert!(matches!(back, Some(DataType::Decimal { .. }))),
+        DataType::Enum(_) => assert_eq!(back, None),
+        other => assert_eq!(back, Some(other)),
+    }
     assert!(DataType::is_lossless_order_preserving_cast(dt, dt));
 
-    // Every array element type maps to an `Array(_)` OID that `from_pg_oid` recognizes as `Array`.
-    const ARRAY_ELEMS: [ArrayElemType; 13] = [
-        ArrayElemType::Bool,
-        ArrayElemType::Bytes,
-        ArrayElemType::Int16,
-        ArrayElemType::Int32,
-        ArrayElemType::Int64,
-        ArrayElemType::Float32,
-        ArrayElemType::Float64,
-        ArrayElemType::Text,
-        ArrayElemType::Json,
-        ArrayElemType::Date,
-        ArrayElemType::Timestamp,
-        ArrayElemType::Timestamptz,
-        ArrayElemType::Uuid,
-    ];
+    // Every array element type maps to an `Array(_)` OID that `from_pg_oid` recognizes as `Array`
+    // (except user-defined `Enum`, whose dynamic OIDs are catalog-resolved).
     let aidx: usize = kani::any();
-    kani::assume(aidx < ARRAY_ELEMS.len());
-    let arr_dt = DataType::Array(ARRAY_ELEMS[aidx]);
-    assert!(matches!(
-        DataType::from_pg_oid(arr_dt.pg_oid()),
-        Some(DataType::Array(_))
-    ));
+    kani::assume(aidx < ArrayElemType::SAMPLE_VARIANTS.len());
+    let elem = ArrayElemType::SAMPLE_VARIANTS[aidx];
+    let arr_dt = DataType::Array(elem);
+    let arr_back = DataType::from_pg_oid(arr_dt.pg_oid());
+    match elem {
+        ArrayElemType::Enum(_) => assert_eq!(arr_back, None),
+        _ => assert!(matches!(arr_back, Some(DataType::Array(_)))),
+    }
 
     // Lossless cast order preservation for `i16 -> i32/i64/f32/f64` and `i32 -> i64/f64`.
     let a16: i16 = kani::any();
@@ -1394,4 +1372,38 @@ fn kani_pg_wire_oid_and_lossless_cast_invariants() {
         F64::new(f64::from(a32)).cmp(&F64::new(f64::from(b32))),
         a32.cmp(&b32)
     );
+}
+
+/// Proves exact bijection of `Interval::from_span_and_months_days` (forward lossless round-trip
+/// across all `i32 × i32 × i64` intervals and canonical reverse re-encoding) and totality of
+/// `Interval::from_span_micros_canonical` across `[MIN_SPAN, MAX_SPAN]` (`ADR-0127`).
+#[kani::proof]
+fn kani_interval_span_and_trailer_bijection() {
+    use crate::Interval;
+
+    // 1. Forward lossless round-trip for every valid `(months, days, micros)`.
+    let months: i32 = kani::any();
+    let days: i32 = kani::any();
+    let micros: i64 = kani::any();
+    let iv = Interval::new(months, days, micros);
+    let span = iv.span_micros();
+    assert!(span >= Interval::MIN_SPAN && span <= Interval::MAX_SPAN);
+    let decoded = Interval::from_span_and_months_days(span, months, days)
+        .expect("every valid Interval must reconstruct losslessly");
+    assert!(decoded.exact_eq(iv));
+
+    // 2. Canonical reverse: any `(span, months, days)` that decodes re-encodes identically.
+    let arb_span: i128 = kani::any();
+    let arb_m: i32 = kani::any();
+    let arb_d: i32 = kani::any();
+    if let Some(reconstructed) = Interval::from_span_and_months_days(arb_span, arb_m, arb_d) {
+        assert_eq!(reconstructed.span_micros(), arb_span);
+        assert_eq!(reconstructed.months(), arb_m);
+        assert_eq!(reconstructed.days(), arb_d);
+    }
+
+    // 3. Prefix-only canonical span decode is total on `[MIN_SPAN, MAX_SPAN]` and preserves span.
+    let canon = Interval::from_span_micros_canonical(span)
+        .expect("valid interval span must decode canonically");
+    assert_eq!(canon.span_micros(), span);
 }

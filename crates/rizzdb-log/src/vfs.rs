@@ -810,25 +810,16 @@ impl Vfs for StdVfs {
         let locked = |why: &str| Error::DatabaseLocked {
             message: format!("{}: {why}", self.dir.display()),
         };
-        let file = match &self.dir_fd {
-            Some(dfd) => {
-                use rustix::fs::{Mode, OFlags};
-                let fd = rustix::fs::openat(
-                    &**dfd,
-                    LOCK_FILE,
-                    OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                    Mode::RUSR | Mode::WUSR,
-                )
-                .map_err(|e| io_error("lock", LOCK_FILE, e))?;
-                File::from(fd)
+        let file = {
+            use rustix::fs::{Mode, OFlags};
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mode = Mode::RUSR | Mode::WUSR;
+            let fd = match &self.dir_fd {
+                Some(dfd) => rustix::fs::openat(&**dfd, LOCK_FILE, flags, mode),
+                None => rustix::fs::open(self.path(LOCK_FILE), flags, mode),
             }
-            None => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(self.path(LOCK_FILE))
-                .map_err(|e| io_error("lock", LOCK_FILE, e))?,
+            .map_err(|e| io_error("lock", LOCK_FILE, e))?;
+            File::from(fd)
         };
         let meta = file
             .metadata()
@@ -1984,6 +1975,32 @@ mod tests {
         drop(guard);
         other.try_lock().unwrap();
         drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn std_lock_rejects_symlink_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("rizzdb-stdvfs-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        fs::write(&target, b"victim").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(LOCK_FILE)).unwrap();
+
+        let vfs_dirfd = StdVfs::new(&dir).unwrap();
+        assert!(
+            vfs_dirfd.lock().is_err(),
+            "dir_fd lock must reject symlink LOCK"
+        );
+        let vfs_path = StdVfs {
+            dir: dir.clone(),
+            dir_fd: None,
+        };
+        assert!(
+            vfs_path.lock().is_err(),
+            "pathname fallback lock must reject symlink LOCK with O_NOFOLLOW"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

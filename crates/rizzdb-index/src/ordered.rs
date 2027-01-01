@@ -183,15 +183,26 @@ impl OrderedIx {
         Key::encode_index(&self.cols, &tuple, id).map(Some)
     }
 
-    /// Whether any column of this ordered index is variable-length (`PhysicalType::Text`).
+    /// Whether entries of this ordered index carry a post-tuple, pre-`RowId` lossless trailer
+    /// (`INTERVAL` or `INTERVAL[]`; `ADR-0127`).
+    #[inline]
+    pub fn has_lossless_trailer(&self) -> bool {
+        Key::cols_have_lossless_trailer(&self.cols)
+    }
+
+    /// Whether any column of this ordered index is variable-length (`PhysicalType::Text` or
+    /// `PhysicalType::Array`).
     ///
-    /// Fixed-width ordered indexes (up to 16 columns × 16 bytes + markers + 8-byte suffix)
+    /// Fixed-width ordered indexes (up to 16 columns × 24 bytes + markers + 8-byte suffix)
     /// are always well below [`rizzdb_core::MAX_ENCODED_KEY_BYTES`].
     #[inline]
     pub fn has_variable_key_column(&self) -> bool {
-        self.cols
-            .iter()
-            .any(|c| c.data_type.physical() == rizzdb_core::PhysicalType::Text)
+        self.cols.iter().any(|c| {
+            matches!(
+                c.data_type.physical(),
+                rizzdb_core::PhysicalType::Text | rizzdb_core::PhysicalType::Array
+            )
+        })
     }
 
     /// Evaluates predicate and expressions (skipping excluded rows) and rejects any included row
@@ -216,23 +227,23 @@ impl OrderedIx {
 pub struct OldEntry {
     /// The index.
     pub index: IndexId,
-    /// `Some((entry_key, has_null))` when the committed version satisfied the index predicate,
-    /// or `None` when excluded by a partial predicate.
-    pub(crate) entry: Option<(Key, bool)>,
+    /// `Some((entry_key, sort_prefix, has_null))` when the committed version satisfied the index
+    /// predicate, or `None` when excluded by a partial predicate.
+    pub(crate) entry: Option<(Key, Key, bool)>,
 }
 
 impl OldEntry {
     /// The entry key if the committed version produced an entry.
     fn key(&self) -> Option<&Key> {
-        self.entry.as_ref().map(|(e, _)| e)
+        self.entry.as_ref().map(|(e, _, _)| e)
     }
 
-    /// The entry's tuple prefix if the committed version produced a non-NULL entry.
+    /// The entry's sort-key tuple prefix if the committed version produced a non-NULL entry.
     fn non_null_prefix(&self) -> Option<Key> {
         self.entry
             .as_ref()
-            .filter(|(_, null)| !null)
-            .map(|(e, _)| Key::from_bytes(e.index_prefix()))
+            .filter(|(_, _, null)| !null)
+            .map(|(_, p, _)| p.clone())
     }
 }
 
@@ -743,9 +754,7 @@ pub fn old_entries(
 ) -> Result<Vec<OldEntry>> {
     let mut out = Vec::with_capacity(ixs.len());
     for ix in ixs {
-        let entry = ix
-            .eval_entry_and_prefix(def, row, id)?
-            .map(|(e, _, null)| (e, null));
+        let entry = ix.eval_entry_and_prefix(def, row, id)?;
         out.push(OldEntry {
             index: ix.id,
             entry,

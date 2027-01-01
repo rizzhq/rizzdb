@@ -1468,7 +1468,10 @@ fn validate_one_elem(bytes: &[u8], cursor: &mut usize, elem_tag: u8) -> Result<(
     Ok(())
 }
 
-pub(crate) use crate::types::array_key::{decode_array_key_xor, encode_array_key};
+pub(crate) use crate::types::array_key::{
+    IntervalArraySortParts, array_interval_trailer_len, decode_array_key_xor,
+    decode_interval_array_sort_xor, encode_array_key, push_array_interval_trailer,
+};
 
 #[cfg(test)]
 mod tests {

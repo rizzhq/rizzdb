@@ -178,10 +178,7 @@ impl<'e> Txn<'e> {
                 let probed = if complete {
                     // ADR-0030 decision 7: the probe of an index dropped since
                     // the snapshot is skipped (the drop's `index_version` refuses the commit).
-                    match authority
-                        .reader
-                        .index_probe(self.snapshot.read_ts, ix.id, &prefix)
-                    {
+                    match self.probe_committed_unique_index(&*authority.reader, ix, &prefix) {
                         Err(Error::UnknownIndex { .. }) => None,
                         r => r?,
                     }

@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 
 use crate::array::MAX_ARRAY_DIMS;
 use crate::array_val::ArrayVal;
-use crate::types::{ArrayElemType, Date, Decimal, TimeMicros, TimestampMicros};
+use crate::types::{ArrayElemType, Date, Decimal, Interval, TimeMicros, TimestampMicros};
 use crate::value::{EnumVal, F32, F64, Value};
 
 const ARR_KEY_END: u8 = 0x00;
@@ -56,8 +56,138 @@ pub(crate) fn encode_array_key(out: &mut Vec<u8>, arr: &ArrayVal) {
     }
 }
 
+/// Byte length of the lossless `(months, days)` trailer appended for an `INTERVAL[]` ordered-index
+/// component (`8` bytes per non-NULL element; `0` for non-interval arrays; `ADR-0127`).
+pub(crate) fn array_interval_trailer_len(arr: &ArrayVal) -> usize {
+    if arr.elem_tag() != ArrayElemType::TAG_INTERVAL {
+        return 0;
+    }
+    let non_null = arr.iter().filter(|v| !matches!(v, Value::Null)).count();
+    non_null.saturating_mul(8)
+}
+
+/// Appends the unflipped lossless `(months: i32 BE, days: i32 BE)` trailer for every non-NULL
+/// element of an `INTERVAL[]` value (`ADR-0127`).
+pub(crate) fn push_array_interval_trailer(arr: &ArrayVal, mut push: impl FnMut(&[u8])) {
+    debug_assert_eq!(arr.elem_tag(), ArrayElemType::TAG_INTERVAL);
+    for v in arr.iter() {
+        if let Value::Interval(iv) = v {
+            push(&iv.months().to_be_bytes());
+            push(&iv.days().to_be_bytes());
+        }
+    }
+}
+
+/// Parsed sort-key portion of an `INTERVAL[]` component awaiting its post-tuple lossless trailer.
+pub(crate) struct IntervalArraySortParts {
+    dims: Vec<usize>,
+    lbounds: Vec<i32>,
+    spans: Vec<Option<i128>>,
+}
+
+impl IntervalArraySortParts {
+    /// Consumes `(months, days)` trailer entries for each non-NULL element from `trailer` and
+    /// reconstructs the exact [`ArrayVal`] (`ADR-0127`).
+    pub(crate) fn finish_with_trailer(self, trailer: &mut &[u8]) -> Option<ArrayVal> {
+        let mut values = Vec::with_capacity(self.spans.len());
+        for opt_span in self.spans {
+            match opt_span {
+                None => values.push(Value::Null),
+                Some(span) => {
+                    let (m_bytes, rest) = trailer.split_first_chunk::<4>()?;
+                    let (d_bytes, rest) = rest.split_first_chunk::<4>()?;
+                    *trailer = rest;
+                    let months = i32::from_be_bytes(*m_bytes);
+                    let days = i32::from_be_bytes(*d_bytes);
+                    let iv = Interval::from_span_and_months_days(span, months, days)?;
+                    values.push(Value::Interval(iv));
+                }
+            }
+        }
+        ArrayVal::from_values(ArrayElemType::Interval, &self.dims, &self.lbounds, &values).ok()
+    }
+}
+
+/// Decodes the sort-key component of an `INTERVAL[]` column (without yet consuming its lossless
+/// trailer) into `(IntervalArraySortParts, remaining_bytes)`.
+pub(crate) fn decode_interval_array_sort_xor(
+    mut bytes: &[u8],
+    flip: u8,
+) -> Option<(IntervalArraySortParts, &[u8])> {
+    let mask128 = if flip != 0 { u128::MAX } else { 0 };
+    let mut spans = Vec::new();
+    loop {
+        let (&tag_raw, rest) = bytes.split_first()?;
+        bytes = rest;
+        match tag_raw ^ flip {
+            ARR_KEY_END => break,
+            ARR_KEY_NULL => spans.push(None),
+            ARR_KEY_ELEM => {
+                let (head, next) = bytes.split_first_chunk::<16>()?;
+                let raw = (u128::from_be_bytes(*head) ^ mask128) ^ SIGN128;
+                let span = i128::from_ne_bytes(raw.to_ne_bytes());
+                spans.push(Some(span));
+                bytes = next;
+            }
+            _ => return None,
+        }
+    }
+    let (dims, lbounds, bytes) = decode_array_dims_xor(bytes, flip)?;
+    validate_array_dims_for_len(&dims, spans.len())?;
+    Some((
+        IntervalArraySortParts {
+            dims,
+            lbounds,
+            spans,
+        },
+        bytes,
+    ))
+}
+
+fn decode_array_dims_xor(mut bytes: &[u8], flip: u8) -> Option<(Vec<usize>, Vec<i32>, &[u8])> {
+    let (&ndim_raw, rest) = bytes.split_first()?;
+    bytes = rest;
+    let ndim = (ndim_raw ^ flip) as usize;
+    if ndim > MAX_ARRAY_DIMS {
+        return None;
+    }
+    let mask32 = if flip != 0 { u32::MAX } else { 0 };
+    let mut dims = Vec::with_capacity(ndim);
+    for _ in 0..ndim {
+        let (head, rest) = bytes.split_first_chunk::<4>()?;
+        bytes = rest;
+        dims.push((u32::from_be_bytes(*head) ^ mask32) as usize);
+    }
+    let mut lbounds = Vec::with_capacity(ndim);
+    for _ in 0..ndim {
+        let (head, rest) = bytes.split_first_chunk::<4>()?;
+        bytes = rest;
+        let bits = (u32::from_be_bytes(*head) ^ mask32) ^ SIGN32;
+        lbounds.push(i32::from_ne_bytes(bits.to_ne_bytes()));
+    }
+    Some((dims, lbounds, bytes))
+}
+
+fn validate_array_dims_for_len(dims: &[usize], len: usize) -> Option<()> {
+    if dims.is_empty() {
+        return (len == 0).then_some(());
+    }
+    let mut total = 1usize;
+    for &d in dims {
+        if d == 0 {
+            return None;
+        }
+        total = total.checked_mul(d)?;
+    }
+    (total == len).then_some(())
+}
+
 /// Decodes one order-preserving array key component (with bytes XORed by `flip`: `0x00` ASC,
 /// `0xFF` DESC) back into `(ArrayVal, remaining_bytes)`.
+///
+/// For `ArrayElemType::Interval` without a lossless trailer (prefix decoding), reconstructs each
+/// element via [`Interval::from_span_micros_canonical`]. Full entry decoding uses
+/// [`decode_interval_array_sort_xor`] + [`IntervalArraySortParts::finish_with_trailer`].
 pub(crate) fn decode_array_key_xor(
     mut bytes: &[u8],
     elem: ArrayElemType,
@@ -81,26 +211,7 @@ pub(crate) fn decode_array_key_xor(
             _ => return None,
         }
     }
-    let (&ndim_raw, rest) = bytes.split_first()?;
-    bytes = rest;
-    let ndim = (ndim_raw ^ flip) as usize;
-    if ndim > MAX_ARRAY_DIMS {
-        return None;
-    }
-    let mask32 = if flip != 0 { u32::MAX } else { 0 };
-    let mut dims = Vec::with_capacity(ndim);
-    for _ in 0..ndim {
-        let (head, rest) = bytes.split_first_chunk::<4>()?;
-        bytes = rest;
-        dims.push((u32::from_be_bytes(*head) ^ mask32) as usize);
-    }
-    let mut lbounds = Vec::with_capacity(ndim);
-    for _ in 0..ndim {
-        let (head, rest) = bytes.split_first_chunk::<4>()?;
-        bytes = rest;
-        let bits = (u32::from_be_bytes(*head) ^ mask32) ^ SIGN32;
-        lbounds.push(i32::from_ne_bytes(bits.to_ne_bytes()));
-    }
+    let (dims, lbounds, bytes) = decode_array_dims_xor(bytes, flip)?;
     let arr = ArrayVal::from_values(elem, &dims, &lbounds, &values).ok()?;
     Some((arr, bytes))
 }
@@ -184,18 +295,21 @@ fn decode_decimal_key_xor(bytes: &[u8], flip: u8) -> Option<(Decimal, &[u8])> {
                 }
                 digits.push(b);
             }
-            if digits.is_empty() {
+            if digits.is_empty() || digits[0] == b'0' {
                 return None;
             }
             let digits_str = core::str::from_utf8(&digits).ok()?;
-            let mut mag: i128 = digits_str.parse().ok()?;
+            let mag: i128 = digits_str.parse().ok()?;
             let dlen = digits.len() as i16;
             let scale = if exp >= dlen {
-                let zeros = (exp - dlen) as u32;
-                let pow = 10i128.checked_pow(zeros)?;
-                mag = mag.checked_mul(pow)?;
+                if exp != dlen {
+                    return None;
+                }
                 0u8
             } else {
+                if *digits.last()? == b'0' {
+                    return None;
+                }
                 u8::try_from(dlen - exp).ok()?
             };
             let signed = if neg { mag.checked_neg()? } else { mag };
@@ -273,6 +387,7 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
     let mask16 = if flip != 0 { u16::MAX } else { 0 };
     let mask32 = if flip != 0 { u32::MAX } else { 0 };
     let mask64 = if flip != 0 { u64::MAX } else { 0 };
+    let mask128 = if flip != 0 { u128::MAX } else { 0 };
     match elem {
         ArrayElemType::Bool => match *bytes.first()? ^ flip {
             0 => Some((Value::Bool(false), &bytes[1..])),
@@ -359,6 +474,13 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
             let t = TimeMicros::from_micros(i64::from_ne_bytes(raw.to_ne_bytes())).ok()?;
             Some((Value::Time(t), rest))
         }
+        ArrayElemType::Interval => {
+            let (head, rest) = bytes.split_first_chunk::<16>()?;
+            let raw = (u128::from_be_bytes(*head) ^ mask128) ^ SIGN128;
+            let span = i128::from_ne_bytes(raw.to_ne_bytes());
+            let iv = Interval::from_span_micros_canonical(span)?;
+            Some((Value::Interval(iv), rest))
+        }
         ArrayElemType::Enum(id) => {
             let (head, rest) = bytes.split_first_chunk::<8>()?;
             let raw = (u64::from_be_bytes(*head) ^ mask64) ^ SIGN64;
@@ -375,6 +497,6 @@ fn decode_key_elem_xor(bytes: &[u8], elem: ArrayElemType, flip: u8) -> Option<(V
             }
             Some((Value::Uuid(u), rest))
         }
-        ArrayElemType::Json | ArrayElemType::Interval => None,
+        ArrayElemType::Json => None,
     }
 }

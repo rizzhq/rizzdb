@@ -2315,9 +2315,10 @@ pub fn seed_corpus_spill() -> Vec<(&'static str, Vec<u8>)> {
 /// `parse_pg_array`, `int2vector`/`oidvector`, and `decode_pg_binary_array*`).
 pub fn fuzz_core_parsers(data: &[u8]) {
     use rizzdb_core::{
-        ArrayElemType, ArrayVal, Date, Decimal, JsonTape, MAX_JSON_FLATTEN_DEPTH, MemoryClass,
-        MemoryManager, MemoryShares, TimestampMicros, array, json_extract_raw, json_extract_text,
-        json_flatten_scalars, normalize_json, parse_qualified_ident, types, validate_json,
+        ArrayElemType, ArrayVal, Date, Decimal, JsonTape, Key, MAX_JSON_FLATTEN_DEPTH, MemoryClass,
+        MemoryManager, MemoryShares, RowId, TimestampMicros, array, json_extract_raw,
+        json_extract_text, json_flatten_scalars, normalize_json, parse_qualified_ident, types,
+        validate_json,
     };
 
     const MAX_CORE_FUZZ_BYTES: usize = 64 * 1024;
@@ -2325,32 +2326,12 @@ pub fn fuzz_core_parsers(data: &[u8]) {
         return;
     }
 
-    const ELEM_TYPES: [ArrayElemType; 14] = [
-        ArrayElemType::Int16,
-        ArrayElemType::Int32,
-        ArrayElemType::Int64,
-        ArrayElemType::Float32,
-        ArrayElemType::Float64,
-        ArrayElemType::Bool,
-        ArrayElemType::Text,
-        ArrayElemType::Json,
-        ArrayElemType::Decimal {
-            precision: 18,
-            scale: 4,
-        },
-        ArrayElemType::Date,
-        ArrayElemType::Timestamp,
-        ArrayElemType::Bytes,
-        ArrayElemType::Uuid,
-        ArrayElemType::Timestamptz,
-    ];
-
-    const PG_OIDS: [i32; 22] = [
+    const PG_OIDS: [i32; 26] = [
         16, 17, 20, 21, 22, 23, 25, 26, 30, 114, 700, 701, 1000, 1005, 1007, 1009, 1016, 1043,
-        1082, 1114, 1184, 1700,
+        1082, 1083, 1114, 1184, 1186, 1187, 1700, 2950,
     ];
 
-    let mode = data[0] % 6;
+    let mode = data[0] % 7;
     let payload = &data[1..];
     let text_owned;
     let text: &str = match std::str::from_utf8(payload) {
@@ -2396,16 +2377,20 @@ pub fn fuzz_core_parsers(data: &[u8]) {
                 let _ = Decimal::decode_pg_binary(&payload[1..]);
             }
         }
-        // 2: Temporal (Date, Timestamp, Timestamptz) & UUID text/binary parsers.
+        // 2: Temporal (Date, Time, Timestamp, Timestamptz, Interval) & UUID text/binary parsers.
         2 => {
             let _ = Date::parse(text);
+            let _ = rizzdb_core::TimeMicros::parse(text);
+            let _ = rizzdb_core::Interval::parse(text);
             let _ = TimestampMicros::parse(text);
             let _ = TimestampMicros::parse_pg(text);
             let _ = TimestampMicros::parse_pg_tz(text);
             let _ = types::parse_uuid_bytes(text);
             let _ = DataType::decode_pg_binary_oid(1082, payload); // date
+            let _ = DataType::decode_pg_binary_oid(1083, payload); // time
             let _ = DataType::decode_pg_binary_oid(1114, payload); // timestamp
             let _ = DataType::decode_pg_binary_oid(1184, payload); // timestamptz
+            let _ = DataType::decode_pg_binary_oid(1186, payload); // interval
             let _ = DataType::decode_pg_binary_oid(2950, payload); // uuid
         }
         // 3: PG array text, int2vector/oidvector, ArrayVal::parse_pg_text, and binary arrays.
@@ -2414,7 +2399,7 @@ pub fn fuzz_core_parsers(data: &[u8]) {
             let _ = array::parse_pg_int2vector(text);
             let _ = array::parse_pg_oidvector(text);
             let idx = payload.first().copied().unwrap_or(0) as usize;
-            let elem = ELEM_TYPES[idx % ELEM_TYPES.len()];
+            let elem = ArrayElemType::SAMPLE_VARIANTS[idx % ArrayElemType::SAMPLE_VARIANTS.len()];
             let sub_text = if payload.len() > 1 {
                 std::str::from_utf8(&payload[1..]).unwrap_or(text)
             } else {
@@ -2445,24 +2430,20 @@ pub fn fuzz_core_parsers(data: &[u8]) {
             }
         }
         // 5: Scalar PG text parsers and qualified identifier splitting.
-        _ => {
+        5 => {
             let _ = DataType::parse_pg_bool(text);
             let _ = DataType::parse_pg_bytea(text);
             let _ = DataType::parse_pg_int(text);
             let _ = DataType::parse_pg_float32(text);
             let _ = DataType::parse_pg_float(text);
             let _ = DataType::Text.parse_value(text);
-            for dt in [
-                DataType::Bool,
-                DataType::Int32,
-                DataType::Int64,
-                DataType::Float32,
-                DataType::Float64,
-                DataType::from_sql_name("TIMESTAMP").expect("TIMESTAMP"),
-                DataType::Timestamptz,
-                DataType::Uuid,
-                DataType::Array(rizzdb_core::ArrayElemType::Timestamptz),
-            ] {
+            for dt in DataType::all_sample_data_types() {
+                if matches!(
+                    dt,
+                    DataType::Enum(_) | DataType::Array(ArrayElemType::Enum(_))
+                ) {
+                    continue;
+                }
                 if let Ok(val) = dt.parse_assignment_value(text) {
                     assert!(
                         dt.admits(&val),
@@ -2471,6 +2452,46 @@ pub fn fuzz_core_parsers(data: &[u8]) {
                 }
             }
             let _ = parse_qualified_ident(text);
+        }
+        // 6: Ordered-index key codec fuzzing over every ordered-index DataType (canonical
+        // round-trip and lossless Interval/Interval[] trailer decoding).
+        _ => {
+            let ordered_types: Vec<DataType> = DataType::all_sample_data_types()
+                .into_iter()
+                .filter(|dt| dt.is_ordered_index_type())
+                .collect();
+            let b0 = payload.first().copied().unwrap_or(0);
+            let b1 = payload.get(1).copied().unwrap_or(0);
+            let col = rizzdb_core::IndexColumn {
+                data_type: ordered_types[(b0 as usize) % ordered_types.len()],
+                nullable: (b1 & 1) != 0,
+                desc: (b1 & 2) != 0,
+            };
+            let cols = [col];
+            let raw = payload.get(2..).unwrap_or(&[]);
+            let key = Key::from_bytes(raw);
+            if let Some((tuple, row)) = key.decode_index(&cols) {
+                let re = Key::encode_index(&cols, &tuple, row).expect("decoded key must re-encode");
+                assert_eq!(re, key, "non-canonical decode_index for {col:?}");
+            }
+            let _ = key.decode_index_prefix(&cols);
+            let _ = key.index_sort_prefix(&cols);
+            let seed = raw.iter().fold(0u64, |acc, &b| {
+                acc.wrapping_mul(131).wrapping_add(u64::from(b))
+            });
+            let sample = col.data_type.sample_admitted_value_from_seed(seed);
+            let enc = Key::encode_index(&cols, std::slice::from_ref(&sample), RowId::new(seed))
+                .expect("sample admitted value must encode");
+            let (dec, row) = enc
+                .decode_index(&cols)
+                .expect("encoded ordered-index key must decode");
+            assert_eq!(row, RowId::new(seed));
+            assert!(
+                dec[0].identical_index_repr(&sample),
+                "lossless round-trip failed for {col:?}: got {:?}, want {:?}",
+                dec[0],
+                sample
+            );
         }
     }
 }

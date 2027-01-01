@@ -394,12 +394,80 @@ impl Interval {
         self.months == other.months && self.days == other.days && self.micros == other.micros
     }
 
+    /// Minimum linear span (`Interval::new(i32::MIN, i32::MIN, i64::MIN).span_micros()`).
+    pub const MIN_SPAN: i128 = Self::new(i32::MIN, i32::MIN, i64::MIN).span_micros();
+
+    /// Maximum linear span (`Interval::new(i32::MAX, i32::MAX, i64::MAX).span_micros()`).
+    pub const MAX_SPAN: i128 = Self::new(i32::MAX, i32::MAX, i64::MAX).span_micros();
+
     /// Linear comparison span in microseconds (`1 month = 30 days = 720 hours`), matching
     /// PostgreSQL's `interval_cmp_value`. Never overflows `i128`.
     #[inline]
     pub const fn span_micros(self) -> i128 {
         let total_days = (self.months as i64) * 30 + (self.days as i64);
         (self.micros as i128) + (total_days as i128) * (MICROS_PER_DAY as i128)
+    }
+
+    /// Reconstructs an [`Interval`] losslessly and canonically from its linear comparison `span`
+    /// and its `(months, days)` lossless trailer (`ADR-0127`).
+    ///
+    /// Returns `None` if the implied `micros = span - (months * 30 + days) * 86_400_000_000`
+    /// overflows `i64`. Every valid `Interval` round-trips with [`Self::exact_eq`], and every
+    /// `(span, months, days)` that decodes re-encodes to the identical `(span, months, days)`.
+    #[inline]
+    pub const fn from_span_and_months_days(span: i128, months: i32, days: i32) -> Option<Self> {
+        let total_days = (months as i64) * 30 + (days as i64);
+        let day_micros = (total_days as i128) * (MICROS_PER_DAY as i128);
+        let Some(rem) = span.checked_sub(day_micros) else {
+            return None;
+        };
+        if rem < (i64::MIN as i128) || rem > (i64::MAX as i128) {
+            return None;
+        }
+        Some(Self {
+            micros: rem as i64,
+            days,
+            months,
+        })
+    }
+
+    /// Decodes a bare linear `span` (without a `(months, days)` trailer, e.g. an index range
+    /// prefix bound for `EXPLAIN`) into a canonical [`Interval`] satisfying
+    /// `iv.span_micros() == span`.
+    ///
+    /// Total across `Self::MIN_SPAN..=Self::MAX_SPAN`; returns `None` outside that domain.
+    #[inline]
+    pub const fn from_span_micros_canonical(span: i128) -> Option<Self> {
+        if span < Self::MIN_SPAN || span > Self::MAX_SPAN {
+            return None;
+        }
+        const MICROS_PER_MONTH: i128 = 30 * (MICROS_PER_DAY as i128);
+        let raw_months = span / MICROS_PER_MONTH;
+        let months = if raw_months < (i32::MIN as i128) {
+            i32::MIN
+        } else if raw_months > (i32::MAX as i128) {
+            i32::MAX
+        } else {
+            raw_months as i32
+        };
+        let rem_after_months = span - (months as i128) * MICROS_PER_MONTH;
+        let raw_days = rem_after_months / (MICROS_PER_DAY as i128);
+        let days = if raw_days < (i32::MIN as i128) {
+            i32::MIN
+        } else if raw_days > (i32::MAX as i128) {
+            i32::MAX
+        } else {
+            raw_days as i32
+        };
+        let rem_micros = rem_after_months - (days as i128) * (MICROS_PER_DAY as i128);
+        if rem_micros < (i64::MIN as i128) || rem_micros > (i64::MAX as i128) {
+            return None;
+        }
+        Some(Self {
+            micros: rem_micros as i64,
+            days,
+            months,
+        })
     }
 
     /// Encodes `self` into 16 little-endian bytes (`micros | days | months`) for internal storage.

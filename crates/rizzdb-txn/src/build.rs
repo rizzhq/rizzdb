@@ -924,7 +924,10 @@ impl EngineInner {
                     self.work_batch(),
                 )?;
                 for (key, _) in &chunk.entries {
-                    let prefix = key.index_prefix();
+                    let (tuple, _) = job.ix.decode_checked(job.index, key)?;
+                    let prefix = key
+                        .index_sort_prefix(job.ix.cols())
+                        .expect("decoded index entry has valid sort prefix");
                     if prev.as_deref() == Some(prefix) {
                         job.phase = Phase::Start;
                         return Ok(Advance::Failed(Error::UniqueViolation {
@@ -932,7 +935,6 @@ impl EngineInner {
                             index: job.index,
                         }));
                     }
-                    let (tuple, _) = job.ix.decode_checked(job.index, key)?;
                     let null = tuple.iter().any(|v| matches!(v, rizzdb_core::Value::Null));
                     prev = (!null).then(|| prefix.into());
                 }

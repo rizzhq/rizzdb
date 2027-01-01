@@ -2270,3 +2270,303 @@ fn shredded_json_multi_get_and_bitmap_scan_parity() {
         drop(tx);
     }
 }
+
+/// End-to-end ordered and unique index tests for `INTERVAL` and `INTERVAL[]` (`ADR-0127`):
+/// verifies lossless Index-Only Scan / `MIN`/`MAX` (distinguishing `'1 mon'`, `'30 days'`, and
+/// `'720:00:00'`), composite `(iv, b)` ordering, `UNIQUE` rejection of `'30 days'` against
+/// `'1 mon'` (both live `INSERT` and `CREATE UNIQUE INDEX` backfill validation), self-update
+/// `'1 mon' -> '30 days'`, `EXPLAIN` prefix decoding, LSM `.run` flush/checkpoint, and `VERIFY`.
+#[test]
+fn interval_and_interval_array_ordered_indexes_preserve_exact_repr_and_unique_semantics() {
+    for storage in ["row", "column"] {
+        let engine = Engine::create(
+            Arc::new(SimVfs::new(90127)),
+            EngineConfig {
+                row_storage: rizzdb_txn::RowStorage::Lsm,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE durations (
+                    id BIGINT PRIMARY KEY,
+                    iv INTERVAL,
+                    b BIGINT NOT NULL,
+                    arr INTERVAL[]
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO durations VALUES
+                (1, INTERVAL '1 month', 10, ARRAY[INTERVAL '1 month', NULL, INTERVAL '30 days']),
+                (2, INTERVAL '30 days', 20, ARRAY[INTERVAL '30 days', INTERVAL '720 hours']),
+                (3, INTERVAL '720 hours', 30, ARRAY[INTERVAL '1 day']),
+                (4, INTERVAL '20 months', 40, ARRAY[INTERVAL '20 months']),
+                (5, NULL, 50, NULL)",
+        )
+        .unwrap();
+        // Add enough filler rows so the cost-based planner prefers `idx_iv_b` and `idx_arr`
+        // (Index-Only Scan) over a full table scan.
+        let mut fill_tx = engine.begin();
+        for i in 10..=210i64 {
+            let days = 100 + i;
+            execute_sql_in_txn(
+                &mut fill_tx,
+                &format!(
+                    "INSERT INTO durations VALUES ({i}, INTERVAL '{days} days', {i}, ARRAY[INTERVAL '{days} days'])"
+                ),
+            )
+            .unwrap();
+        }
+        fill_tx.commit().unwrap();
+
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_iv_b ON durations USING ORDERED (iv, b)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_iv_desc ON durations USING ORDERED (iv DESC)",
+        )
+        .unwrap();
+        execute_sql(
+            &engine,
+            "CREATE INDEX idx_arr ON durations USING ORDERED (arr)",
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "durations");
+        execute_sql(&engine, "ANALYZE durations").unwrap();
+
+        // Flush to LSM `.run` v4 files so `RunWriter::push_entry` suffix checks & on-disk reads
+        // are exercised alongside memtable reads.
+        engine.checkpoint_flushing().unwrap();
+
+        // Composite `(iv, b)` order + lossless Index-Only Scan decoding of `'1 mon'`, `'30 days'`,
+        // `'720:00:00'` and `EXPLAIN` prefix decoding.
+        let rtx = engine.begin_read_only();
+        let (rs, stats) = rizzdb_query::execute_sql_query_with_stats(
+            &rtx,
+            "SELECT iv, b FROM durations WHERE iv = INTERVAL '30 days' ORDER BY iv, b",
+        )
+        .unwrap();
+        assert!(
+            stats.plan.contains("idx_iv_b"),
+            "[{storage}] expected idx_iv_b plan, got: {}",
+            stats.plan
+        );
+        assert_eq!(
+            stats.rows_fetched, 3,
+            "[{storage}] expected OrderedIndex to fetch only the 3 colliding rows, plan: {}",
+            stats.plan
+        );
+        let rows = rs.to_rows();
+        assert_eq!(
+            rows.len(),
+            3,
+            "[{storage}] expected all 3 colliding intervals"
+        );
+        let want_ivs = [
+            (Value::interval(1, 0, 0), Value::Int64(10)),
+            (Value::interval(0, 30, 0), Value::Int64(20)),
+            (Value::interval(0, 0, 720 * 3_600_000_000), Value::Int64(30)),
+        ];
+        for (got, (want_iv, want_b)) in rows.iter().zip(&want_ivs) {
+            assert!(
+                got[0].identical_index_repr(want_iv),
+                "[{storage}] lossless interval mismatch: got {:?}, want {:?}",
+                got[0],
+                want_iv
+            );
+            assert_eq!(&got[1], want_b);
+        }
+
+        // Direct `Txn::index_entries` (no heap fetch) exercises `Key::decode_index` losslessly.
+        let durations_id = rtx.table("durations").unwrap();
+        let durations_def = rizzdb_query::Reader::table_def(&rtx, durations_id).unwrap();
+        let durations_indexes = rizzdb_query::Reader::indexes_of(&rtx, durations_id);
+        let idx_iv_b_def = durations_indexes
+            .iter()
+            .find(|def| def.name == "idx_iv_b")
+            .unwrap();
+        let idx_arr_def = durations_indexes
+            .iter()
+            .find(|def| def.name == "idx_arr")
+            .unwrap();
+        let iv_cols = [
+            rizzdb_core::IndexColumn::of(&durations_def, rizzdb_core::ColumnId::new(1)),
+            rizzdb_core::IndexColumn::of(&durations_def, rizzdb_core::ColumnId::new(2)),
+        ];
+        let iv_range =
+            rizzdb_core::KeyRange::index_prefix(&iv_cols, &[Value::interval(0, 30, 0)]).unwrap();
+        let decoded_iv_entries = rtx.index_entries(idx_iv_b_def.id, &iv_range, None).unwrap();
+        assert_eq!(decoded_iv_entries.len(), 3);
+        for ((tuple, _), (want_iv, want_b)) in decoded_iv_entries.iter().zip(&want_ivs) {
+            assert!(
+                tuple[0].identical_index_repr(want_iv),
+                "[{storage}] direct index_entries interval mismatch: got {:?}, want {:?}",
+                tuple[0],
+                want_iv
+            );
+            assert_eq!(&tuple[1], want_b);
+        }
+
+        // `MIN`/`MAX` extreme optimization over ordered `INTERVAL` index returns exact fields
+        // with 0 heap fetches via `index_extreme`.
+        let (max_rs, max_stats) =
+            rizzdb_query::execute_sql_query_with_stats(&rtx, "SELECT MAX(iv) FROM durations")
+                .unwrap();
+        assert_eq!(
+            max_stats.rows_fetched, 0,
+            "[{storage}] expected 0 heap fetches on MAX(iv), plan: {}",
+            max_stats.plan
+        );
+        assert!(max_rs.to_rows()[0][0].identical_index_repr(&Value::interval(20, 0, 0)));
+
+        // `INTERVAL[]` ordered scan + direct `index_entries` decode return exact element fields.
+        let (arr_rs, arr_stats) = rizzdb_query::execute_sql_query_with_stats(
+            &rtx,
+            "SELECT arr FROM durations WHERE arr = '{30 days, NULL, 1 month}'::interval[]",
+        )
+        .unwrap();
+        assert!(
+            arr_stats.plan.contains("idx_arr"),
+            "[{storage}] expected idx_arr plan, got: {}",
+            arr_stats.plan
+        );
+        assert_eq!(
+            arr_stats.rows_fetched, 1,
+            "[{storage}] expected OrderedIndex on INTERVAL[] to fetch only 1 matching row, plan: {}",
+            arr_stats.plan
+        );
+        let want_arr = Value::Array(
+            rizzdb_core::ArrayVal::from_1d(
+                rizzdb_core::ArrayElemType::Interval,
+                &[
+                    Value::interval(1, 0, 0),
+                    Value::Null,
+                    Value::interval(0, 30, 0),
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(arr_rs.row_count(), 1);
+        assert!(
+            arr_rs.to_rows()[0][0].identical_index_repr(&want_arr),
+            "[{storage}] lossless INTERVAL[] mismatch: got {:?}, want {:?}",
+            arr_rs.to_rows()[0][0],
+            want_arr
+        );
+        let arr_cols = [rizzdb_core::IndexColumn::of(
+            &durations_def,
+            rizzdb_core::ColumnId::new(3),
+        )];
+        let arr_range =
+            rizzdb_core::KeyRange::index_prefix(&arr_cols, std::slice::from_ref(&want_arr))
+                .unwrap();
+        let decoded_arr_entries = rtx.index_entries(idx_arr_def.id, &arr_range, None).unwrap();
+        assert_eq!(decoded_arr_entries.len(), 1);
+        assert!(
+            decoded_arr_entries[0].0[0].identical_index_repr(&want_arr),
+            "[{storage}] direct index_entries INTERVAL[] mismatch: got {:?}, want {:?}",
+            decoded_arr_entries[0].0[0],
+            want_arr
+        );
+        drop(rtx);
+
+        // `CREATE UNIQUE INDEX` on table with colliding `'1 mon'` & `'30 days'` must fail
+        // backfill validation (`UniqueViolation`).
+        let uniq_backfill = execute_sql(
+            &engine,
+            "CREATE UNIQUE INDEX idx_iv_uniq_fail ON durations USING ORDERED (iv)",
+        );
+        assert!(
+            matches!(
+                uniq_backfill,
+                Err(rizzdb_core::Error::UniqueViolation { .. })
+            ),
+            "[{storage}] expected UniqueViolation on backfill, got {uniq_backfill:?}"
+        );
+
+        // Dedicated unique table: test live `UNIQUE` enforcement, self-update `'1 mon' -> '30 days'`,
+        // delete + reinsert (tombstone stepping), and `VERIFY`.
+        execute_sql(
+            &engine,
+            &format!(
+                "CREATE TABLE u_durations (
+                    id BIGINT PRIMARY KEY,
+                    iv INTERVAL UNIQUE
+                ) WITH (storage = '{storage}')"
+            ),
+        )
+        .unwrap();
+        wait_ordered_indexes_ready(&engine, "u_durations");
+        execute_sql(
+            &engine,
+            "INSERT INTO u_durations VALUES (1, INTERVAL '1 month'), (2, NULL), (3, NULL)",
+        )
+        .unwrap();
+        engine.checkpoint_flushing().unwrap();
+
+        // Inserting colliding `'30 days'` must fail with `UniqueViolation` even after flush.
+        let dup = execute_sql(
+            &engine,
+            "INSERT INTO u_durations VALUES (4, INTERVAL '30 days')",
+        );
+        assert!(
+            matches!(dup, Err(rizzdb_core::Error::UniqueViolation { .. })),
+            "[{storage}] expected UniqueViolation on '30 days' vs '1 month', got {dup:?}"
+        );
+
+        // Self-update `'1 month' -> '30 days'` must succeed and update the index lossless trailer.
+        execute_sql(
+            &engine,
+            "UPDATE u_durations SET iv = INTERVAL '30 days' WHERE id = 1",
+        )
+        .unwrap();
+        engine.checkpoint_flushing().unwrap();
+        let SqlResult::Query(u_rs) = execute_sql(
+            &engine,
+            "SELECT iv FROM u_durations WHERE iv = INTERVAL '1 month'",
+        )
+        .unwrap() else {
+            panic!("expected query result");
+        };
+        assert_eq!(u_rs.row_count(), 1);
+        assert!(
+            u_rs.to_rows()[0][0].identical_index_repr(&Value::interval(0, 30, 0)),
+            "[{storage}] expected updated '30 days' after self-update, got {:?}",
+            u_rs.to_rows()[0][0]
+        );
+
+        // Deleting row 1 leaves a tombstone; inserting `'720 hours'` and then colliding `'1 month'`
+        // exercises stepping past tombstones during unique range-seek probe.
+        execute_sql(&engine, "DELETE FROM u_durations WHERE id = 1").unwrap();
+        execute_sql(
+            &engine,
+            "INSERT INTO u_durations VALUES (5, INTERVAL '720 hours')",
+        )
+        .unwrap();
+        let dup2 = execute_sql(
+            &engine,
+            "INSERT INTO u_durations VALUES (6, INTERVAL '1 month')",
+        );
+        assert!(
+            matches!(dup2, Err(rizzdb_core::Error::UniqueViolation { .. })),
+            "[{storage}] expected UniqueViolation after tombstone, got {dup2:?}"
+        );
+
+        // Full cross-structure `VERIFY` must report zero findings on both tables.
+        let report = engine.verify(rizzdb_txn::VerifyOptions::default()).unwrap();
+        assert!(
+            report.findings.is_empty(),
+            "[{storage}] verify reported findings: {:?}",
+            report.findings
+        );
+    }
+}

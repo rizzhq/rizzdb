@@ -115,6 +115,17 @@ impl IndexColumn {
             desc,
         }
     }
+
+    /// Whether entries of an index containing this column carry a post-tuple, pre-`RowId`
+    /// lossless `(months, days)` trailer (`INTERVAL` and `INTERVAL[]`; `ADR-0127`).
+    #[inline]
+    #[must_use]
+    pub const fn has_lossless_trailer(self) -> bool {
+        matches!(
+            self.data_type,
+            DataType::Interval | DataType::Array(crate::types::ArrayElemType::Interval)
+        )
+    }
 }
 
 /// An encoded key: the memcomparable encoding of one value per key column (ADR-0025).
@@ -314,8 +325,9 @@ impl Key {
         total
     }
 
-    /// Checks that the encoded ordered-index entry for `(cols, tuple)` (including the 8-byte
-    /// `RowId` suffix) does not exceed [`MAX_ENCODED_KEY_BYTES`], without allocating.
+    /// Checks that the encoded ordered-index entry for `(cols, tuple)` (including any post-tuple
+    /// lossless trailer and the 8-byte `RowId` suffix) does not exceed [`MAX_ENCODED_KEY_BYTES`],
+    /// without allocating.
     pub fn check_index_entry_len(cols: &[IndexColumn], tuple: &[Value]) -> Result<()> {
         let mut total = ROW_SUFFIX;
         for (c, v) in cols.iter().zip(tuple) {
@@ -327,8 +339,17 @@ impl Key {
                 total = total.saturating_add(1);
             }
             total = total.saturating_add(encoded_component_len(c.data_type, v));
+            total = total.saturating_add(lossless_trailer_len(c.data_type, v));
         }
         check_encoded_key_len(total)
+    }
+
+    /// Whether entries over `cols` append a post-tuple, pre-`RowId` lossless trailer
+    /// (`INTERVAL` or `INTERVAL[]`; `ADR-0127`).
+    #[inline]
+    #[must_use]
+    pub fn cols_have_lossless_trailer(cols: &[IndexColumn]) -> bool {
+        cols.iter().any(|c| c.has_lossless_trailer())
     }
 
     /// The key's values, one per key column of `def`; `None` if `def` has no primary key or the
@@ -341,7 +362,9 @@ impl Key {
     }
 
     /// The ordered-index entry of `tuple` (one value per entry of `cols`) for row `row`:
-    /// the tuple's encoding, then `row.sequence` big-endian (ADR-0029 decision 2).
+    /// the sort-key tuple's encoding, an optional lossless `(months, days)` trailer when
+    /// [`Self::cols_have_lossless_trailer`] is true, then `row.sequence` big-endian
+    /// (ADR-0029 decision 2, `ADR-0127`).
     ///
     /// # Errors
     ///
@@ -357,6 +380,9 @@ impl Key {
         }
         let mut out = KeyBuf::new();
         push_index_tuple(&mut out, cols, tuple)?;
+        if Self::cols_have_lossless_trailer(cols) {
+            push_index_lossless_trailer(&mut out, cols, tuple);
+        }
         out.extend_from_slice(&row.sequence.to_be_bytes());
         Ok(out.into_key())
     }
@@ -377,6 +403,9 @@ impl Key {
         }
         let mut out = KeyBuf::new();
         push_index_tuple(&mut out, cols, tuple)?;
+        if Self::cols_have_lossless_trailer(cols) {
+            push_index_lossless_trailer(&mut out, cols, tuple);
+        }
         out.extend_from_slice(&row.sequence.to_be_bytes());
         match &out.heap {
             Some(h) => dst.extend_from_slice(h),
@@ -463,12 +492,44 @@ impl Key {
     /// The tuple and the row of an ordered-index entry of `cols`; `None` unless the bytes are
     /// exactly one entry (corruption reporting). Total: never panics.
     pub fn decode_index(&self, cols: &[IndexColumn]) -> Option<(Vec<Value>, RowId)> {
+        if !Self::cols_have_lossless_trailer(cols) {
+            let mut rest: &[u8] = self.bytes();
+            let mut out = Vec::with_capacity(cols.len());
+            for c in cols {
+                let (v, tail) = decode_index_component(rest, *c)?;
+                out.push(v);
+                rest = tail;
+            }
+            let suffix: [u8; ROW_SUFFIX] = rest.try_into().ok()?;
+            return Some((out, RowId::new(u64::from_be_bytes(suffix))));
+        }
+
         let mut rest: &[u8] = self.bytes();
-        let mut out = Vec::with_capacity(cols.len());
+        let mut slots = Vec::with_capacity(cols.len());
         for c in cols {
-            let (v, tail) = decode_index_component(rest, *c)?;
-            out.push(v);
+            let (slot, tail) = decode_index_sort_slot(rest, *c)?;
+            slots.push(slot);
             rest = tail;
+        }
+        let mut out = Vec::with_capacity(cols.len());
+        for slot in slots {
+            let v = match slot {
+                DecodedSortSlot::Ready(v) => v,
+                DecodedSortSlot::IntervalSpan(span) => {
+                    let (m_bytes, tail) = rest.split_first_chunk::<4>()?;
+                    let (d_bytes, tail) = tail.split_first_chunk::<4>()?;
+                    rest = tail;
+                    let months = i32::from_be_bytes(*m_bytes);
+                    let days = i32::from_be_bytes(*d_bytes);
+                    let iv = crate::types::Interval::from_span_and_months_days(span, months, days)?;
+                    Value::Interval(iv)
+                }
+                DecodedSortSlot::IntervalArray(parts) => {
+                    let arr = parts.finish_with_trailer(&mut rest)?;
+                    Value::Array(arr)
+                }
+            };
+            out.push(v);
         }
         let suffix: [u8; ROW_SUFFIX] = rest.try_into().ok()?;
         Some((out, RowId::new(u64::from_be_bytes(suffix))))
@@ -490,12 +551,34 @@ impl Key {
         rest.is_empty().then_some(out)
     }
 
-    /// The bytes of an ordered-index entry without its `RowId` suffix (the tuple's encoding;
-    /// the Bloom filter key and the uniqueness prefix, ADR-0029 decision 3). The whole key if it
-    /// is shorter than the suffix.
+    /// The bytes of an ordered-index entry without its `RowId` suffix (the Bloom filter key,
+    /// ADR-0029 decision 3). The whole key if it is shorter than the suffix.
+    ///
+    /// For indexes with a lossless trailer ([`Self::cols_have_lossless_trailer`]), this slice
+    /// includes the trailer; callers comparing logical sort-key equality (such as uniqueness
+    /// validation) must use [`Self::index_sort_prefix`].
     pub fn index_prefix(&self) -> &[u8] {
         let b = self.bytes();
         &b[..b.len().saturating_sub(ROW_SUFFIX)]
+    }
+
+    /// The sort-key tuple prefix of an ordered-index entry of `cols` (excluding any post-tuple
+    /// lossless trailer and the trailing 8-byte `RowId` suffix; `ADR-0127`).
+    ///
+    /// O(1) when `!Self::cols_have_lossless_trailer(cols)`. Returns `None` if the bytes do not
+    /// begin with a valid sort-key tuple for `cols` followed by at least `ROW_SUFFIX` bytes.
+    pub fn index_sort_prefix(&self, cols: &[IndexColumn]) -> Option<&[u8]> {
+        let b = self.bytes();
+        if !Self::cols_have_lossless_trailer(cols) {
+            return b.len().checked_sub(ROW_SUFFIX).map(|n| &b[..n]);
+        }
+        let mut rest = b;
+        for c in cols {
+            let (_, tail) = decode_index_sort_slot(rest, *c)?;
+            rest = tail;
+        }
+        let sort_len = b.len() - rest.len();
+        (rest.len() >= ROW_SUFFIX).then_some(&b[..sort_len])
     }
 
     /// For messages: [`Key::display_typed`] with `def`'s key types.
@@ -657,6 +740,40 @@ fn encoded_component_len(t: DataType, v: &Value) -> usize {
             tmp.len()
         }
         Physical::Null | Physical::Json(_) | Physical::Bytes(_) => 0,
+    }
+}
+
+/// Exact byte length of the post-tuple lossless trailer contributed by one non-NULL ordered-index
+/// component (`8` bytes for `Interval`, `8 * non_null_elems` for `Interval[]`, `0` otherwise;
+/// `ADR-0127`).
+#[inline]
+fn lossless_trailer_len(t: DataType, v: &Value) -> usize {
+    match v.physical_for(t) {
+        Physical::Interval(_) => 8,
+        Physical::Array(arr) => crate::array_val::array_interval_trailer_len(arr),
+        _ => 0,
+    }
+}
+
+/// Appends the unflipped post-tuple lossless `(months: i32 BE, days: i32 BE)` trailer for every
+/// non-NULL `Interval` or `Interval[]` element in `tuple` (`ADR-0127`).
+fn push_index_lossless_trailer(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) {
+    for (c, v) in cols.iter().zip(tuple) {
+        if !c.has_lossless_trailer() || matches!(v, Value::Null) {
+            continue;
+        }
+        match v.physical_for(c.data_type) {
+            Physical::Interval(iv) => {
+                out.extend_from_slice(&iv.months().to_be_bytes());
+                out.extend_from_slice(&iv.days().to_be_bytes());
+            }
+            Physical::Array(arr) => {
+                crate::array_val::push_array_interval_trailer(arr, |chunk| {
+                    out.extend_from_slice(chunk);
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -837,7 +954,48 @@ pub(crate) fn unfloat_bits(enc: u64) -> Option<crate::value::F64> {
     (f.get().to_bits() == bits).then_some(f)
 }
 
+/// Partially decoded sort-key slot before applying the post-tuple lossless trailer.
+enum DecodedSortSlot {
+    Ready(Value),
+    IntervalSpan(i128),
+    IntervalArray(crate::array_val::IntervalArraySortParts),
+}
+
+/// Decodes the sort-key portion of one ordered-index column `c` from the front of `bytes`.
+///
+/// For `INTERVAL` and `INTERVAL[]`, preserves the raw comparison `span`s so [`Key::decode_index`]
+/// can apply the post-tuple `(months, days)` lossless trailer (`ADR-0127`).
+fn decode_index_sort_slot(bytes: &[u8], c: IndexColumn) -> Option<(DecodedSortSlot, &[u8])> {
+    let flip = if c.desc { 0xFF } else { 0x00 };
+    let bytes = if c.nullable {
+        let (&first, rest) = bytes.split_first()?;
+        match first ^ flip {
+            NULL_MARK => return Some((DecodedSortSlot::Ready(Value::Null), rest)),
+            PRESENT => rest,
+            _ => return None,
+        }
+    } else {
+        bytes
+    };
+    if c.data_type == DataType::Interval {
+        let (head, rest) = bytes.split_first_chunk::<16>()?;
+        let mask = if c.desc { u128::MAX } else { 0 };
+        let raw = (u128::from_be_bytes(*head) ^ mask) ^ SIGN128;
+        let span = i128::from_ne_bytes(raw.to_ne_bytes());
+        return Some((DecodedSortSlot::IntervalSpan(span), rest));
+    }
+    if c.data_type == DataType::Array(crate::types::ArrayElemType::Interval) {
+        let (parts, rest) = crate::array_val::decode_interval_array_sort_xor(bytes, flip)?;
+        return Some((DecodedSortSlot::IntervalArray(parts), rest));
+    }
+    let (v, rest) = decode_non_null_index_component(bytes, c, flip)?;
+    Some((DecodedSortSlot::Ready(v), rest))
+}
+
 /// Decodes one component of ordered-index column `c` from the front of `bytes`.
+///
+/// For `INTERVAL` and `INTERVAL[]` prefixes without a lossless trailer, reconstructs canonical
+/// intervals preserving `span_micros` (`ADR-0127`).
 fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])> {
     let flip = if c.desc { 0xFF } else { 0x00 };
     let bytes = if c.nullable {
@@ -850,6 +1008,14 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
     } else {
         bytes
     };
+    decode_non_null_index_component(bytes, c, flip)
+}
+
+fn decode_non_null_index_component(
+    bytes: &[u8],
+    c: IndexColumn,
+    flip: u8,
+) -> Option<(Value, &[u8])> {
     if c.data_type.physical() == PhysicalType::F32 {
         let (head, rest) = bytes.split_first_chunk::<4>()?;
         let raw_enc = u32::from_be_bytes(*head);
@@ -863,6 +1029,14 @@ fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])
         let enc = if c.desc { !raw_enc } else { raw_enc };
         let f = unfloat_bits(enc)?;
         return Some((Value::from_physical(c.data_type, Physical::F64(f)), rest));
+    }
+    if c.data_type == DataType::Interval {
+        let (head, rest) = bytes.split_first_chunk::<16>()?;
+        let mask = if c.desc { u128::MAX } else { 0 };
+        let raw = (u128::from_be_bytes(*head) ^ mask) ^ SIGN128;
+        let span = i128::from_ne_bytes(raw.to_ne_bytes());
+        let iv = crate::types::Interval::from_span_micros_canonical(span)?;
+        return Some((Value::Interval(iv), rest));
     }
     if let DataType::Array(elem) = c.data_type {
         let (arr, rest) = crate::array_val::decode_array_key_xor(bytes, elem, flip)?;
@@ -961,26 +1135,18 @@ pub(crate) mod tests {
     use super::*;
     use crate::types::{Date, TimestampMicros};
 
-    /// The key types, two decimal scales among them.
+    /// Every primary-key [`DataType`] from the exhaustive [`DataType::all_sample_data_types`]
+    /// registry (zero manual type lists).
     pub(crate) fn key_type() -> impl Strategy<Value = DataType> {
-        prop_oneof![
-            Just(DataType::Int16),
-            Just(DataType::Int32),
-            Just(DataType::Int64),
-            Just(DataType::Bool),
-            Just(DataType::Text),
-            Just(DataType::decimal(12, 2).unwrap()),
-            Just(DataType::decimal(18, 0).unwrap()),
-            Just(DataType::decimal(25, 5).unwrap()),
-            Just(DataType::decimal(38, 10).unwrap()),
-            Just(DataType::Date),
-            Just(DataType::Timestamp),
-        ]
+        let key_types: Vec<DataType> = DataType::all_sample_data_types()
+            .into_iter()
+            .filter(|dt| dt.is_key_type())
+            .collect();
+        proptest::sample::select(key_types)
     }
 
-    /// A value of key type `t`: boundaries, small values (so tuples share prefixes), negative
-    /// decimals and dates, and text with embedded NULs, `0xFF`-like code points, shared
-    /// prefixes and the empty string.
+    /// A value admitted by `t` (exhaustive over all [`DataType`] variants, zero `_ =>` fallback):
+    /// boundaries, colliding `Interval` spans, embedded NULs, and arbitrary seeded samples.
     pub(crate) fn key_value(t: DataType) -> BoxedStrategy<Value> {
         match t {
             DataType::Int16 => prop_oneof![Just(i16::MIN), Just(i16::MAX), -2i16..=2, any::<i16>()]
@@ -992,6 +1158,36 @@ pub(crate) mod tests {
             DataType::Int64 => prop_oneof![Just(i64::MIN), Just(i64::MAX), -2i64..=2, any::<i64>()]
                 .prop_map(Value::Int64)
                 .boxed(),
+            DataType::Float32 => prop_oneof![
+                Just(0.0f32),
+                Just(-0.0),
+                Just(f32::INFINITY),
+                Just(f32::NEG_INFINITY),
+                Just(f32::NAN),
+                Just(f32::MIN_POSITIVE / 2.0),
+                Just(-f32::MIN_POSITIVE / 2.0),
+                Just(f32::MAX),
+                Just(f32::MIN),
+                (-3i16..=3).prop_map(f32::from),
+                any::<f32>(),
+            ]
+            .prop_map(Value::float32)
+            .boxed(),
+            DataType::Float64 => prop_oneof![
+                Just(0.0f64),
+                Just(-0.0),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(f64::NAN),
+                Just(f64::MIN_POSITIVE / 2.0),
+                Just(-f64::MIN_POSITIVE / 2.0),
+                Just(f64::MAX),
+                Just(f64::MIN),
+                (-3i32..=3).prop_map(f64::from),
+                any::<f64>(),
+            ]
+            .prop_map(Value::float)
+            .boxed(),
             DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
             DataType::Decimal { precision, scale } => {
                 let max = 10i128.pow(u32::from(precision)) - 1;
@@ -1015,7 +1211,41 @@ pub(crate) mod tests {
             ]
             .prop_map(|us| Value::timestamp_micros(us).unwrap())
             .boxed(),
-            _ => prop_oneof![
+            DataType::Timestamptz => prop_oneof![
+                Just(TimestampMicros::MIN.micros()),
+                Just(TimestampMicros::MAX.micros()),
+                -2i64..=2,
+                TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros()
+            ]
+            .prop_map(|us| Value::timestamptz_micros(us).unwrap())
+            .boxed(),
+            DataType::Time => prop_oneof![
+                Just(crate::types::TimeMicros::MIN.micros()),
+                Just(crate::types::TimeMicros::MAX.micros()),
+                0i64..=2,
+                crate::types::TimeMicros::MIN.micros()..=crate::types::TimeMicros::MAX.micros()
+            ]
+            .prop_map(|us| Value::time_micros(us).unwrap())
+            .boxed(),
+            DataType::Interval => prop_oneof![
+                Just(Value::interval(0, 0, 0)),
+                Just(Value::interval(1, 0, 0)),
+                Just(Value::interval(0, 30, 0)),
+                Just(Value::interval(0, 0, 720 * 3_600_000_000)),
+                Just(Value::interval(1, -30, 0)),
+                Just(Value::interval(i32::MIN, i32::MIN, i64::MIN)),
+                Just(Value::interval(i32::MAX, i32::MAX, i64::MAX)),
+                (any::<i32>(), any::<i32>(), any::<i64>())
+                    .prop_map(|(m, d, u)| Value::interval(m, d, u)),
+            ]
+            .boxed(),
+            DataType::Uuid => any::<[u8; 16]>().prop_map(Value::Uuid).boxed(),
+            DataType::Enum(id) => {
+                prop_oneof![Just(i64::MIN), Just(i64::MAX), -2i64..=2, any::<i64>()]
+                    .prop_map(move |ord| Value::enum_val(id, ord))
+                    .boxed()
+            }
+            DataType::Text => prop_oneof![
                 Just(String::new()),
                 "[a\u{0}]{0,4}",
                 "[ab\u{0}\u{1}\u{ff}\u{7ff}\u{ffff}\u{10ffff}]{0,5}",
@@ -1023,6 +1253,9 @@ pub(crate) mod tests {
             ]
             .prop_map(|s| Value::text(&s))
             .boxed(),
+            DataType::Bytes | DataType::Json | DataType::Array(_) => any::<u64>()
+                .prop_map(move |seed| t.sample_admitted_value_from_seed(seed))
+                .boxed(),
         }
     }
 
@@ -1309,10 +1542,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// An ordered-index column: a key type or `Float64`, nullable or not, ASC or DESC.
+    /// Every ordered-index [`DataType`] from [`DataType::all_sample_data_types`], nullable or not,
+    /// ASC or DESC (zero manual type lists).
     pub(crate) fn index_column() -> impl Strategy<Value = IndexColumn> {
+        let index_types: Vec<DataType> = DataType::all_sample_data_types()
+            .into_iter()
+            .filter(|dt| dt.is_ordered_index_type())
+            .collect();
         (
-            prop_oneof![key_type(), Just(DataType::Float64)],
+            proptest::sample::select(index_types),
             any::<bool>(),
             any::<bool>(),
         )
@@ -1323,28 +1561,9 @@ pub(crate) mod tests {
             })
     }
 
-    /// A value of index column `c`: its type's values (floats with ±0, ±∞, NaN, subnormals and
-    /// near-equal values), and NULL for a nullable column.
+    /// A value of index column `c`: its type's values, and NULL for a nullable column.
     pub(crate) fn index_value(c: IndexColumn) -> BoxedStrategy<Value> {
-        let v = if c.data_type == DataType::Float64 {
-            prop_oneof![
-                Just(0.0f64),
-                Just(-0.0),
-                Just(f64::INFINITY),
-                Just(f64::NEG_INFINITY),
-                Just(f64::NAN),
-                Just(f64::MIN_POSITIVE / 2.0),
-                Just(-f64::MIN_POSITIVE / 2.0),
-                Just(f64::MAX),
-                Just(f64::MIN),
-                (-3i32..=3).prop_map(f64::from),
-                any::<f64>(),
-            ]
-            .prop_map(Value::float)
-            .boxed()
-        } else {
-            key_value(c.data_type)
-        };
+        let v = key_value(c.data_type);
         if c.nullable {
             prop_oneof![1 => Just(Value::Null), 3 => v].boxed()
         } else {
@@ -1365,51 +1584,206 @@ pub(crate) mod tests {
         #![proptest_config(ProptestConfig { cases: 1024, ..rizzdb_seed::proptest_config() })]
 
         /// Entry byte order equals the per-column ASC/DESC order of `(tuple, RowId)` under
-        /// `Value`'s order; a tuple prefix's encoding is a byte prefix of the entry; the entry
-        /// round-trips; the entry's prefix is the tuple's encoding.
+        /// `Value`'s order (with lossless trailer tie-breaking only among sort-equal `Interval`
+        /// tuples); a tuple prefix's encoding is a byte prefix of the entry; the entry round-trips
+        /// with exact representation (`Value::identical_index_repr`); `index_sort_prefix` equals
+        /// the full sort-key tuple encoding.
         #[test]
         fn index_entry_order_prefix_and_round_trip((cols, a, b, sa, sb) in index_pair()) {
             let ea = Key::encode_index(&cols, &a, RowId::new(sa)).unwrap();
             let eb = Key::encode_index(&cols, &b, RowId::new(sb)).unwrap();
-            let mut expected = Ordering::Equal;
+            let mut tuple_ord = Ordering::Equal;
             for ((c, va), vb) in cols.iter().zip(&a).zip(&b) {
                 let o = if c.desc { va.cmp(vb).reverse() } else { va.cmp(vb) };
                 if o != Ordering::Equal {
-                    expected = o;
+                    tuple_ord = o;
                     break;
                 }
             }
-            let expected = expected.then_with(|| sa.cmp(&sb));
-            prop_assert_eq!(
-                ea.cmp(&eb),
-                expected,
-                "cols={:?}: {:?} {} vs {:?} {}", cols, a, sa, b, sb
-            );
-            prop_assert_eq!(ea.decode_index(&cols), Some((a.clone(), RowId::new(sa))));
+            if tuple_ord != Ordering::Equal
+                || !Key::cols_have_lossless_trailer(&cols)
+                || a.iter().zip(&b).all(|(x, y)| x.identical_index_repr(y))
+            {
+                let expected = tuple_ord.then_with(|| sa.cmp(&sb));
+                prop_assert_eq!(
+                    ea.cmp(&eb),
+                    expected,
+                    "cols={:?}: {:?} {} vs {:?} {}", cols, a, sa, b, sb
+                );
+            }
+            let (decoded, decoded_row) = ea.decode_index(&cols).expect("entry must decode");
+            prop_assert_eq!(decoded_row, RowId::new(sa));
+            prop_assert_eq!(decoded.len(), a.len());
+            for (got, want) in decoded.iter().zip(&a) {
+                prop_assert!(
+                    got.identical_index_repr(want),
+                    "exact representation mismatch for cols={:?}: got {:?} vs want {:?}",
+                    cols, got, want
+                );
+            }
             let whole = Key::encode_index_prefix(&cols, &a).unwrap();
-            prop_assert_eq!(ea.index_prefix(), whole.as_bytes());
+            prop_assert_eq!(ea.index_sort_prefix(&cols), Some(whole.as_bytes()));
+            if !Key::cols_have_lossless_trailer(&cols) {
+                prop_assert_eq!(ea.index_prefix(), whole.as_bytes());
+            }
+            // Trailing 8 bytes are always `RowId.sequence` (`.run` v4 invariant).
+            prop_assert_eq!(
+                &ea.as_bytes()[ea.as_bytes().len() - ROW_SUFFIX..],
+                &sa.to_be_bytes()
+            );
             for k in 0..=a.len() {
                 let p = Key::encode_index_prefix(&cols, &a[..k]).unwrap();
                 prop_assert!(ea.as_bytes().starts_with(p.as_bytes()), "prefix {}", k);
+                let dec_p = p.decode_index_prefix(&cols).expect("prefix must decode");
+                prop_assert_eq!(dec_p.len(), k);
+                for (got, want) in dec_p.iter().zip(&a[..k]) {
+                    prop_assert_eq!(got, want, "prefix decode order/value mismatch");
+                }
             }
         }
 
         /// Decoding arbitrary bytes as an entry never panics, and whatever decodes re-encodes
-        /// to the same bytes (canonical: one NaN, no `-0.0`, markers 0 or 1 / 0xFF or 0xFE).
+        /// to the same bytes (canonical: one NaN, no `-0.0`, markers 0 or 1 / 0xFF or 0xFE,
+        /// canonical `Interval` trailer reconstruction, canonical `Decimal[]` digits).
         #[test]
         fn decoding_arbitrary_index_bytes(
             cols in prop::collection::vec(index_column(), 1..=3),
             bytes in prop::collection::vec(
                 prop_oneof![Just(0u8), Just(0xFF), Just(0xFE), Just(1), Just(0x80), Just(0x7F), any::<u8>()],
-                0..48,
+                0..64,
             ),
         ) {
             let key = Key::from_bytes(&bytes);
             if let Some((tuple, row)) = key.decode_index(&cols) {
                 prop_assert_eq!(&Key::encode_index(&cols, &tuple, row).unwrap(), &key);
             }
+            let _ = key.decode_index_prefix(&cols);
+            let _ = key.index_sort_prefix(&cols);
             let _ = key.index_prefix();
         }
+    }
+
+    /// Every ordered-index `DataType` in the exhaustive registry round-trips with exact
+    /// representation (`identical_index_repr`) for both `ASC`/`DESC` and nullable/non-null, and
+    /// colliding `INTERVAL` / `INTERVAL[]` values preserve composite sort order and exact fields.
+    #[test]
+    fn exhaustive_ordered_index_types_and_lossless_interval_trailer() {
+        for dt in DataType::all_sample_data_types() {
+            if !dt.is_ordered_index_type() {
+                continue;
+            }
+            for nullable in [false, true] {
+                for desc in [false, true] {
+                    let cols = [IndexColumn {
+                        data_type: dt,
+                        nullable,
+                        desc,
+                    }];
+                    for seed in 0..16u64 {
+                        let v = dt.sample_admitted_value_from_seed(seed);
+                        let row = RowId::new(seed + 1);
+                        let key = Key::encode_index(&cols, core::slice::from_ref(&v), row).unwrap();
+                        let (dec, dec_row) = key.decode_index(&cols).unwrap_or_else(|| {
+                            panic!("decode_index failed for {dt:?} seed={seed}")
+                        });
+                        assert_eq!(dec_row, row);
+                        assert!(
+                            dec[0].identical_index_repr(&v),
+                            "lossless round-trip failed for {dt:?} seed={seed}: got {:?}, want {:?}",
+                            dec[0],
+                            v
+                        );
+                        let prefix =
+                            Key::encode_index_prefix(&cols, core::slice::from_ref(&v)).unwrap();
+                        assert_eq!(key.index_sort_prefix(&cols), Some(prefix.as_bytes()));
+                        let dec_p = prefix
+                            .decode_index_prefix(&cols)
+                            .unwrap_or_else(|| panic!("decode_index_prefix failed for {dt:?}"));
+                        assert_eq!(dec_p[0], v);
+                    }
+                }
+            }
+        }
+
+        // Composite `(INTERVAL, INT64)` must sort strictly by `(span_micros, b)` even for
+        // colliding `'1 mon'`, `'30 days'`, and `'720:00:00'`, while preserving exact fields.
+        let one_mon = Value::interval(1, 0, 0);
+        let thirty_days = Value::interval(0, 30, 0);
+        let hours_720 = Value::interval(0, 0, 720 * 3_600_000_000);
+        for desc in [false, true] {
+            let cols = [
+                IndexColumn {
+                    data_type: DataType::Interval,
+                    nullable: true,
+                    desc,
+                },
+                IndexColumn {
+                    data_type: DataType::Int64,
+                    nullable: false,
+                    desc: false,
+                },
+            ];
+            let k1 = Key::encode_index(&cols, &[one_mon.clone(), Value::Int64(1)], RowId::new(10))
+                .unwrap();
+            let k2 = Key::encode_index(
+                &cols,
+                &[thirty_days.clone(), Value::Int64(2)],
+                RowId::new(5),
+            )
+            .unwrap();
+            let k3 = Key::encode_index(&cols, &[hours_720.clone(), Value::Int64(3)], RowId::new(1))
+                .unwrap();
+            assert!(
+                k1 < k2 && k2 < k3,
+                "composite (iv, b) order broken (desc={desc})"
+            );
+            assert!(k1.decode_index(&cols).unwrap().0[0].identical_index_repr(&one_mon));
+            assert!(k2.decode_index(&cols).unwrap().0[0].identical_index_repr(&thirty_days));
+            assert!(k3.decode_index(&cols).unwrap().0[0].identical_index_repr(&hours_720));
+            // All three share the exact same single-column sort prefix!
+            let p1 = Key::encode_index_prefix(&cols[..1], core::slice::from_ref(&one_mon)).unwrap();
+            let p2 =
+                Key::encode_index_prefix(&cols[..1], core::slice::from_ref(&thirty_days)).unwrap();
+            let p3 =
+                Key::encode_index_prefix(&cols[..1], core::slice::from_ref(&hours_720)).unwrap();
+            assert_eq!(p1, p2);
+            assert_eq!(p2, p3);
+            assert!(k1.as_bytes().starts_with(p1.as_bytes()));
+            assert!(k2.as_bytes().starts_with(p1.as_bytes()));
+            assert!(k3.as_bytes().starts_with(p1.as_bytes()));
+        }
+
+        // `INTERVAL[]` with NULL elements and colliding intervals preserves exact elements.
+        let arr_col = [IndexColumn {
+            data_type: DataType::Array(crate::types::ArrayElemType::Interval),
+            nullable: true,
+            desc: true,
+        }];
+        let arr = Value::Array(
+            crate::ArrayVal::from_1d(
+                crate::types::ArrayElemType::Interval,
+                &[
+                    one_mon.clone(),
+                    Value::Null,
+                    thirty_days.clone(),
+                    hours_720.clone(),
+                ],
+            )
+            .unwrap(),
+        );
+        let k_arr =
+            Key::encode_index(&arr_col, core::slice::from_ref(&arr), RowId::new(77)).unwrap();
+        let (dec_arr, dec_row) = k_arr.decode_index(&arr_col).unwrap();
+        assert_eq!(dec_row, RowId::new(77));
+        assert!(dec_arr[0].identical_index_repr(&arr));
+        assert_eq!(
+            k_arr.index_sort_prefix(&arr_col),
+            Some(
+                Key::encode_index_prefix(&arr_col, core::slice::from_ref(&arr))
+                    .unwrap()
+                    .as_bytes()
+            )
+        );
     }
 
     /// The index encoding's errors and fixed bytes.

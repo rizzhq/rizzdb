@@ -634,8 +634,10 @@ impl<'a> WalReader<'a> {
     }
 
     fn scan_covered_segment_for_chunks(&mut self, name: &str) -> Result<()> {
-        let Ok(file) = self.vfs.open_read(name) else {
-            return Ok(());
+        let file = match self.vfs.open_read(name) {
+            Ok(file) => file,
+            Err(_) if self.vfs.exists(name).is_ok_and(|exists| !exists) => return Ok(()),
+            Err(e) => return Err(e),
         };
         let mut win = OwnedSegmentWindow::open(file, self.window_size)?;
         let head = win.with(|w| Ok(w.slice_at(0, HEADER_LEN)?.to_vec()))?;

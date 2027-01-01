@@ -717,6 +717,17 @@ impl WalFrame {
             WalFrame::TxnChunk(_) | WalFrame::TxnAbort(_) => None,
         }
     }
+
+    /// Last commit timestamp carried by this frame (`commit.commit_ts` for [`WalFrame::Pair`],
+    /// `None` for non-timestamped chunk/abort frames).
+    pub fn last_ts(&self) -> Option<Timestamp> {
+        match self {
+            WalFrame::Single(r) => Some(r.commit_ts()),
+            WalFrame::Pair(_, commit) => Some(commit.commit_ts),
+            WalFrame::TxnCommit(tc) => Some(tc.commit_ts),
+            WalFrame::TxnChunk(_) | WalFrame::TxnAbort(_) => None,
+        }
+    }
 }
 
 /// Encodes a `(CatalogRecord, CommitRecord)` pair into a single atomic WAL frame payload

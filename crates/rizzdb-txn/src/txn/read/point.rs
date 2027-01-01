@@ -250,10 +250,7 @@ impl<'e> Txn<'e> {
                     .index_complete_since(ix.id)
                     .is_some_and(|since| self.snapshot.read_ts >= since);
             if complete_for_snapshot {
-                match authority
-                    .reader
-                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)
-                {
+                match self.probe_committed_unique_index(&*authority.reader, ix, &prefix) {
                     Ok(probed) => {
                         return Ok(match probed {
                             Some(owner)
@@ -277,6 +274,63 @@ impl<'e> Txn<'e> {
             // so snapshot isolation stays exact without materializing the full table or blobs.
             self.find_unique_index_holder_by_scan(t, def, ix, &prefix)
         })
+    }
+
+    /// Probes a completed committed unique ordered index for `prefix` at `self.snapshot.read_ts`.
+    ///
+    /// Indexes without a lossless trailer use the O(1) Bloom-filtered `TableReader::index_probe`
+    /// path (`entry == prefix || row_id`). Indexes with a post-tuple lossless trailer
+    /// (`INTERVAL`, `INTERVAL[]`; `ADR-0127`) use a bounded forward range seek over
+    /// `[prefix, prefix.succ())`, stepping past any tombstones so colliding interval
+    /// representations (`'1 mon'` vs `'30 days'`) are detected identically to PostgreSQL.
+    pub(crate) fn probe_committed_unique_index(
+        &self,
+        reader: &dyn crate::table::TableReader,
+        ix: &rizzdb_index::ordered::OrderedIx,
+        prefix: &Key,
+    ) -> Result<Option<RowId>> {
+        if !ix.has_lossless_trailer() {
+            return reader.index_probe(self.snapshot.read_ts, ix.id, prefix);
+        }
+        let range = rizzdb_core::KeyRange {
+            lower: std::ops::Bound::Included(prefix.clone()),
+            upper: prefix
+                .succ()
+                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+        };
+        let batch = self.engine.work_batch();
+        let mut cursor: Option<Key> = None;
+        let mut ask = 1usize;
+        loop {
+            self.check_cancel()?;
+            let limit = ask.min(batch);
+            let chunk = reader.index_entries(
+                self.snapshot.read_ts,
+                ix.id,
+                &range,
+                cursor.as_ref(),
+                crate::table::ScanDir::Forward,
+                limit,
+            )?;
+            for (key, owner) in chunk.entries {
+                let Some(sort_prefix) = key.index_sort_prefix(ix.cols()) else {
+                    let _ = ix.decode_checked(ix.id, &key)?;
+                    return Err(rizzdb_core::Error::storage_corrupted(
+                        format!("index {}", ix.id),
+                        0,
+                        "unique index entry missing sort prefix",
+                    ));
+                };
+                if sort_prefix == prefix.as_bytes() {
+                    return Ok(Some(owner));
+                }
+            }
+            if !chunk.more {
+                return Ok(None);
+            }
+            cursor = chunk.last;
+            ask = ask.saturating_mul(2).min(batch);
+        }
     }
 
     /// Checks whether a live row holds primary key `key` in table `t` under this transaction's
@@ -369,10 +423,7 @@ impl<'e> Txn<'e> {
                     .index_complete_since(ix.id)
                     .is_some_and(|since| self.snapshot.read_ts >= since);
             if complete_for_snapshot {
-                match authority
-                    .reader
-                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)
-                {
+                match self.probe_committed_unique_index(&*authority.reader, ix, &prefix) {
                     Ok(probed) => {
                         let exists = match probed {
                             Some(owner) => self.committed_index_owner_unchanged(t, owner, ix)?,

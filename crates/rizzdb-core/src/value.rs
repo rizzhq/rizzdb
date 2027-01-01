@@ -451,6 +451,30 @@ impl Value {
         }
     }
 
+    /// Whether `self` and `other` have identical ordered-index representation: uses
+    /// [`crate::types::Interval::exact_eq`] for `Interval` (distinguishing `'1 mon'` from
+    /// `'30 days'` and `'720:00:00'`) and element-wise checks on `Array` (`dims`, `lbounds`, and
+    /// elements; `ADR-0127`).
+    #[must_use]
+    pub fn identical_index_repr(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Interval(a), Self::Interval(b)) => a.exact_eq(*b),
+            (Self::Array(a), Self::Array(b)) => {
+                a.elem_tag() == b.elem_tag()
+                    && a.enum_type_id() == b.enum_type_id()
+                    && a.dims() == b.dims()
+                    && a.lbounds() == b.lbounds()
+                    && a.iter().zip(b.iter()).all(|(x, y)| match (&x, &y) {
+                        (Self::Decimal(da), Self::Decimal(db)) => {
+                            da.cmp_mixed(*db) == Ordering::Equal
+                        }
+                        _ => x.identical_index_repr(&y),
+                    })
+            }
+            _ => self == other,
+        }
+    }
+
     /// SQL equality with three-valued logic: `None` if either side is NULL.
     ///
     /// # Panics

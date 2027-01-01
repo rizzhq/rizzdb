@@ -7,7 +7,7 @@ use rizzdb_core::{Error, Result, Timestamp, TxnId};
 
 use crate::codec::{
     FORMAT_VERSION, KIND_CATALOG, KIND_CATALOG_AND_COMMIT, KIND_COMMIT, KIND_TXN_ABORT,
-    KIND_TXN_CHUNK, KIND_TXN_COMMIT, WalFrame, decode_wal_frame, is_known_kind_version,
+    KIND_TXN_CHUNK, KIND_TXN_COMMIT, decode_wal_frame, is_known_kind_version,
 };
 use crate::sync::{Mutex, MutexGuard};
 use crate::vfs::{Vfs, VfsReadFile};
@@ -794,10 +794,15 @@ pub(super) fn valid_frame_after(
     })
 }
 
-/// Streaming torn-group rule (ADR-0023 decision 5) for an invalid frame at `pos` of the last
-/// segment, after the valid frames up to `last_ts` (N): returns `(lost_frames, discarded_bytes)`
-/// (where `discarded_bytes` excludes any trailing preallocated zeros) if every valid frame after
-/// `pos` holds a record above `N + 1` with `synced_through < N + 1`, or `None` on corruption.
+/// Streaming torn-group rule (ADR-0023 decision 5, `ADR-0081`) for an invalid frame at `pos` of
+/// the last segment, after the valid frames up to `last_ts` (`N`): returns
+/// `(lost_frames, discarded_bytes)` (where `discarded_bytes` excludes any trailing preallocated
+/// zeros) if every CRC-verified frame after `pos` has `synced_through < N + 1` and strictly
+/// increasing commit timestamps starting at or above `N + 1`, or `None` on corruption.
+///
+/// Unverified bytes at `pos` are never inspected to guess the torn frame's kind (sparse-sector
+/// crashes may zero or corrupt a preceding `TxnChunk`/`TxnAbort` header before a valid unsynced
+/// `Single(N + 1)` frame).
 pub(super) fn torn_group_window(
     name: &str,
     win: &mut SegmentWindow<'_>,
@@ -808,15 +813,10 @@ pub(super) fn torn_group_window(
 ) -> Result<Option<(u64, u64)>> {
     check_cancel()?;
     let file_len = win.file_len;
-    let torn = last_ts.next();
-    let torn_is_chunk_or_abort = if pos + (FRAME_HEADER as u64) + 2 <= file_len {
-        let head = win.slice_at(pos + FRAME_HEADER as u64, 2)?;
-        head.len() == 2
-            && head[0] == crate::codec::FORMAT_VERSION
-            && matches!(head[1], KIND_TXN_CHUNK | KIND_TXN_ABORT)
-    } else {
-        false
+    let Some(torn) = last_ts.checked_next() else {
+        return Ok(None);
     };
+    let mut min_ts: Option<Timestamp> = Some(torn);
     let mut last_nonzero_end = if win.slice_at(pos, 1)?.first().is_some_and(|&b| b != 0) {
         pos.saturating_add(1)
     } else {
@@ -848,7 +848,9 @@ pub(super) fn torn_group_window(
             check_cancel()?;
             continue;
         }
-        if !plausible_frame_head(&h, file_len - at, last_ts) {
+        // Pass `Timestamp::ZERO` so CRC-valid frames of this segment with `ts <= last_ts` are
+        // still verified and explicitly rejected as `WalCorrupted` below rather than skipped.
+        if !plausible_frame_head(&h, file_len - at, Timestamp::ZERO) {
             if h[0] != 0 {
                 last_nonzero_end = last_nonzero_end.max(at.saturating_add(1));
             }
@@ -871,18 +873,25 @@ pub(super) fn torn_group_window(
         let Ok(frame) = decode_wal_frame(payload) else {
             return Ok(None);
         };
-        // A valid frame after a tear proves corruption if its `synced` watermark already covered
-        // `torn`, or if its timestamp is not newer than `torn`. Equality `ts == torn` with
-        // `synced < torn` is valid when the torn frame was a non-timestamped `KIND_TXN_CHUNK` or
-        // `KIND_TXN_ABORT` in the same unsynced group (or when the following frame is a
-        // `TxnCommit` whose preceding chunk tore, `ADR-0081`).
-        let bad_ts = match &frame {
-            WalFrame::TxnCommit(tc) => tc.commit_ts < torn,
-            _ if torn_is_chunk_or_abort => frame.first_ts().is_some_and(|ts| ts < torn),
-            _ => frame.first_ts().is_some_and(|ts| ts <= torn),
-        };
-        if synced >= torn || bad_ts {
+        // Decide solely from CRC-verified post-tear frames (`ADR-0023`, `ADR-0081`):
+        // - `synced >= torn` proves `torn` was already durable -> corruption.
+        // - Each timestamped post-tear frame must satisfy `first_ts >= min_ts`, and advances
+        //   `min_ts = last_ts + 1` (covering both timestamps of `WalFrame::Pair`), so duplicate
+        //   or regressing timestamps after a tear are rejected.
+        // - `ts == torn` with `synced < torn` is valid because an unsynced non-timestamped
+        //   `TxnChunk` / `TxnAbort` frame preceding `Single(torn)` or `TxnCommit(torn)` may have
+        //   had its header zeroed or torn by a sparse-sector crash.
+        if synced >= torn {
             return Ok(None);
+        }
+        if let Some(first) = frame.first_ts() {
+            let Some(floor) = min_ts else {
+                return Ok(None);
+            };
+            if first < floor {
+                return Ok(None);
+            }
+            min_ts = frame.last_ts().and_then(Timestamp::checked_next);
         }
         lost += 1;
         let frame_end = at.saturating_add((FRAME_HEADER + plen) as u64);

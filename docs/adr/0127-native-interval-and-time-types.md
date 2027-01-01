@@ -88,3 +88,27 @@ Constraints:
 ### 2026-12-30 — [ADR-0128](0128-session-timezone-with-embedded-iana-tzdb-and.md)
 
 Upgrades `timestamptz ± interval` month/day addition from UTC arithmetic to DST-aware wall-clock arithmetic in the session `TimeZone`.
+
+### 2026-12-31
+
+Upgrades ordered-index entries containing `INTERVAL` or `INTERVAL[]` columns (`Key::encode_index` /
+`Key::decode_index`) from decode-failing sort-only keys to lossless, canonical keys compatible with
+`.run` format 4:
+
+- `Key::encode_index_prefix` remains pure 16-byte sign-flipped `span_micros` big-endian per
+  non-NULL `Interval` (with `DESC` bitwise inversion), preserving PostgreSQL `interval_cmp_value`
+  ordering on composite `(iv, b)` keys, `[prefix, prefix.succ())` range scans, and `UNIQUE`
+  equivalence (`'1 mon' = '30 days' = '720:00:00'`).
+- `Key::encode_index` appends an unflipped 8-byte `(months: i32 BE, days: i32 BE)` lossless trailer
+  for each non-NULL `Interval` or `Interval[]` element **after** all sort-key columns and
+  **before** the trailing 8-byte `row.sequence.to_be_bytes()` suffix (0 extra bytes for indexes
+  without `Interval`, preserving `RunWriter`'s 8-byte trailing `RowId` invariant).
+- `Key::decode_index` reconstructs `micros = span_micros - (months * 30 + days) * 86_400_000_000`
+  algebraically and canonically (`Interval::from_span_and_months_days`), so Index-Only Scans,
+  `MIN`/`MAX`, and `VERIFY` return exact `(months, days, micros)` values; `Key::decode_index_prefix`
+  decodes bare span prefixes canonically across `[MIN_SPAN, MAX_SPAN]`
+  (`Interval::from_span_micros_canonical`).
+- Unique-index probes on lossless-trailer indexes use bounded forward range seeks over
+  `[prefix, prefix.succ())` via `Key::index_sort_prefix`, and backfill validation / cross-structure
+  `VERIFY` compare sort-key prefixes rather than slicing `len - 8`.
+
