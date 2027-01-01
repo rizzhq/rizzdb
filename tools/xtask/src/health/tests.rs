@@ -306,3 +306,114 @@ fn exec_subq_classifies_window_and_subquery_dirs_by_prefix() {
         Some("exec-core")
     );
 }
+
+#[test]
+fn oracle_cov_verifies_live_repo_and_rejects_missing_types_wildcards_skips_and_comment_only_clauses()
+ {
+    use super::oracle_cov::{
+        check_python_datatype_and_clauses, check_rust_exhaustive_datatype, check_rust_sql_clauses,
+        extract_datatype_variants, verify_oracle_coverage,
+    };
+
+    // 1. Live repo passes full semantic oracle coverage across all dynamically extracted DataTypes.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let count = verify_oracle_coverage(&root).unwrap();
+    assert!(count >= 18, "expected >= 18 DataType variants, got {count}");
+
+    // 2. Dynamic syn extraction + positive match passes.
+    let dt_src = r#"
+        pub enum DataType {
+            Int16,
+            Text,
+            Enum(u32),
+        }
+    "#;
+    let variants = extract_datatype_variants(dt_src).unwrap();
+    assert_eq!(variants, vec!["Int16", "Text", "Enum"]);
+
+    let good_rust = r#"
+        fn witness(dt: DataType) -> &'static str {
+            match dt {
+                DataType::Int16 => "SMALLINT",
+                DataType::Text => "TEXT",
+                DataType::Enum(_) => "mood",
+            }
+        }
+    "#;
+    check_rust_exhaustive_datatype("good.rs", "witness", good_rust, &variants).unwrap();
+
+    // 3. Negative: newly added DataType variant fails both Rust witness and Python mapper.
+    let mut with_new = variants.clone();
+    with_new.push("GeoPoint".to_owned());
+    let err =
+        check_rust_exhaustive_datatype("good.rs", "witness", good_rust, &with_new).unwrap_err();
+    assert!(err.contains("GeoPoint"), "err={err}");
+
+    let good_py = r#"
+        ddl = "CREATE TYPE m AS ENUM ('a'); CREATE TABLE t (a SMALLINT, b TEXT); SELECT * FROM t LEFT JOIN LATERAL (SELECT 1) x ON TRUE"
+    "#;
+    check_python_datatype_and_clauses("good.py", good_py, &variants, &["LATERAL", "AS ENUM"])
+        .unwrap();
+    let err =
+        check_python_datatype_and_clauses("good.py", good_py, &with_new, &["LATERAL"]).unwrap_err();
+    assert!(err.contains("GeoPoint"), "err={err}");
+
+    // 4. Negative: wildcard `_ =>` arm in Rust DataType witness is rejected.
+    let wild_rust = r#"
+        fn witness(dt: DataType) -> &'static str {
+            match dt {
+                DataType::Int16 => "SMALLINT",
+                _ => "fallback",
+            }
+        }
+    "#;
+    let err =
+        check_rust_exhaustive_datatype("wild.rs", "witness", wild_rust, &variants).unwrap_err();
+    assert!(err.contains("wildcard"), "err={err}");
+
+    // 5. Negative: empty `{}` / `continue` / `todo!()` skip arms are rejected.
+    for (label, skip_body) in [
+        ("continue", "continue"),
+        ("empty block", "{}"),
+        ("todo macro", "todo!()"),
+    ] {
+        let skip_rust = format!(
+            r#"
+            fn witness(dt: DataType) {{
+                match dt {{
+                    DataType::Int16 => {{ let _ = 1; }}
+                    DataType::Text => {{ let _ = 2; }}
+                    DataType::Enum(_) => {skip_body},
+                }}
+            }}
+        "#
+        );
+        let err = check_rust_exhaustive_datatype("skip.rs", "witness", &skip_rust, &variants)
+            .unwrap_err();
+        assert!(
+            err.contains("empty/skip"),
+            "expected skip rejection for {label}, got {err}"
+        );
+    }
+
+    // 6. Negative: clauses present only in comments do not satisfy Rust or Python clause checks.
+    let comment_only_rust = r#"
+        // LATERAL DISTINCT ON WITH TIES
+        /* PREPARE EXECUTE */
+        fn query() -> &'static str { "SELECT 1" }
+    "#;
+    let err = check_rust_sql_clauses("comment.rs", comment_only_rust, &["LATERAL"]).unwrap_err();
+    assert!(err.contains("LATERAL"), "err={err}");
+
+    let comment_only_py = r#"
+        # LATERAL WITH TIES SMALLINT TEXT AS ENUM
+        sql = "SELECT 1"
+    "#;
+    let err =
+        check_python_datatype_and_clauses("comment.py", comment_only_py, &variants, &["LATERAL"])
+            .unwrap_err();
+    assert!(
+        err.contains("DataType::Int16") || err.contains("LATERAL"),
+        "err={err}"
+    );
+}

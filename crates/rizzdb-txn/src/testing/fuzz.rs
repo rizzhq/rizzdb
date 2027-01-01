@@ -2310,15 +2310,180 @@ pub fn seed_corpus_spill() -> Vec<(&'static str, Vec<u8>)> {
     crate::txn::spill::seed_corpus_spill_inner()
 }
 
+/// Deterministic `ENUM` fixture used by `fuzz_core_parsers` so `DataType::Enum` and
+/// `DataType::Array(ArrayElemType::Enum(_))` exercise live text/binary/coercion/array decoders.
+pub fn fuzz_core_enum_def() -> Arc<rizzdb_core::EnumDef> {
+    Arc::new(
+        rizzdb_core::EnumDef::new(
+            rizzdb_core::EnumTypeId::new(1),
+            rizzdb_core::ObjectName::in_public("fuzz_mood"),
+            &["sad", "ok", "happy", "quoted\"label"],
+        )
+        .expect("valid fuzz enum fixture"),
+    )
+}
+
+/// Exhaustive per-`DataType` parser witness exercised by [`fuzz_core_parsers`].
+///
+/// Covers every `DataType` variant with zero wildcard (`_`) or skip (`continue`) arms; adding a
+/// new `DataType` variant fails both compilation and `cargo xtask health --check` until wired here.
+fn fuzz_core_type_parsers(
+    dt: DataType,
+    text: &str,
+    payload: &[u8],
+    tz: &rizzdb_core::TimeZone,
+    enum_lookup: rizzdb_core::ctx::EnumLookup<'_>,
+) {
+    use rizzdb_core::{
+        ArrayVal, Date, Decimal, Interval, IntervalFields, TimeMicros, TimeZone, TimestampMicros,
+        array, types,
+    };
+
+    if let Ok(val) = dt.parse_pg_text_param_with_enums(text, tz, enum_lookup) {
+        assert!(
+            dt.admits(&val),
+            "{dt:?}.parse_pg_text_param_with_enums({text:?}) returned unadmitted {val:?}"
+        );
+    }
+    let _ = DataType::decode_pg_binary_oid_with_enums(dt.pg_oid(), payload, enum_lookup);
+    let _ = DataType::decode_pg_text_oid_with_enums(dt.pg_oid(), text, tz, enum_lookup);
+
+    match dt {
+        DataType::Int16 => {
+            let _ = DataType::parse_pg_int(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Int32 => {
+            let _ = DataType::parse_pg_int(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Int64 => {
+            let _ = DataType::parse_pg_int(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Float32 => {
+            let _ = DataType::parse_pg_float32(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Float64 => {
+            let _ = DataType::parse_pg_float(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Bool => {
+            let _ = DataType::parse_pg_bool(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Text => {
+            let _ = DataType::Text.parse_value(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Json => {
+            let _ = Json::parse(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Decimal { precision, scale } => {
+            let _ = Decimal::parse_rounded(text, precision, scale);
+            let _ = Decimal::decode_pg_binary(payload);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Date => {
+            let _ = Date::parse(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Timestamp => {
+            let _ = TimestampMicros::parse(text);
+            let _ = TimestampMicros::parse_pg(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Bytes => {
+            let _ = DataType::parse_pg_bytea(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Uuid => {
+            let _ = types::parse_uuid_bytes(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Timestamptz => {
+            let _ = TimestampMicros::parse_pg_tz(text);
+            if let Ok(parsed_tz) = TimeZone::parse(text) {
+                let _ = TimestampMicros::parse_pg_tz_in("2026-03-08 02:30:00", &parsed_tz);
+            }
+            let _ = TimestampMicros::parse_pg_tz_in(text, tz);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Interval => {
+            let _ = Interval::parse(text);
+            let _ = Interval::parse_with_fields(text, Some(IntervalFields::YearToMonth));
+            let _ = Interval::parse_with_fields(text, Some(IntervalFields::DayToSecond));
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Time => {
+            let _ = TimeMicros::parse(text);
+            if let Ok(val) = dt.parse_assignment_value(text) {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+        }
+        DataType::Enum(id) => {
+            if let Ok(val) = Value::text(text).coerce_for_assignment_with_enums(dt, tz, enum_lookup)
+            {
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+            let _ = DataType::decode_pg_binary_oid_with_enums(
+                DataType::Enum(id).pg_oid(),
+                payload,
+                enum_lookup,
+            );
+        }
+        DataType::Array(elem) => {
+            if let Ok(arr) = ArrayVal::parse_pg_text_with_enums(elem, text, tz, enum_lookup) {
+                let val = Value::Array(arr);
+                assert!(dt.admits(&val), "{dt:?} unadmitted {val:?}");
+            }
+            let _ = array::decode_pg_binary_array_val_with_enums(payload, Some(dt), enum_lookup);
+        }
+    }
+}
+
 /// Fuzzing entrypoint for `rizzdb-core` parsers and wire decoders (`JsonTape`, `Decimal`,
-/// temporal/UUID parsers, `DataType::decode_pg_{binary,text}_oid`, `ArrayVal::parse_pg_text`,
-/// `parse_pg_array`, `int2vector`/`oidvector`, and `decode_pg_binary_array*`).
+/// temporal/UUID/Time/Interval/TimeZone/Enum parsers, `DataType::decode_pg_{binary,text}_oid*`,
+/// `ArrayVal::parse_pg_text*`, `parse_pg_array`, `int2vector`/`oidvector`, and
+/// `decode_pg_binary_array*`).
 pub fn fuzz_core_parsers(data: &[u8]) {
     use rizzdb_core::{
-        ArrayElemType, ArrayVal, Date, Decimal, JsonTape, Key, MAX_JSON_FLATTEN_DEPTH, MemoryClass,
-        MemoryManager, MemoryShares, ParsedObjectName, RowId, TimestampMicros, array,
-        json_extract_raw, json_extract_text, json_flatten_scalars, normalize_json, types,
-        validate_json,
+        ArrayElemType, ArrayVal, Date, Decimal, Interval, IntervalFields, JsonTape, Key,
+        MAX_JSON_FLATTEN_DEPTH, MemoryClass, MemoryManager, MemoryShares, ParsedObjectName, RowId,
+        TimeMicros, TimeZone, TimestampMicros, array, json_extract_raw, json_extract_text,
+        json_flatten_scalars, normalize_json, types, validate_json,
     };
 
     const MAX_CORE_FUZZ_BYTES: usize = 64 * 1024;
@@ -2326,10 +2491,17 @@ pub fn fuzz_core_parsers(data: &[u8]) {
         return;
     }
 
-    const PG_OIDS: [i32; 26] = [
-        16, 17, 20, 21, 22, 23, 25, 26, 30, 114, 700, 701, 1000, 1005, 1007, 1009, 1016, 1043,
-        1082, 1083, 1114, 1184, 1186, 1187, 1700, 2950,
-    ];
+    let enum_def = fuzz_core_enum_def();
+    let enum_lookup_fn = |id: rizzdb_core::EnumTypeId| -> Option<Arc<rizzdb_core::EnumDef>> {
+        (id == enum_def.id).then(|| Arc::clone(&enum_def))
+    };
+    let enum_lookup: rizzdb_core::ctx::EnumLookup<'_> = &enum_lookup_fn;
+    let tz = match data[0] & 3 {
+        0 => TimeZone::Utc,
+        1 => TimeZone::parse("America/New_York").expect("valid tz"),
+        2 => TimeZone::parse("Asia/Kolkata").expect("valid tz"),
+        _ => TimeZone::parse("Pacific/Chatham").expect("valid tz"),
+    };
 
     let mode = data[0] % 7;
     let payload = &data[1..];
@@ -2377,14 +2549,20 @@ pub fn fuzz_core_parsers(data: &[u8]) {
                 let _ = Decimal::decode_pg_binary(&payload[1..]);
             }
         }
-        // 2: Temporal (Date, Time, Timestamp, Timestamptz, Interval) & UUID text/binary parsers.
+        // 2: Temporal (Date, Time, Timestamp, Timestamptz, TimeZone, Interval) & UUID parsers.
         2 => {
             let _ = Date::parse(text);
-            let _ = rizzdb_core::TimeMicros::parse(text);
-            let _ = rizzdb_core::Interval::parse(text);
+            let _ = TimeMicros::parse(text);
+            let _ = Interval::parse(text);
+            let _ = Interval::parse_with_fields(text, Some(IntervalFields::YearToMonth));
+            let _ = Interval::parse_with_fields(text, Some(IntervalFields::DayToSecond));
             let _ = TimestampMicros::parse(text);
             let _ = TimestampMicros::parse_pg(text);
             let _ = TimestampMicros::parse_pg_tz(text);
+            if let Ok(parsed_tz) = TimeZone::parse(text) {
+                let _ = TimestampMicros::parse_pg_tz_in("2026-11-01 01:30:00", &parsed_tz);
+            }
+            let _ = TimestampMicros::parse_pg_tz_in(text, &tz);
             let _ = types::parse_uuid_bytes(text);
             let _ = DataType::decode_pg_binary_oid(1082, payload); // date
             let _ = DataType::decode_pg_binary_oid(1083, payload); // time
@@ -2393,7 +2571,7 @@ pub fn fuzz_core_parsers(data: &[u8]) {
             let _ = DataType::decode_pg_binary_oid(1186, payload); // interval
             let _ = DataType::decode_pg_binary_oid(2950, payload); // uuid
         }
-        // 3: PG array text, int2vector/oidvector, ArrayVal::parse_pg_text, and binary arrays.
+        // 3: PG array text, int2vector/oidvector, ArrayVal::parse_pg_text_with_enums, binary arrays.
         3 => {
             let _ = array::parse_pg_array(text);
             let _ = array::parse_pg_int2vector(text);
@@ -2405,51 +2583,49 @@ pub fn fuzz_core_parsers(data: &[u8]) {
             } else {
                 text
             };
-            let _ = ArrayVal::parse_pg_text(elem, text);
-            let _ = ArrayVal::parse_pg_text(elem, sub_text);
+            let _ = ArrayVal::parse_pg_text_with_enums(elem, text, &tz, enum_lookup);
+            let _ = ArrayVal::parse_pg_text_with_enums(elem, sub_text, &tz, enum_lookup);
+            let _ = ArrayVal::parse_pg_text_with_enums(
+                ArrayElemType::Enum(enum_def.id),
+                text,
+                &tz,
+                enum_lookup,
+            );
             let _ = array::decode_pg_binary_array(payload, None);
-            let _ = array::decode_pg_binary_array_val(payload, None);
-            let _ = array::decode_pg_binary_array_val(payload, Some(elem.to_data_type()));
+            let _ = array::decode_pg_binary_array_val_with_enums(payload, None, enum_lookup);
+            let _ = array::decode_pg_binary_array_val_with_enums(
+                payload,
+                Some(elem.to_data_type()),
+                enum_lookup,
+            );
         }
-        // 4: PG binary & text OID dispatchers.
+        // 4: PG binary & text OID dispatchers derived dynamically from all sample DataTypes.
         4 => {
             if payload.len() >= 4 {
                 let raw_oid = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                 let body = &payload[4..];
-                let _ = DataType::decode_pg_binary_oid(raw_oid, body);
+                let _ = DataType::decode_pg_binary_oid_with_enums(raw_oid, body, enum_lookup);
                 if let Ok(s) = std::str::from_utf8(body) {
-                    let _ = DataType::decode_pg_text_oid(raw_oid, s);
+                    let _ = DataType::decode_pg_text_oid_with_enums(raw_oid, s, &tz, enum_lookup);
                 }
             }
+            let mut pg_oids: Vec<i32> = DataType::all_sample_data_types()
+                .into_iter()
+                .map(DataType::pg_oid)
+                .collect();
+            pg_oids.extend_from_slice(&[22, 26, 30, 1043, 1187]);
             let sel = payload.first().copied().unwrap_or(0) as usize;
-            let oid = PG_OIDS[sel % PG_OIDS.len()];
+            let oid = pg_oids[sel % pg_oids.len()];
             let rest = payload.get(1..).unwrap_or(&[]);
-            let _ = DataType::decode_pg_binary_oid(oid, rest);
+            let _ = DataType::decode_pg_binary_oid_with_enums(oid, rest, enum_lookup);
             if let Ok(s) = std::str::from_utf8(rest) {
-                let _ = DataType::decode_pg_text_oid(oid, s);
+                let _ = DataType::decode_pg_text_oid_with_enums(oid, s, &tz, enum_lookup);
             }
         }
-        // 5: Scalar PG text parsers and qualified identifier splitting.
+        // 5: Exhaustive per-DataType parser sweep (zero skips) + qualified identifier splitting.
         5 => {
-            let _ = DataType::parse_pg_bool(text);
-            let _ = DataType::parse_pg_bytea(text);
-            let _ = DataType::parse_pg_int(text);
-            let _ = DataType::parse_pg_float32(text);
-            let _ = DataType::parse_pg_float(text);
-            let _ = DataType::Text.parse_value(text);
             for dt in DataType::all_sample_data_types() {
-                if matches!(
-                    dt,
-                    DataType::Enum(_) | DataType::Array(ArrayElemType::Enum(_))
-                ) {
-                    continue;
-                }
-                if let Ok(val) = dt.parse_assignment_value(text) {
-                    assert!(
-                        dt.admits(&val),
-                        "{dt:?}.parse_assignment_value({text:?}) returned unadmitted {val:?}"
-                    );
-                }
+                fuzz_core_type_parsers(dt, text, payload, &tz, enum_lookup);
             }
             let _ = ParsedObjectName::parse_sql_ident(text);
         }
@@ -2496,7 +2672,7 @@ pub fn fuzz_core_parsers(data: &[u8]) {
     }
 }
 
-/// Builds valid baseline seed corpus for `core_parsers` covering every parser mode.
+/// Builds valid baseline seed corpus for `core_parsers` covering every parser mode and `DataType`.
 pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     let mut seeds: Vec<(&'static str, Vec<u8>)> = Vec::new();
 
@@ -2525,7 +2701,7 @@ pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     ]);
     seeds.push(("decimal_pg_binary", d2));
 
-    // Mode 2 (tag 2): Temporal + UUID.
+    // Mode 2 (tag 2): Temporal (TimestampTz, Time, Interval, TimeZone) + UUID.
     let mut t1 = vec![2u8];
     t1.extend_from_slice(b"2026-12-25 23:59:59.123456+02:00");
     seeds.push(("timestamp_tz", t1));
@@ -2534,7 +2710,19 @@ pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     t2.extend_from_slice(b"550e8400-e29b-41d4-a716-446655440000");
     seeds.push(("uuid_text", t2));
 
-    // Mode 3 (tag 3): PG text array, quoted/NULL elements, int2vector, and PG binary int4[].
+    let mut t3 = vec![2u8];
+    t3.extend_from_slice(b"23:59:59.123456");
+    seeds.push(("time_text", t3));
+
+    let mut t4 = vec![2u8];
+    t4.extend_from_slice(b"1 year 2 mons 3 days 04:05:06.789012");
+    seeds.push(("interval_text", t4));
+
+    let mut t5 = vec![2u8];
+    t5.extend_from_slice(b"America/New_York");
+    seeds.push(("timezone_name", t5));
+
+    // Mode 3 (tag 3): PG text array, quoted/NULL elements, enum array, and PG binary int4[].
     let mut a1 = vec![3u8];
     a1.extend_from_slice(br#"{1,2,NULL,-42}"#);
     seeds.push(("array_text_int", a1));
@@ -2557,7 +2745,11 @@ pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     a3.extend_from_slice(&20i32.to_be_bytes());
     seeds.push(("array_pg_binary_int4", a3));
 
-    // Mode 4 (tag 4): PG binary OID payloads (int8 OID=20, uuid OID=2950).
+    let mut a4 = vec![3u8];
+    a4.extend_from_slice(br#"{sad,ok,NULL,"quoted\"label"}"#);
+    seeds.push(("array_text_enum", a4));
+
+    // Mode 4 (tag 4): PG binary OID payloads (int8 OID=20, uuid OID=2950, time OID=1083, interval OID=1186, enum OID=200002).
     let mut b1 = vec![4u8];
     b1.extend_from_slice(&20i32.to_be_bytes());
     b1.extend_from_slice(&42i64.to_be_bytes());
@@ -2571,7 +2763,28 @@ pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     ]);
     seeds.push(("pg_binary_uuid", b2));
 
-    // Mode 5 (tag 5): Scalar PG text / bytea / qualified identifier.
+    let mut b3 = vec![4u8];
+    b3.extend_from_slice(&1083i32.to_be_bytes());
+    b3.extend_from_slice(&(12i64 * 3_600 * 1_000_000 + 345_678).to_be_bytes());
+    seeds.push(("pg_binary_time", b3));
+
+    let mut b4 = vec![4u8];
+    b4.extend_from_slice(&1186i32.to_be_bytes());
+    b4.extend_from_slice(&(3_600_000_000i64).to_be_bytes()); // micros
+    b4.extend_from_slice(&3i32.to_be_bytes()); // days
+    b4.extend_from_slice(&14i32.to_be_bytes()); // months
+    seeds.push(("pg_binary_interval", b4));
+
+    let mut b5 = vec![4u8];
+    b5.extend_from_slice(
+        &DataType::Enum(rizzdb_core::EnumTypeId::new(1))
+            .pg_oid()
+            .to_be_bytes(),
+    );
+    b5.extend_from_slice(b"happy");
+    seeds.push(("pg_binary_enum", b5));
+
+    // Mode 5 (tag 5): Scalar PG text / bytea / enum label / qualified identifier.
     let mut v1 = vec![5u8];
     v1.extend_from_slice(br"\xdeadbeef00ff");
     seeds.push(("pg_bytea_hex", v1));
@@ -2579,6 +2792,15 @@ pub fn seed_corpus_core_parsers() -> Vec<(&'static str, Vec<u8>)> {
     let mut v2 = vec![5u8];
     v2.extend_from_slice(br#""my""schema"."my.table""#);
     seeds.push(("qualified_ident", v2));
+
+    let mut v3 = vec![5u8];
+    v3.extend_from_slice(b"happy");
+    seeds.push(("enum_label_text", v3));
+
+    // Mode 6 (tag 6): Ordered-index key codec over Interval/Enum/Time.
+    let mut k1 = vec![6u8, 14, 0];
+    k1.extend_from_slice(&[0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    seeds.push(("ordered_index_key", k1));
 
     seeds
 }

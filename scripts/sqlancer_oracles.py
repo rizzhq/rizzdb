@@ -646,36 +646,72 @@ def run_join_having_distinct_tlp(
                 res.ok()
 
 
+def normalize_pg_type(raw_dt: str, udt_name: str = "") -> str:
+    """Normalize a PostgreSQL `information_schema.columns` `(data_type, udt_name)` pair.
+
+    Raises `ValueError` on unrecognized types so new `DataType` variants never silently fall back
+    to `"text"` in generative oracles.
+    """
+    dt_l = str(raw_dt).strip().lower()
+    udt_l = str(udt_name).strip().lower()
+    if dt_l == "array" or dt_l.endswith("[]") or udt_l.startswith("_"):
+        return "int_array"
+    if dt_l in ("timestamp with time zone", "timestamptz") or udt_l == "timestamptz":
+        return "timestamptz"
+    if dt_l in ("timestamp without time zone", "timestamp") or udt_l == "timestamp":
+        return "timestamp"
+    if dt_l in ("time without time zone", "time") or udt_l == "time":
+        return "time"
+    if dt_l == "interval" or udt_l == "interval":
+        return "interval"
+    if dt_l == "date" or udt_l == "date":
+        return "date"
+    if dt_l == "uuid" or udt_l == "uuid":
+        return "uuid"
+    if dt_l == "user-defined":
+        return "enum"
+    if dt_l in ("json", "jsonb") or udt_l in ("json", "jsonb"):
+        return "json"
+    if dt_l == "bytea" or udt_l == "bytea":
+        return "bytea"
+    if dt_l in ("smallint", "int2") or udt_l == "int2":
+        return "smallint"
+    if dt_l in ("integer", "int", "int4") or udt_l == "int4":
+        return "integer"
+    if dt_l in ("bigint", "int8") or udt_l == "int8":
+        return "bigint"
+    if dt_l in ("real", "float4") or udt_l == "float4":
+        return "real"
+    if dt_l in ("double precision", "float8") or udt_l == "float8":
+        return "double"
+    if dt_l in ("numeric", "decimal") or udt_l == "numeric":
+        return "numeric"
+    if dt_l in ("boolean", "bool") or udt_l == "bool":
+        return "boolean"
+    if dt_l in ("text", "character varying", "varchar", "character", "char") or udt_l in (
+        "text",
+        "varchar",
+        "bpchar",
+    ):
+        return "text"
+    raise ValueError(f"unrecognized SQL data_type={raw_dt!r} udt_name={udt_name!r}")
+
+
 def introspect_schema(conn: Any, table_names: list[str]) -> list[TableInfo]:
     """Introspect live table schemas via `information_schema.columns` over pgwire."""
     tables: list[TableInfo] = []
     for tname in table_names:
         rows = conn.execute(
-            "SELECT column_name, data_type FROM information_schema.columns "
+            "SELECT column_name, data_type, udt_name FROM information_schema.columns "
             "WHERE table_name = %s ORDER BY ordinal_position",
             (tname,),
         ).fetchall()
         cols: list[ColumnInfo] = []
-        for col_name, raw_dt in rows:
-            dt_l = str(raw_dt).lower()
-            if "array" in dt_l or dt_l.endswith("[]"):
-                norm = "int_array"
-            elif "timestamp" in dt_l:
-                norm = "timestamptz"
-            elif "json" in dt_l:
-                norm = "json"
-            elif "bytea" in dt_l:
-                norm = "bytea"
-            elif "int" in dt_l:
-                norm = "bigint"
-            elif "num" in dt_l or "dec" in dt_l:
-                norm = "numeric"
-            elif "bool" in dt_l:
-                norm = "boolean"
-            elif "double" in dt_l or "float" in dt_l or "real" in dt_l:
-                norm = "double"
-            else:
-                norm = "text"
+        for row in rows:
+            col_name = row[0]
+            raw_dt = row[1]
+            udt_name = row[2] if len(row) > 2 else ""
+            norm = normalize_pg_type(str(raw_dt), str(udt_name or ""))
             cols.append(ColumnInfo(name=str(col_name), data_type=norm))
         if cols:
             tables.append(TableInfo(name=tname, columns=tuple(cols)))
@@ -911,6 +947,10 @@ def generate_sqlsmith_queries(
         "cte_setop_window",
         "typed_boundary",
         "empty_table_mix",
+        "lateral",
+        "distinct_on",
+        "row_constructor",
+        "fetch_with_ties",
     )
     for i in range(count):
         shape = shapes[i % len(shapes)] if i < len(shapes) else rng.choice(shapes)
@@ -1061,8 +1101,8 @@ def generate_sqlsmith_queries(
                 f"FROM combined ORDER BY k ASC NULLS LAST LIMIT 15"
             )
         elif shape == "typed_boundary":
-            # Exercises ARRAY, DECIMAL, TIMESTAMPTZ, JSON, BYTEA, DOUBLE PRECISION (NaN/-0.0/Inf),
-            # and BIGINT min/max under ORDER BY + DISTINCT + Window + predicates.
+            # Exercises all SQL DataTypes (ARRAY, DECIMAL, TIMESTAMPTZ, TIMESTAMP, DATE, TIME,
+            # INTERVAL, UUID, ENUM, JSON, BYTEA, SMALLINT, INTEGER, REAL, DOUBLE PRECISION, BIGINT).
             scope = [("t0", t1)]
             pred = gen_bool_expr(scope, 1)
             flt_cols = col_refs_of(scope, "double")
@@ -1070,6 +1110,11 @@ def generate_sqlsmith_queries(
             arr_cols = col_refs_of(scope, "int_array")
             bytea_cols = col_refs_of(scope, "bytea")
             json_cols = col_refs_of(scope, "json")
+            time_cols = col_refs_of(scope, "time")
+            iv_cols = col_refs_of(scope, "interval")
+            enum_cols = col_refs_of(scope, "enum")
+            date_cols = col_refs_of(scope, "date")
+            uuid_cols = col_refs_of(scope, "uuid")
             proj = ["t0.id"]
             if flt_cols:
                 proj.append(f"{flt_cols[0]} AS fval")
@@ -1081,12 +1126,75 @@ def generate_sqlsmith_queries(
                 proj.append(f"{bytea_cols[0]} AS bval")
             if json_cols:
                 proj.append(f"{json_cols[0]} ->> 'cat' AS jcat")
+            if time_cols:
+                proj.append(f"{time_cols[0]} AS tmval")
+            if iv_cols:
+                proj.append(f"{iv_cols[0]} AS ivval")
+            if enum_cols:
+                proj.append(f"{enum_cols[0]} AS eval")
+            if date_cols:
+                proj.append(f"{date_cols[0]} AS dval")
+            if uuid_cols:
+                proj.append(f"{uuid_cols[0]} AS uval")
             order_col = rng.choice(
-                [c for c in (flt_cols[:1] + ts_cols[:1] + arr_cols[:1]) if c] or ["t0.id"]
+                [
+                    c
+                    for c in (
+                        flt_cols[:1]
+                        + ts_cols[:1]
+                        + arr_cols[:1]
+                        + time_cols[:1]
+                        + iv_cols[:1]
+                        + enum_cols[:1]
+                    )
+                    if c
+                ]
+                or ["t0.id"]
             )
             q = (
                 f"SELECT {', '.join(proj)} FROM {t1.name} t0 WHERE {pred} "
                 f"ORDER BY {order_col} ASC NULLS LAST, t0.id ASC LIMIT 15"
+            )
+        elif shape == "lateral" and len(tables) >= 2:
+            t2 = rng.choice([t for t in tables if t.name != t1.name])
+            c1 = col_refs_of([("t0", t1)], "bigint")[0]
+            c2 = next(c.name for c in t2.columns if c.data_type == "bigint")
+            q = (
+                f"SELECT t0.id, lat.top_id FROM {t1.name} t0 "
+                f"LEFT JOIN LATERAL ("
+                f"  SELECT s.id AS top_id FROM {t2.name} s WHERE s.{c2} = {c1} "
+                f"  ORDER BY s.id DESC LIMIT 1"
+                f") lat ON TRUE "
+                f"ORDER BY t0.id ASC LIMIT 12"
+            )
+        elif shape == "distinct_on":
+            scope = [("t0", t1)]
+            text_cols = [c for c in col_refs_of(scope, "text") if not c.endswith(".pad")]
+            gcol = rng.choice(text_cols) if text_cols else "t0.id"
+            q = (
+                f"SELECT DISTINCT ON ({gcol}) {gcol} AS gk, t0.id "
+                f"FROM {t1.name} t0 "
+                f"ORDER BY {gcol} ASC NULLS LAST, t0.id DESC LIMIT 12"
+            )
+        elif shape == "row_constructor":
+            c1 = col_refs_of([("t0", t1)], "bigint")[0]
+            rhs_a = rng.choice((-5, 0, 5))
+            rhs_b = rng.choice((1, 5, 10))
+            q = (
+                f"SELECT t0.id, {c1} AS k FROM {t1.name} t0 "
+                f"WHERE (COALESCE({c1}, 0), t0.id) > ({rhs_a}, {rhs_b}) "
+                f"ORDER BY t0.id ASC LIMIT 12"
+            )
+        elif shape == "fetch_with_ties":
+            scope = [("t0", t1)]
+            text_cols = [c for c in col_refs_of(scope, "text") if not c.endswith(".pad")]
+            gcol = rng.choice(text_cols) if text_cols else "t0.id"
+            n_rows = rng.randint(2, 6)
+            q = (
+                f"SELECT * FROM ("
+                f"  SELECT t0.id, {gcol} AS gk FROM {t1.name} t0 "
+                f"  ORDER BY {gcol} ASC NULLS LAST FETCH FIRST {n_rows} ROWS WITH TIES"
+                f") _ties ORDER BY gk ASC NULLS LAST, id ASC"
             )
         elif shape == "empty_table_mix" and empty_tables:
             te = empty_tables[0]
@@ -1169,19 +1277,26 @@ def _run_dml_savepoint_differential(
     layout: str,
     seed: int,
 ) -> tuple[int, int, list[str]]:
-    """Runs multi-step transactional DML + nested SAVEPOINT sequences against PG 19 and RizzDB."""
+    """Runs multi-step transactional DML + joined DML + nested SAVEPOINT sequences against PG 19."""
     passed = 0
     failed = 0
     failures: list[str] = []
     opts = " WITH (storage = 'column')" if layout == "column" else ""
     ddl_cols = "id BIGINT PRIMARY KEY, v BIGINT, tag TEXT, arr INT[]"
+    ref_cols = "id BIGINT PRIMARY KEY, delta BIGINT NOT NULL, drop_me BOOLEAN NOT NULL"
     with psycopg_mod.connect(pg_dsn, autocommit=True) as c:
         c.execute("DROP TABLE IF EXISTS sm_sp")
+        c.execute("DROP TABLE IF EXISTS sm_sp_ref")
         c.execute(f"CREATE TABLE sm_sp ({ddl_cols})")
+        c.execute(f"CREATE TABLE sm_sp_ref ({ref_cols})")
+        c.execute("INSERT INTO sm_sp_ref VALUES (1, 7, FALSE), (4, 5, TRUE), (10, 3, FALSE)")
     with psycopg_mod.connect(rizz_dsn, autocommit=True) as c:
         c.execute("DROP TABLE IF EXISTS sm_sp")
+        c.execute("DROP TABLE IF EXISTS sm_sp_ref")
         c.execute(f"CREATE TABLE sm_sp ({ddl_cols}){opts}")
+        c.execute(f"CREATE TABLE sm_sp_ref ({ref_cols}){opts}")
         c.execute("CREATE INDEX idx_sm_sp_v ON sm_sp USING ORDERED (v ASC, id ASC)")
+        c.execute("INSERT INTO sm_sp_ref VALUES (1, 7, FALSE), (4, 5, TRUE), (10, 3, FALSE)")
 
     scripts: list[tuple[str, list[str]]] = [
         (
@@ -1223,6 +1338,15 @@ def _run_dml_savepoint_differential(
                 "INSERT INTO sm_sp VALUES (99, 9223372036854775807, 'max', ARRAY[9, 9])",
                 "RELEASE SAVEPOINT sp_all",
                 "ROLLBACK",
+            ],
+        ),
+        (
+            "joined_dml_update_from_and_delete_using",
+            [
+                "BEGIN",
+                "UPDATE sm_sp SET v = sm_sp.v + r.delta FROM sm_sp_ref r WHERE sm_sp.id = r.id AND r.drop_me = FALSE",
+                "DELETE FROM sm_sp USING sm_sp_ref r WHERE sm_sp.id = r.id AND r.drop_me = TRUE",
+                "COMMIT",
             ],
         ),
     ]
@@ -1272,10 +1396,11 @@ def run_sqlsmith_fuzzer(
     """Compositional 4-way Perturbation SQLsmith over pgwire against PG 19 and RizzDB (row & column).
 
     Compares on the same snapshot:
-      1. Optimized indexed RizzDB plan (`sm_users`/`sm_items`/`sm_empty` with ORDERED/BITMAP/JSON),
+      1. Optimized indexed RizzDB plan (`sm_users`/`sm_items`/`sm_empty` with ORDERED/BITMAP/JSON,
+         plus partial and expression indexes),
       2. Unoptimized / no-index / materialized-barrier RizzDB plan (`*_unopt` mirror tables),
       3. Tight-memory forced-spill RizzDB instance (`rizz_spill_dsn`, when supplied), and
-      4. Live PostgreSQL 19 over `pgwire`.
+      4. Live PostgreSQL 19 over `pgwire` with synchronized non-UTC `SET TIME ZONE` rotation.
     """
     t0 = time.monotonic()
     rng = random.Random(seed + 909)
@@ -1300,6 +1425,15 @@ def run_sqlsmith_fuzzer(
     raw_pool = [None, b"", b"\x00\x01\xff", b"abc"]
     arr_pool = [None, [], [1, 2, 3], [1, None, 3], [2, 1]]
     flt_pool = [None, float("nan"), -0.0, 0.0, float("inf"), float("-inf"), -1.5, 2.25]
+    tm_pool = [None, "00:00:00", "08:15:30.25", "23:59:59"]
+    iv_pool = [None, "1 mon", "30 days", "2 days 03:04:05"]
+    mood_pool = [None, "low", "mid", "high"]
+    date_pool = [None, "2026-03-08", "2026-11-01"]
+    uuid_pool = [
+        None,
+        "550e8400-e29b-41d4-a716-446655440001",
+        "550e8400-e29b-41d4-a716-446655440002",
+    ]
     pad_str = "p" * 2048
 
     # Bias rows heavily toward NULLs and boundary values (`i64::MIN/MAX`, `NaN`, `-0.0`, `±Inf`).
@@ -1318,6 +1452,11 @@ def run_sqlsmith_fuzzer(
             rng.choice(raw_pool),
             rng.choice(arr_pool),
             f"u{i:03d}-{pad_str}",
+            rng.choice(tm_pool),
+            rng.choice(iv_pool),
+            rng.choice(mood_pool),
+            rng.choice(date_pool),
+            rng.choice(uuid_pool),
         )
         for i in range(1, 25)
     ]
@@ -1340,13 +1479,17 @@ def run_sqlsmith_fuzzer(
 
     users_cols = (
         "id BIGINT PRIMARY KEY, age BIGINT, tag TEXT, bal NUMERIC(10,2), active BOOLEAN, "
-        "flt DOUBLE PRECISION, ts TIMESTAMPTZ, doc JSON, raw BYTEA, arr INT[], pad TEXT"
+        "flt DOUBLE PRECISION, ts TIMESTAMPTZ, doc JSON, raw BYTEA, arr INT[], pad TEXT, "
+        "tm TIME, iv INTERVAL, mood sm_mood, dt DATE, u UUID"
     )
     items_cols = (
         "id BIGINT PRIMARY KEY, uid BIGINT, qty BIGINT, kind TEXT, price NUMERIC(10,2), "
         "flt DOUBLE PRECISION, ts TIMESTAMPTZ, doc JSON, raw BYTEA, arr INT[], pad TEXT"
     )
-    placeholders = ",".join(["%s"] * 11)
+    users_placeholders = (
+        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::time,%s::interval,%s::sm_mood,%s::date,%s::uuid"
+    )
+    items_placeholders = ",".join(["%s"] * 11)
     unopt_map = {
         "sm_users": "sm_users_unopt",
         "sm_items": "sm_items_unopt",
@@ -1364,6 +1507,8 @@ def run_sqlsmith_fuzzer(
                 "sm_users_unopt",
             ):
                 conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+            conn.execute("DROP TYPE IF EXISTS sm_mood")
+            conn.execute("CREATE TYPE sm_mood AS ENUM ('low', 'mid', 'high')")
             conn.execute(f"CREATE TABLE sm_users ({users_cols}){opts}")
             conn.execute(f"CREATE TABLE sm_items ({items_cols}){opts}")
             conn.execute(f"CREATE TABLE sm_empty ({items_cols}){opts}")
@@ -1372,6 +1517,11 @@ def run_sqlsmith_fuzzer(
             conn.execute("CREATE INDEX idx_sm_u_doc ON sm_users USING BITMAP (doc)")
             conn.execute("CREATE INDEX idx_sm_u_ts ON sm_users USING ORDERED (ts ASC, id ASC)")
             conn.execute("CREATE INDEX idx_sm_u_arr ON sm_users USING ORDERED (arr ASC, id ASC)")
+            conn.execute(
+                "CREATE INDEX idx_sm_u_partial ON sm_users USING ORDERED (age ASC, id ASC) "
+                "WHERE active = TRUE"
+            )
+            conn.execute("CREATE INDEX idx_sm_u_expr ON sm_users USING ORDERED (LOWER(tag))")
             conn.execute("CREATE INDEX idx_sm_i_uid ON sm_items USING ORDERED (uid ASC, id ASC)")
             if with_unopt_mirrors:
                 conn.execute(f"CREATE TABLE sm_users_unopt ({users_cols}){opts}")
@@ -1379,28 +1529,31 @@ def run_sqlsmith_fuzzer(
                 conn.execute(f"CREATE TABLE sm_empty_unopt ({items_cols}){opts}")
             with conn.cursor() as cur:
                 for r in p_rows:
-                    cur.execute(f"INSERT INTO sm_users VALUES ({placeholders})", r)
+                    cur.execute(f"INSERT INTO sm_users VALUES ({users_placeholders})", r)
                     if with_unopt_mirrors:
-                        cur.execute(f"INSERT INTO sm_users_unopt VALUES ({placeholders})", r)
+                        cur.execute(f"INSERT INTO sm_users_unopt VALUES ({users_placeholders})", r)
                 for r in c_rows:
-                    cur.execute(f"INSERT INTO sm_items VALUES ({placeholders})", r)
+                    cur.execute(f"INSERT INTO sm_items VALUES ({items_placeholders})", r)
                     if with_unopt_mirrors:
-                        cur.execute(f"INSERT INTO sm_items_unopt VALUES ({placeholders})", r)
+                        cur.execute(f"INSERT INTO sm_items_unopt VALUES ({items_placeholders})", r)
 
-    for layout in ("row", "column"):
+    tz_rotation = ("UTC", "America/New_York", "Asia/Kolkata", "Pacific/Chatham")
+    for layout_idx, layout in enumerate(("row", "column")):
         opts = " WITH (storage = 'column')" if layout == "column" else ""
         with psycopg_mod.connect(pg_dsn, autocommit=True) as conn:
             conn.execute("DROP TABLE IF EXISTS sm_empty")
             conn.execute("DROP TABLE IF EXISTS sm_items")
             conn.execute("DROP TABLE IF EXISTS sm_users")
+            conn.execute("DROP TYPE IF EXISTS sm_mood")
+            conn.execute("CREATE TYPE sm_mood AS ENUM ('low', 'mid', 'high')")
             conn.execute(f"CREATE TABLE sm_users ({users_cols})")
             conn.execute(f"CREATE TABLE sm_items ({items_cols})")
             conn.execute(f"CREATE TABLE sm_empty ({items_cols})")
             with conn.cursor() as cur:
                 for r in p_rows:
-                    cur.execute(f"INSERT INTO sm_users VALUES ({placeholders})", r)
+                    cur.execute(f"INSERT INTO sm_users VALUES ({users_placeholders})", r)
                 for r in c_rows:
-                    cur.execute(f"INSERT INTO sm_items VALUES ({placeholders})", r)
+                    cur.execute(f"INSERT INTO sm_items VALUES ({items_placeholders})", r)
 
         setup_rizz_snapshot(rizz_dsn, opts, with_unopt_mirrors=True)
         if rizz_spill_dsn is not None:
@@ -1433,6 +1586,11 @@ def run_sqlsmith_fuzzer(
                 for qi, q in enumerate(queries):
                     if time.monotonic() - t0 > max_seconds:
                         break
+                    tz_name = tz_rotation[(layout_idx + qi) % len(tz_rotation)]
+                    pg_c.execute(f"SET TIME ZONE '{tz_name}'")
+                    rz_c.execute(f"SET TIME ZONE '{tz_name}'")
+                    if spill_c is not None:
+                        spill_c.execute(f"SET TIME ZONE '{tz_name}'")
                     # Mode (4): Live PostgreSQL 19 over pgwire.
                     pg_out = _exec_query(pg_c, psycopg_mod, q)
                     # Mode (1): Optimized indexed RizzDB plan.
@@ -1495,7 +1653,7 @@ def run_sqlsmith_fuzzer(
             if spill_c is not None:
                 spill_c.close()
 
-        # Compositional DML + SAVEPOINT differential check on both row & column layouts.
+        # Compositional DML + joined DML + SAVEPOINT differential check on both layouts.
         sp_p, sp_f, sp_errs = _run_dml_savepoint_differential(
             psycopg_mod,
             tuple_row,
@@ -1509,33 +1667,40 @@ def run_sqlsmith_fuzzer(
         failed += sp_f
         failures.extend(sp_errs)
 
-    # Explicit native ARRAY/UUID/TIMESTAMPTZ/DECIMAL[]/BYTEA differential sanity probe.
+    # Explicit native all-types (SMALLINT, INTEGER, BIGINT, REAL, DOUBLE PRECISION, BOOLEAN, TEXT,
+    # JSON, NUMERIC, DATE, TIMESTAMP, BYTEA, UUID, TIMESTAMPTZ, INTERVAL, TIME, ENUM, ARRAY) +
+    # SQL PREPARE/EXECUTE differential probe against live PostgreSQL 19.
     typed_setup_pg = [
         "DROP TABLE IF EXISTS sm_typed",
         (
-            "CREATE TABLE sm_typed (id BIGINT PRIMARY KEY, arr INT[], decs NUMERIC(10,2)[], "
-            "u UUID, ts TIMESTAMPTZ, raw BYTEA, f DOUBLE PRECISION)"
+            "CREATE TABLE sm_typed (id BIGINT PRIMARY KEY, s2 SMALLINT, i4 INTEGER, r4 REAL, "
+            "arr INT[], decs NUMERIC(10,2)[], dt DATE, ts_plain TIMESTAMP, tm TIME, iv INTERVAL, "
+            "u UUID, ts TIMESTAMPTZ, raw BYTEA, f DOUBLE PRECISION, mood sm_mood)"
         ),
         (
             "INSERT INTO sm_typed VALUES "
-            "(1, ARRAY[1, 2, 3], ARRAY[1.50, 2.00], "
+            "(1, -7, 42, 1.5::real, ARRAY[1, 2, 3], ARRAY[1.50, 2.00], "
+            "DATE '2026-03-08', TIMESTAMP '2026-03-08 02:30:00', TIME '08:15:30.25', INTERVAL '1 mon', "
             "'550e8400-e29b-41d4-a716-446655440001'::uuid, '2026-01-15T10:30:00Z'::timestamptz, "
-            "'\\x0001ff'::bytea, 'NaN'::double precision), "
-            "(2, ARRAY[1, NULL, 3], ARRAY[1.5, 2.00], "
+            "'\\x0001ff'::bytea, 'NaN'::double precision, 'low'::sm_mood), "
+            "(2, 12, -5, -2.25::real, ARRAY[1, NULL, 3], ARRAY[1.5, 2.00], "
+            "DATE '2026-11-01', TIMESTAMP '2026-11-01 01:30:00', TIME '23:59:59', INTERVAL '30 days', "
             "'550e8400-e29b-41d4-a716-446655440002'::uuid, '2026-01-15T11:30:00+01:00'::timestamptz, "
-            "'\\x616263'::bytea, '-0.0'::double precision), "
-            "(3, ARRAY[2, 1], ARRAY[0.00], NULL, NULL, ''::bytea, 'Infinity'::double precision), "
-            "(4, NULL, NULL, "
-            "'550e8400-e29b-41d4-a716-446655440000'::uuid, '2025-12-31T23:59:59Z'::timestamptz, "
-            "NULL, '-Infinity'::double precision)"
+            "'\\x616263'::bytea, '-0.0'::double precision, 'mid'::sm_mood), "
+            "(3, NULL, 0, 0.0::real, ARRAY[2, 1], ARRAY[0.00], NULL, NULL, TIME '00:00:00', "
+            "INTERVAL '720:00:00', NULL, NULL, ''::bytea, 'Infinity'::double precision, 'high'::sm_mood), "
+            "(4, 32767, 100, 3.5::real, NULL, NULL, DATE '2026-06-15', TIMESTAMP '2026-06-15 12:00:00', "
+            "NULL, NULL, '550e8400-e29b-41d4-a716-446655440000'::uuid, '2025-12-31T23:59:59Z'::timestamptz, "
+            "NULL, '-Infinity'::double precision, NULL)"
         ),
     ]
     typed_queries = [
-        "SELECT id, arr, u, ts, raw, f FROM sm_typed ORDER BY arr ASC NULLS LAST, id ASC",
+        "SELECT id, s2, i4, r4, arr, dt, ts_plain, tm, iv, u, ts, raw, f, mood FROM sm_typed ORDER BY arr ASC NULLS LAST, id ASC",
         "SELECT id FROM sm_typed WHERE arr = ARRAY[1, 2, 3] ORDER BY id ASC",
         "SELECT id FROM sm_typed WHERE arr IS DISTINCT FROM ARRAY[1, NULL, 3] ORDER BY id ASC",
         "SELECT id FROM sm_typed WHERE decs = ARRAY[1.50, 2.00] ORDER BY id ASC",
         "SELECT id, ts FROM sm_typed ORDER BY ts ASC NULLS FIRST, id ASC",
+        "SELECT id, tm, iv, mood FROM sm_typed ORDER BY iv ASC NULLS LAST, tm ASC NULLS LAST, mood ASC NULLS LAST, id ASC",
         "SELECT id, u FROM sm_typed ORDER BY u ASC NULLS LAST, id ASC",
         "SELECT id, f FROM sm_typed ORDER BY f ASC NULLS LAST, id ASC",
         "SELECT id, raw FROM sm_typed WHERE raw IS DISTINCT FROM '\\x0001ff'::bytea ORDER BY id ASC",
@@ -1562,5 +1727,24 @@ def run_sqlsmith_fuzzer(
             else:
                 failed += 1
                 failures.append(f"[sqlsmith/typed/{qi}] seed={seed} {diff} | SQL: {q}")
+
+        # Live SQL PREPARE / EXECUTE / DEALLOCATE parity over pgwire against PG 19.
+        prep_sql = (
+            "PREPARE p_sm_typed(INTEGER, TEXT) AS "
+            "SELECT id, i4, mood FROM sm_typed WHERE i4 >= $1 OR mood::text = $2 ORDER BY id ASC"
+        )
+        exec_sql = "EXECUTE p_sm_typed(10, 'mid')"
+        pg_c.execute(prep_sql)
+        rz_c.execute(prep_sql)
+        pg_out = _exec_query(pg_c, psycopg_mod, exec_sql)
+        rz_out = _exec_query(rz_c, psycopg_mod, exec_sql)
+        pg_c.execute("DEALLOCATE p_sm_typed")
+        rz_c.execute("DEALLOCATE p_sm_typed")
+        diff = compare_fn(pg_out, rz_out, ordered=True, check_sqlstate=False, sql=exec_sql)
+        if diff is None:
+            passed += 1
+        else:
+            failed += 1
+            failures.append(f"[sqlsmith/prepare_execute] seed={seed} {diff} | SQL: {exec_sql}")
 
     return (passed, failed, failures, time.monotonic() - t0)

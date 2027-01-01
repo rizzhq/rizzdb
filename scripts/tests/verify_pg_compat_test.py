@@ -693,21 +693,39 @@ class Sqlsmith4WayTest(unittest.TestCase):
             so.ColumnInfo("raw", "bytea"),
             so.ColumnInfo("arr", "int_array"),
             so.ColumnInfo("pad", "text"),
+            so.ColumnInfo("tm", "time"),
+            so.ColumnInfo("iv", "interval"),
+            so.ColumnInfo("mood", "enum"),
+            so.ColumnInfo("dt", "date"),
+            so.ColumnInfo("u", "uuid"),
         )
         tables = [
             so.TableInfo("sm_users", cols),
             so.TableInfo("sm_items", cols),
             so.TableInfo("sm_empty", cols),
         ]
-        qs = so.generate_sqlsmith_queries(tables, seed=42, count=28)
-        self.assertEqual(len(qs), 28)
+        qs = so.generate_sqlsmith_queries(tables, seed=42, count=36)
+        self.assertEqual(len(qs), 36)
         # Reproducible for same seed.
-        self.assertEqual(qs, so.generate_sqlsmith_queries(tables, seed=42, count=28))
+        self.assertEqual(qs, so.generate_sqlsmith_queries(tables, seed=42, count=36))
         joined = "\n".join(qs)
         self.assertIn("sm_empty", joined)
         self.assertIn("ROW_NUMBER() OVER", joined)
         self.assertIn("corr_cnt", joined)
+        self.assertIn("LATERAL", joined)
+        self.assertIn("DISTINCT ON", joined)
+        self.assertIn("WITH TIES", joined)
         self.assertNotIn(".pad", joined)
+
+        # Fail-closed type normalization covers all SQL types and rejects unknown types loudly.
+        self.assertEqual(so.normalize_pg_type("USER-DEFINED", "sm_mood"), "enum")
+        self.assertEqual(so.normalize_pg_type("interval"), "interval")
+        self.assertEqual(so.normalize_pg_type("time without time zone"), "time")
+        self.assertEqual(so.normalize_pg_type("timestamp with time zone"), "timestamptz")
+        self.assertEqual(so.normalize_pg_type("date"), "date")
+        self.assertEqual(so.normalize_pg_type("uuid"), "uuid")
+        with self.assertRaises(ValueError):
+            so.normalize_pg_type("mystery_custom_type_xyz")
 
         rewritten = so.rewrite_unoptimized_sql(
             "WITH base AS (SELECT t0.id FROM sm_users t0) SELECT * FROM base JOIN sm_empty ON base.id = sm_empty.id",

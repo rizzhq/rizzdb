@@ -14,6 +14,7 @@ use std::path::Path;
 mod ast;
 mod baseline;
 mod clones;
+mod oracle_cov;
 mod render;
 #[cfg(test)]
 mod tests;
@@ -614,7 +615,8 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
     })
 }
 
-/// Fast coverage-only gate: verifies 100% core production file assignment and valid oracle paths.
+/// Fast coverage-only gate: verifies 100% core production file assignment, valid oracle paths,
+/// and semantic `DataType`/SQL-clause coverage across generative oracles.
 pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     let prod_files = collect_prod_files(root)?;
     let mut gaps = 0usize;
@@ -622,18 +624,20 @@ pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
         let oracles = evaluate_oracles(root, sub)?;
         gaps += oracles.iter().filter(|&&v| v == ".").count();
     }
+    let dt_count = oracle_cov::verify_oracle_coverage(root)?;
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s))\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {dt_count} DataTypes covered across oracles, {} open oracle gap(s))\n",
         SUBSYSTEMS.len(),
         prod_files.len(),
         gaps,
     ))
 }
 
-/// Full push gate: verifies 100% core file coverage, oracle paths, and no structural regression
-/// against [`RATCHET_REL_PATH`].
+/// Full push gate: verifies 100% core file coverage, oracle paths, semantic `DataType`/SQL-clause
+/// oracle coverage, and no structural regression against [`RATCHET_REL_PATH`].
 pub(crate) fn check_all(root: &Path) -> Result<String, String> {
     let report = build_report(root)?;
+    let dt_count = oracle_cov::verify_oracle_coverage(root)?;
     let ratchet_path = root.join(RATCHET_REL_PATH);
     let raw = std::fs::read_to_string(&ratchet_path).map_err(|e| {
         format!(
@@ -646,7 +650,7 @@ pub(crate) fn check_all(root: &Path) -> Result<String, String> {
     let files: usize = report.subsystems.iter().map(|r| r.files).sum();
     let gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {} open oracle gap(s), ratchet ok vs {RATCHET_REL_PATH})\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {dt_count} DataTypes covered across oracles, {} open oracle gap(s), ratchet ok vs {RATCHET_REL_PATH})\n",
         report.subsystems.len(),
         files,
         gaps,

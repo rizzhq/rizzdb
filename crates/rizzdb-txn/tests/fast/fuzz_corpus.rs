@@ -402,6 +402,41 @@ fn fuzz_corpus_core_parsers_replay_and_mutations() {
             .unwrap()
             .is_ok()
     );
+    assert!(
+        rizzdb_core::TimeMicros::parse(std::str::from_utf8(&files["time_text"][1..]).unwrap())
+            .is_ok()
+    );
+    assert!(
+        rizzdb_core::Interval::parse(std::str::from_utf8(&files["interval_text"][1..]).unwrap())
+            .is_ok()
+    );
+    assert!(
+        rizzdb_core::TimeZone::parse(std::str::from_utf8(&files["timezone_name"][1..]).unwrap())
+            .is_ok()
+    );
+    let enum_def = rizzdb_txn::testing::fuzz_core_enum_def();
+    let enum_lookup_fn =
+        |id: rizzdb_core::EnumTypeId| (id == enum_def.id).then(|| std::sync::Arc::clone(&enum_def));
+    let enum_lookup: rizzdb_core::ctx::EnumLookup<'_> = &enum_lookup_fn;
+    assert!(
+        rizzdb_core::ArrayVal::parse_pg_text_with_enums(
+            rizzdb_core::ArrayElemType::Enum(enum_def.id),
+            std::str::from_utf8(&files["array_text_enum"][1..]).unwrap(),
+            &rizzdb_core::TimeZone::Utc,
+            enum_lookup,
+        )
+        .is_ok()
+    );
+    for seed_name in ["pg_binary_time", "pg_binary_interval", "pg_binary_enum"] {
+        let raw = &files[seed_name][1..];
+        let o = i32::from_be_bytes(raw[..4].try_into().unwrap());
+        assert!(
+            rizzdb_core::DataType::decode_pg_binary_oid_with_enums(o, &raw[4..], enum_lookup)
+                .unwrap()
+                .is_ok(),
+            "seed `{seed_name}` failed binary OID decode"
+        );
+    }
 
     run_decoder_fuzz_suite(
         "core_parsers",

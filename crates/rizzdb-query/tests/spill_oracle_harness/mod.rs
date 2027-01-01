@@ -50,7 +50,7 @@ impl SpillScale {
         third_rows: 48,
         blob_bytes: 512,
         tight_pool_bytes: 128 * 1024,
-        query_count: 15,
+        query_count: 28,
         use_free_allowance: false,
     };
 
@@ -61,9 +61,54 @@ impl SpillScale {
         third_rows: 400,
         blob_bytes: 320,
         tight_pool_bytes: 448 * 1024,
-        query_count: 26,
+        query_count: 34,
         use_free_allowance: true,
     };
+}
+
+/// Compile-time exhaustive per-[`rizzdb_core::DataType`] SQL fixture (`(ddl_type, lit_a, lit_b)`)
+/// used by the spill-equivalence oracle to exercise every `DataType` variant through `.spl` spill
+/// files with zero wildcard (`_`) or skip arms.
+fn spill_oracle_type_fixture(
+    dt: rizzdb_core::DataType,
+) -> (&'static str, &'static str, &'static str) {
+    use rizzdb_core::DataType;
+    match dt {
+        DataType::Int16 => ("SMALLINT", "-5", "19"),
+        DataType::Int32 => ("INTEGER", "-123", "456"),
+        DataType::Int64 => ("BIGINT", "-99999", "88888"),
+        DataType::Float32 => ("REAL", "1.25::real", "-3.5::real"),
+        DataType::Float64 => ("DOUBLE PRECISION", "2.75", "-0.5"),
+        DataType::Bool => ("BOOLEAN", "TRUE", "FALSE"),
+        DataType::Text => ("TEXT", "'spill-a'", "'spill-b'"),
+        DataType::Json => ("JSONB", "'{\"s\":1}'::jsonb", "'{\"s\":2}'::jsonb"),
+        DataType::Decimal { .. } => ("NUMERIC(12, 2)", "42.50", "-17.25"),
+        DataType::Date => ("DATE", "DATE '2026-03-08'", "DATE '2026-11-01'"),
+        DataType::Timestamp => (
+            "TIMESTAMP",
+            "TIMESTAMP '2026-03-08 02:30:00'",
+            "TIMESTAMP '2026-11-01 01:30:00'",
+        ),
+        DataType::Bytes => ("BYTEA", "'\\xdeadbeef'::bytea", "'\\x010203'::bytea"),
+        DataType::Uuid => (
+            "UUID",
+            "'550e8400-e29b-41d4-a716-446655440000'::uuid",
+            "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'::uuid",
+        ),
+        DataType::Timestamptz => (
+            "TIMESTAMPTZ",
+            "TIMESTAMPTZ '2026-03-08 07:30:00+00'",
+            "TIMESTAMPTZ '2026-11-01 05:30:00+00'",
+        ),
+        DataType::Interval => ("INTERVAL", "INTERVAL '1 mon'", "INTERVAL '30 days'"),
+        DataType::Time => ("TIME", "TIME '06:30:15.5'", "TIME '23:59:59'"),
+        DataType::Enum(_) => (
+            "spill_stage",
+            "'alpha'::spill_stage",
+            "'gamma'::spill_stage",
+        ),
+        DataType::Array(_) => ("INTEGER[]", "ARRAY[10, 20]", "ARRAY[20, 30]"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +116,15 @@ enum OpFamily {
     OrderBy,
     GroupBy,
     Distinct,
+    DistinctOn,
     Union,
     SetOp,
     Join2Way,
     RightFullJoin,
     Join3Way,
+    Lateral,
+    FetchWithTies,
+    TypedSpill,
     Window,
     WithRecursive,
     Correlated,
@@ -263,7 +312,45 @@ fn build_dataset(
 
     execute_sql(
         &engine,
-        "CREATE TABLE t_main (id INT PRIMARY KEY, grp INT, tag TEXT, amt DECIMAL(12, 2), body TEXT, raw BYTEA, flag BOOL)",
+        "CREATE TYPE spill_stage AS ENUM ('alpha', 'beta', 'gamma')",
+    )
+    .expect("create spill_stage enum");
+    {
+        let mut all_types: Vec<rizzdb_core::DataType> =
+            rizzdb_core::DataType::SCALAR_SAMPLE_TYPES.to_vec();
+        all_types.push(rizzdb_core::DataType::Array(
+            rizzdb_core::ArrayElemType::Int32,
+        ));
+        let mut cols = vec!["id INT PRIMARY KEY".to_owned(), "pad TEXT".to_owned()];
+        let mut row_a = vec!["1".to_owned(), "'p1'".to_owned()];
+        let mut row_b = vec!["2".to_owned(), "'p2'".to_owned()];
+        let mut row_n = vec!["3".to_owned(), "NULL".to_owned()];
+        for (idx, dt) in all_types.into_iter().enumerate() {
+            let (ddl_ty, lit_a, lit_b) = spill_oracle_type_fixture(dt);
+            cols.push(format!("c{idx} {ddl_ty}"));
+            row_a.push(lit_a.to_owned());
+            row_b.push(lit_b.to_owned());
+            row_n.push("NULL".to_owned());
+        }
+        execute_sql(
+            &engine,
+            &format!("CREATE TABLE t_all_types ({})", cols.join(", ")),
+        )
+        .expect("create t_all_types");
+        execute_sql(
+            &engine,
+            &format!(
+                "INSERT INTO t_all_types VALUES ({}), ({}), ({})",
+                row_a.join(", "),
+                row_b.join(", "),
+                row_n.join(", ")
+            ),
+        )
+        .expect("seed t_all_types");
+    }
+    execute_sql(
+        &engine,
+        "CREATE TABLE t_main (id INT PRIMARY KEY, grp INT, tag TEXT, amt DECIMAL(12, 2), body TEXT, raw BYTEA, flag BOOL, stage spill_stage, tod TIME, dur INTERVAL, ts_tz TIMESTAMPTZ)",
     )
     .expect("create t_main");
     execute_sql(
@@ -280,6 +367,29 @@ fn build_dataset(
     let key_domain = (scale.main_rows / 4).max(32) as i64;
     let null_mod = rng.random_range(7..=15) as usize;
     let skew_hot_key = rng.random_range(1..=5) as i64;
+    let stages = [
+        "'alpha'::spill_stage",
+        "'beta'::spill_stage",
+        "'gamma'::spill_stage",
+    ];
+    let tods = [
+        "TIME '00:00:00'",
+        "TIME '08:15:30.25'",
+        "TIME '14:45:00'",
+        "TIME '23:59:59'",
+    ];
+    let durs = [
+        "INTERVAL '1 mon'",
+        "INTERVAL '30 days'",
+        "INTERVAL '720:00:00'",
+        "INTERVAL '2 days 03:04:05'",
+    ];
+    let tstzs = [
+        "TIMESTAMPTZ '2026-03-08 07:30:00+00'",
+        "TIMESTAMPTZ '2026-06-15 18:45:00+00'",
+        "TIMESTAMPTZ '2026-11-01 05:30:00+00'",
+        "TIMESTAMPTZ '2026-12-31 23:30:00+00'",
+    ];
 
     let mut main_vals = Vec::with_capacity(scale.main_rows);
     for i in 0..scale.main_rows {
@@ -318,8 +428,28 @@ fn build_dataset(
             1 | 2 => "TRUE",
             _ => "FALSE",
         };
+        let stage_sql = if i % 17 == 0 {
+            "NULL"
+        } else {
+            stages[i % stages.len()]
+        };
+        let tod_sql = if i % 11 == 0 {
+            "NULL"
+        } else {
+            tods[i % tods.len()]
+        };
+        let dur_sql = if i % 13 == 0 {
+            "NULL"
+        } else {
+            durs[i % durs.len()]
+        };
+        let tstz_sql = if i % 15 == 0 {
+            "NULL"
+        } else {
+            tstzs[i % tstzs.len()]
+        };
         main_vals.push(format!(
-            "({i}, {grp_sql}, {tag_sql}, {amt_sql}, {body_sql}, '\\x{raw_hex}'::bytea, {flag_sql})"
+            "({i}, {grp_sql}, {tag_sql}, {amt_sql}, {body_sql}, '\\x{raw_hex}'::bytea, {flag_sql}, {stage_sql}, {tod_sql}, {dur_sql}, {tstz_sql})"
         ));
     }
     insert_chunked(&engine, "t_main", &main_vals);
@@ -682,10 +812,36 @@ fn generate_queries(rng: &mut StdRng, count: usize) -> Vec<GeneratedQuery> {
             ordered: true,
             sql: "SELECT id, body, generate_series(1, 2) AS gs FROM t_main ORDER BY body DESC NULLS LAST, id ASC, gs ASC".to_owned(),
         },
+        // Spilled DISTINCT ON over wide rows carrying ENUM and INTERVAL payloads.
+        GeneratedQuery {
+            family: OpFamily::DistinctOn,
+            ordered: true,
+            sql: "SELECT DISTINCT ON (body) body, id, grp, stage, dur FROM t_main ORDER BY body ASC NULLS LAST, amt DESC NULLS LAST, id ASC".to_owned(),
+        },
+        // Spilled LATERAL join + outer sort over wide rows.
+        GeneratedQuery {
+            family: OpFamily::Lateral,
+            ordered: true,
+            sql: "SELECT l.id, l.body, lat.max_w FROM t_main l LEFT JOIN LATERAL (SELECT MAX(r.weight) AS max_w FROM t_right r WHERE r.k = l.grp) lat ON TRUE ORDER BY l.body DESC NULLS LAST, l.id ASC".to_owned(),
+        },
+        // Spilled FETCH FIRST ... ROWS WITH TIES over peer ties with wide payload.
+        GeneratedQuery {
+            family: OpFamily::FetchWithTies,
+            ordered: false,
+            sql: "SELECT id, grp, body, stage, tod FROM t_main ORDER BY grp ASC NULLS LAST FETCH FIRST 45 ROWS WITH TIES".to_owned(),
+        },
+        // Spilled typed sort with row constructor predicate and INTERVAL/TIME/ENUM/TIMESTAMPTZ keys.
+        GeneratedQuery {
+            family: OpFamily::TypedSpill,
+            ordered: true,
+            sql: "SELECT id, grp, body, stage, tod, dur, ts_tz FROM t_main WHERE (grp, id) >= (0, 0) OR grp IS NULL ORDER BY dur ASC NULLS LAST, tod DESC NULLS FIRST, stage ASC NULLS LAST, ts_tz ASC NULLS LAST, body ASC NULLS LAST, id ASC".to_owned(),
+        },
     ];
     queries.extend(all_window_func_spill_queries());
 
-    let order_cols = ["grp", "tag", "amt", "body", "flag"];
+    let order_cols = [
+        "grp", "tag", "amt", "body", "flag", "stage", "tod", "dur", "ts_tz",
+    ];
     let dirs = ["ASC", "DESC"];
     let nulls = ["NULLS FIRST", "NULLS LAST"];
 
@@ -920,10 +1076,14 @@ pub fn run_spill_equivalence_seed(seed: u64, storage: RowStorage, scale: SpillSc
         "OrderBy",
         "GroupBy",
         "Distinct",
+        "DistinctOn",
         "Union",
         "SetOp",
         "Join2Way",
         "RightFullJoin",
+        "Lateral",
+        "FetchWithTies",
+        "TypedSpill",
         "Window",
         "WithRecursive",
     ] {

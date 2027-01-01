@@ -14,11 +14,63 @@ use crate::{Database, DatabaseConfig, Error, QueryRows, StorageKind, Value};
 
 const MAX_FUZZ_BYTES: usize = 16 * 1024;
 const MAX_DML_OPS: usize = 24;
-const MAX_QUERIES: usize = 12;
+const MAX_QUERIES: usize = 14;
 
 /// Small domain of SQL string tags so joins, predicates, and `GROUP BY` frequently hit matches.
 const TAGS: [&str; 6] = ["alpha", "beta", "gamma", "delta", "quantum", "ledger"];
 const TIERS: [&str; 3] = ["gold", "silver", "bronze"];
+const TIMES: [&str; 4] = ["00:00:00", "08:15:30.25", "12:00:00", "23:59:59"];
+const INTERVALS: [&str; 4] = ["1 mon", "30 days", "720:00:00", "1 day 02:30:00"];
+const TSTZ_LITS: [&str; 4] = [
+    "2026-03-08 07:30:00+00",
+    "2026-06-15 18:45:00+00",
+    "2026-11-01 05:30:00+00",
+    "2026-12-31 23:30:00+00",
+];
+const TIMEZONES: [&str; 4] = ["UTC", "America/New_York", "Asia/Kolkata", "Pacific/Chatham"];
+
+/// Compile-time exhaustive per-[`rizzdb_core::DataType`] SQL fixture (`(ddl_type, lit_a, lit_b)`)
+/// used to build and query the `t_all_types` differential witness table.
+///
+/// Adding a new `DataType` variant fails compilation and `cargo xtask health --check` until
+/// covered here with zero wildcard (`_`) or empty arms.
+fn sql_structured_type_fixture(
+    dt: rizzdb_core::DataType,
+) -> (&'static str, &'static str, &'static str) {
+    use rizzdb_core::DataType;
+    match dt {
+        DataType::Int16 => ("SMALLINT", "-7", "12"),
+        DataType::Int32 => ("INTEGER", "-100", "42"),
+        DataType::Int64 => ("BIGINT", "-10000", "9001"),
+        DataType::Float32 => ("REAL", "1.5::real", "2.25::real"),
+        DataType::Float64 => ("DOUBLE PRECISION", "3.5", "-0.25"),
+        DataType::Bool => ("BOOLEAN", "TRUE", "FALSE"),
+        DataType::Text => ("TEXT", "'alpha'", "'beta'"),
+        DataType::Json => ("JSONB", "'{\"k\":1}'::jsonb", "'{\"k\":2}'::jsonb"),
+        DataType::Decimal { .. } => ("NUMERIC(12, 2)", "12.34", "-5.50"),
+        DataType::Date => ("DATE", "DATE '2026-03-08'", "DATE '2026-11-01'"),
+        DataType::Timestamp => (
+            "TIMESTAMP",
+            "TIMESTAMP '2026-03-08 02:30:00'",
+            "TIMESTAMP '2026-11-01 01:30:00'",
+        ),
+        DataType::Bytes => ("BYTEA", "'\\xdeadbeef'::bytea", "'\\x00ff'::bytea"),
+        DataType::Uuid => (
+            "UUID",
+            "'550e8400-e29b-41d4-a716-446655440000'::uuid",
+            "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'::uuid",
+        ),
+        DataType::Timestamptz => (
+            "TIMESTAMPTZ",
+            "TIMESTAMPTZ '2026-03-08 07:30:00+00'",
+            "TIMESTAMPTZ '2026-11-01 05:30:00+00'",
+        ),
+        DataType::Interval => ("INTERVAL", "INTERVAL '1 mon'", "INTERVAL '30 days'"),
+        DataType::Time => ("TIME", "TIME '08:15:30.125'", "TIME '23:59:59'"),
+        DataType::Enum(_) => ("fuzz_tier", "'bronze'::fuzz_tier", "'gold'::fuzz_tier"),
+        DataType::Array(_) => ("INTEGER[]", "ARRAY[1, 2]", "ARRAY[2, 3]"),
+    }
+}
 
 /// Optional index configuration enabled on the fuzz schema before running DML/queries.
 #[derive(Clone, Copy, Debug, Arbitrary)]
@@ -27,6 +79,8 @@ struct IndexSetup {
     bitmap_t1_tag: bool,
     fts_t1_tag: bool,
     ordered_t2_t1id: bool,
+    partial_t1_active: bool,
+    expr_t1_lower_tag: bool,
 }
 
 /// Binary comparison operator used in generated SQL predicates.
@@ -64,6 +118,7 @@ enum AtomPred {
     GrpIn { a: u8, b: u8, c: u8 },
     ValBetween { lo: i8, hi: i8 },
     JsonTierEq { tier_idx: u8 },
+    MoodCmp { op: CmpOp, tier_idx: u8 },
 }
 
 impl AtomPred {
@@ -108,6 +163,10 @@ impl AtomPred {
             Self::JsonTierEq { tier_idx } => {
                 let tier = TIERS[usize::from(tier_idx) % TIERS.len()];
                 let _ = write!(out, "{p}meta.tier = '{tier}'");
+            }
+            Self::MoodCmp { op, tier_idx } => {
+                let tier = TIERS[usize::from(tier_idx) % TIERS.len()];
+                let _ = write!(out, "{p}mood {} '{tier}'::fuzz_tier", op.as_sql());
             }
         }
     }
@@ -181,6 +240,12 @@ enum DmlOp {
     DeleteT2 {
         id_mod: u8,
     },
+    UpdateT1FromT2 {
+        grp_mod: u8,
+    },
+    DeleteT2UsingT1 {
+        grp_mod: u8,
+    },
     SavepointBlock {
         id: u8,
         grp: u8,
@@ -239,6 +304,25 @@ enum QueryOp {
     SetOp {
         kind: u8,
     },
+    LateralJoin {
+        pred: Option<AtomPred>,
+    },
+    DistinctOn {
+        desc: bool,
+    },
+    RowConstructor {
+        grp_rhs: u8,
+        val_rhs: i8,
+    },
+    FetchWithTies {
+        lim: u8,
+    },
+    AllTypesAndTz {
+        tz_idx: u8,
+    },
+    PrepareExecute {
+        min_grp: u8,
+    },
 }
 
 /// Complete structure-aware SQL program derived via [`arbitrary::Arbitrary`].
@@ -251,8 +335,32 @@ pub struct StructuredSqlProgram {
 
 impl StructuredSqlProgram {
     fn render_setup(&self) -> Vec<String> {
+        let mut all_types: Vec<rizzdb_core::DataType> =
+            rizzdb_core::DataType::SCALAR_SAMPLE_TYPES.to_vec();
+        all_types.push(rizzdb_core::DataType::Array(
+            rizzdb_core::ArrayElemType::Int32,
+        ));
+        let mut col_defs = vec!["id INT PRIMARY KEY".to_owned()];
+        let mut row1_vals = vec!["1".to_owned()];
+        let mut row2_vals = vec!["2".to_owned()];
+        let mut row3_vals = vec!["3".to_owned()];
+        for (idx, dt) in all_types.into_iter().enumerate() {
+            let (ddl_ty, lit_a, lit_b) = sql_structured_type_fixture(dt);
+            col_defs.push(format!("c{idx} {ddl_ty}"));
+            row1_vals.push(lit_a.to_owned());
+            row2_vals.push(lit_b.to_owned());
+            row3_vals.push("NULL".to_owned());
+        }
         let mut stmts = vec![
-            "CREATE TABLE t1 (id INT PRIMARY KEY, grp INT NOT NULL, val INT, tag TEXT NOT NULL, flag BOOL NOT NULL, meta JSON NOT NULL)".to_owned(),
+            "CREATE TYPE fuzz_tier AS ENUM ('bronze', 'silver', 'gold')".to_owned(),
+            format!("CREATE TABLE t_all_types ({})", col_defs.join(", ")),
+            format!(
+                "INSERT INTO t_all_types VALUES ({}), ({}), ({})",
+                row1_vals.join(", "),
+                row2_vals.join(", "),
+                row3_vals.join(", ")
+            ),
+            "CREATE TABLE t1 (id INT PRIMARY KEY, grp INT NOT NULL, val INT, tag TEXT NOT NULL, flag BOOL NOT NULL, meta JSON NOT NULL, mood fuzz_tier NOT NULL DEFAULT 'bronze', tod TIME, dur INTERVAL, ts_tz TIMESTAMPTZ)".to_owned(),
             "CREATE TABLE t2 (id INT PRIMARY KEY, t1_id INT NOT NULL, score INT, note TEXT NOT NULL)".to_owned(),
         ];
         if self.indexes.ordered_t1_grp_val {
@@ -270,6 +378,17 @@ impl StructuredSqlProgram {
         if self.indexes.ordered_t2_t1id {
             stmts.push(
                 "CREATE INDEX idx_t2_t1id ON t2 USING ORDERED (t1_id ASC, id ASC)".to_owned(),
+            );
+        }
+        if self.indexes.partial_t1_active {
+            stmts.push(
+                "CREATE INDEX idx_t1_partial_flag ON t1 USING ORDERED (grp ASC, id ASC) WHERE flag = TRUE"
+                    .to_owned(),
+            );
+        }
+        if self.indexes.expr_t1_lower_tag {
+            stmts.push(
+                "CREATE INDEX idx_t1_expr_lower_tag ON t1 USING ORDERED (LOWER(tag))".to_owned(),
             );
         }
         stmts
@@ -301,15 +420,19 @@ fn render_dml(op: &DmlOp) -> Vec<String> {
             let flag_s = if *flag { "TRUE" } else { "FALSE" };
             let tier = TIERS[usize::from(*tier_idx) % TIERS.len()];
             let meta = format!(r#"{{"tier":"{tier}","rank":{}}}"#, grp_v);
+            let tod = TIMES[usize::from(*id) % TIMES.len()];
+            let dur = INTERVALS[usize::from(*grp) % INTERVALS.len()];
+            let tstz = TSTZ_LITS[usize::from(*tag_idx) % TSTZ_LITS.len()];
             let suffix = if *on_conflict_update {
                 format!(
-                    " ON CONFLICT (id) DO UPDATE SET grp = {grp_v}, val = {val_s}, tag = '{tag}'"
+                    " ON CONFLICT (id) DO UPDATE SET grp = {grp_v}, val = {val_s}, tag = '{tag}', mood = '{tier}'::fuzz_tier"
                 )
             } else {
                 " ON CONFLICT DO NOTHING".to_owned()
             };
             vec![format!(
-                "INSERT INTO t1 (id, grp, val, tag, flag, meta) VALUES ({id_v}, {grp_v}, {val_s}, '{tag}', {flag_s}, '{meta}'){suffix}"
+                "INSERT INTO t1 (id, grp, val, tag, flag, meta, mood, tod, dur, ts_tz) \
+                 VALUES ({id_v}, {grp_v}, {val_s}, '{tag}', {flag_s}, '{meta}', '{tier}'::fuzz_tier, TIME '{tod}', INTERVAL '{dur}', TIMESTAMPTZ '{tstz}'){suffix}"
             )]
         }
         DmlOp::InsertT2 {
@@ -352,6 +475,19 @@ fn render_dml(op: &DmlOp) -> Vec<String> {
         }
         DmlOp::DeleteT2 { id_mod } => {
             vec![format!("DELETE FROM t2 WHERE id = {}", id_mod % 32)]
+        }
+        DmlOp::UpdateT1FromT2 { grp_mod } => {
+            let g = i64::from(*grp_mod % 8);
+            vec![format!(
+                "UPDATE t1 SET val = COALESCE(t1.val, 0) + COALESCE(t2.score, 1) \
+                 FROM t2 WHERE t1.id = t2.t1_id AND t1.grp <= {g}"
+            )]
+        }
+        DmlOp::DeleteT2UsingT1 { grp_mod } => {
+            let g = i64::from(*grp_mod % 8);
+            vec![format!(
+                "DELETE FROM t2 USING t1 WHERE t2.t1_id = t1.id AND t1.grp = {g}"
+            )]
         }
         DmlOp::SavepointBlock {
             id,
@@ -566,6 +702,51 @@ fn render_query(op: &QueryOp, has_fts: bool) -> Option<(String, bool)> {
             );
             Some((sql, true))
         }
+        QueryOp::LateralJoin { pred } => {
+            let where_clause = pred.as_ref().map_or(String::new(), |p| {
+                let mut s = String::from(" WHERE ");
+                p.render("a", &mut s);
+                s
+            });
+            let sql = format!(
+                "SELECT a.id, a.mood, l.top_score \
+                 FROM t1 a LEFT JOIN LATERAL \
+                 (SELECT b.score AS top_score FROM t2 b WHERE b.t1_id = a.id ORDER BY b.score DESC NULLS LAST, b.id ASC LIMIT 1) l ON TRUE\
+                 {where_clause} ORDER BY a.id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::DistinctOn { desc } => {
+            let dir = if *desc { "DESC" } else { "ASC" };
+            let sql = format!(
+                "SELECT DISTINCT ON (grp) grp, id, val, mood, dur FROM t1 \
+                 ORDER BY grp ASC, val {dir} NULLS LAST, id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::RowConstructor { grp_rhs, val_rhs } => {
+            let g = i64::from(*grp_rhs % 8);
+            let v = i64::from(*val_rhs) % 40;
+            let sql = format!(
+                "SELECT id, grp, val, mood FROM t1 WHERE (grp, COALESCE(val, 0)) > ({g}, {v}) ORDER BY id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::FetchWithTies { lim } => {
+            let n = usize::from(*lim % 6) + 1;
+            let sql = format!(
+                "SELECT id, grp, val FROM t1 ORDER BY grp ASC FETCH FIRST {n} ROWS WITH TIES"
+            );
+            Some((sql, false))
+        }
+        QueryOp::AllTypesAndTz { tz_idx } => {
+            let tz = TIMEZONES[usize::from(*tz_idx) % TIMEZONES.len()];
+            let sql = format!(
+                "SELECT id, mood, tod, dur, ts_tz AT TIME ZONE '{tz}' AS local_ts FROM t1 ORDER BY id ASC"
+            );
+            Some((sql, true))
+        }
+        QueryOp::PrepareExecute { .. } => None,
     }
 }
 
@@ -576,6 +757,7 @@ fn canonical_rows(rows: &QueryRows, ordered: bool) -> Vec<Vec<String>> {
             (0..rows.columns().len())
                 .map(|c| match r.at(c) {
                     Some(Value::Float64(f)) if f.get().is_nan() => "NaN".to_owned(),
+                    Some(Value::Float32(f)) if f.get().is_nan() => "NaN".to_owned(),
                     Some(v) => format!("{v:?}"),
                     None => "MISSING".to_owned(),
                 })
@@ -641,15 +823,66 @@ pub fn fuzz_sql_structured_bytes(data: &[u8]) {
             );
         }
     }
-    drop(conn_row);
-    drop(conn_col);
+
+    // Always verify the exhaustive `t_all_types` witness table across row vs column storage.
+    let all_types_sql = "SELECT * FROM t_all_types ORDER BY id ASC";
+    match (conn_row.query(all_types_sql), conn_col.query(all_types_sql)) {
+        (Ok(rows1), Ok(rows2)) => {
+            assert_eq!(
+                canonical_rows(&rows1, true),
+                canonical_rows(&rows2, true),
+                "all-types differential mismatch"
+            );
+        }
+        (a, b) => panic!("all-types query failed: row={a:?} col={b:?}"),
+    }
 
     for q in prog.queries.iter().take(MAX_QUERIES) {
+        if let QueryOp::AllTypesAndTz { tz_idx } = q {
+            let tz = TIMEZONES[usize::from(*tz_idx) % TIMEZONES.len()];
+            let set_tz = format!("SET TIME ZONE '{tz}'");
+            assert_eq!(
+                conn_row.execute(&set_tz).is_ok(),
+                conn_col.execute(&set_tz).is_ok(),
+                "SET TIME ZONE parity mismatch on `{set_tz}`"
+            );
+        }
+        if let QueryOp::PrepareExecute { min_grp } = q {
+            let g = i64::from(*min_grp % 8);
+            let prep_sql = "PREPARE p_fuzz(INT) AS SELECT id, grp, val, mood FROM t1 WHERE grp >= $1 ORDER BY id ASC";
+            let exec_sql = format!("EXECUTE p_fuzz({g})");
+            let dealloc_sql = "DEALLOCATE p_fuzz";
+            assert_eq!(
+                conn_row.execute(prep_sql).is_ok(),
+                conn_col.execute(prep_sql).is_ok()
+            );
+            let r1 = conn_row.query(&exec_sql);
+            let r2 = conn_col.query(&exec_sql);
+            let _ = conn_row.execute(dealloc_sql);
+            let _ = conn_col.execute(dealloc_sql);
+            assert_eq!(
+                db_col.metrics().query_memory_used_bytes,
+                0,
+                "query memory leaked after `{exec_sql}`"
+            );
+            match (r1, r2) {
+                (Ok(rows1), Ok(rows2)) => {
+                    assert_eq!(
+                        canonical_rows(&rows1, true),
+                        canonical_rows(&rows2, true),
+                        "PREPARE/EXECUTE differential mismatch on `{exec_sql}`"
+                    );
+                }
+                (Ok(_), Err(Error::MemoryBudgetExceeded { .. })) | (Err(_), Err(_)) => {}
+                (a, b) => panic!("PREPARE/EXECUTE error mismatch: row={a:?} col={b:?}"),
+            }
+            continue;
+        }
         let Some((sql, ordered)) = render_query(q, prog.indexes.fts_t1_tag) else {
             continue;
         };
-        let r1 = db_row.query(&sql);
-        let r2 = db_col.query(&sql);
+        let r1 = conn_row.query(&sql);
+        let r2 = conn_col.query(&sql);
         assert_eq!(
             db_col.metrics().query_memory_used_bytes,
             0,
@@ -706,6 +939,14 @@ pub fn seed_corpus_sql_structured() -> Vec<(&'static str, Vec<u8>)> {
             vec![
                 1, 1, 0, 1, 4, 0, 1, 1, 1, 12, 0, 1, 0, 0, 2, 1, 1, 24, 1, 0, 1, 0, 3, 2, 1, 36, 2,
                 1, 0, 1, 4, 1, 1, 15, 0, 4, 6, 0, 1, 1, 7, 5, 1, 8, 0, 1, 0, 9, 0, 9, 1,
+            ],
+        ),
+        (
+            "sql_structured_seed_lateral_distinct_on_ties_prepare",
+            vec![
+                1, 1, 1, 1, 1, 1, 6, 0, 1, 1, 1, 10, 0, 1, 0, 1, 0, 2, 2, 1, 20, 1, 0, 1, 1, 0, 3,
+                1, 1, 30, 2, 1, 2, 0, 1, 1, 1, 1, 15, 0, 0, 5, 3, 6, 2, 10, 0, 11, 1, 12, 1, 5, 13,
+                2, 14, 1, 15, 1,
             ],
         ),
     ]

@@ -2401,7 +2401,7 @@ def main(argv: list[str] | None = None) -> int:
                         args.server_bin,
                         extra_args=(
                             "--memory-budget-mb",
-                            "2",
+                            "16",
                             "--query-memory-limit-mb",
                             "1",
                             "--write-set-spill-bytes",

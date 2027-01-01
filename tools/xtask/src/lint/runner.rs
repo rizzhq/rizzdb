@@ -264,6 +264,10 @@ impl<'a> Lint<'a> {
         let skip = [
             self.root.join("crates/rizzdb-core/src/value.rs"),
             self.root.join("crates/rizzdb-core/src/array_val.rs"),
+            // Test-support fuzz harnesses that intentionally match every DataType exhaustively
+            // (enforced by `health::oracle_cov`).
+            self.root.join("crates/rizzdb/src/testing.rs"),
+            self.root.join("crates/rizzdb-txn/src/testing/fuzz.rs"),
         ];
         let bench = self.root.join("crates/rizzdb-bench");
         let all_srcs = crate_srcs(self.root)?;

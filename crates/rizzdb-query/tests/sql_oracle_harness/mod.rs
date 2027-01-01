@@ -88,9 +88,29 @@ impl DifferentialCluster {
     }
 
     fn verify_query(&self, seed: u64, phase: &str, sql: &str, ordered: bool, float_fuzzy: bool) {
+        self.verify_query_in_tz(
+            seed,
+            phase,
+            sql,
+            ordered,
+            float_fuzzy,
+            &rizzdb_core::TimeZone::Utc,
+        );
+    }
+
+    fn verify_query_in_tz(
+        &self,
+        seed: u64,
+        phase: &str,
+        sql: &str,
+        ordered: bool,
+        float_fuzzy: bool,
+        tz: &rizzdb_core::TimeZone,
+    ) {
         let ro_row = self.row_engine.begin_read_only();
         let ro_col = self.col_engine.begin_read_only();
         let ro_ref_tx = self.ref_engine.begin_read_only();
+        let stmt = Arc::new(Statement::new().with_time_zone(tz.clone()));
 
         let prepared = prepare_sql(sql).unwrap_or_else(|e| {
             panic!("seed={seed} [{phase}] prepare_sql failed: {e}\nSQL: {sql}")
@@ -99,15 +119,21 @@ impl DifferentialCluster {
             .describe(&ro_row)
             .unwrap_or_else(|e| panic!("seed={seed} [{phase}] describe failed: {e}\nSQL: {sql}"));
 
-        let rs_row = prepared.query(&ro_row, &[]).unwrap_or_else(|e| {
-            panic!("seed={seed} [{phase}] row_engine query failed: {e}\nSQL: {sql}")
-        });
-        let rs_col = execute_sql_query(&ro_col, sql).unwrap_or_else(|e| {
-            panic!("seed={seed} [{phase}] col_engine query failed: {e}\nSQL: {sql}")
-        });
-        let rs_scan = execute_sql_query(&ro_ref_tx, sql).unwrap_or_else(|e| {
-            panic!("seed={seed} [{phase}] scan_oracle query failed: {e}\nSQL: {sql}")
-        });
+        let rs_row = stmt
+            .run(&ro_row, || prepared.query(&ro_row, &[]))
+            .unwrap_or_else(|e| {
+                panic!("seed={seed} [{phase}] row_engine query failed: {e}\nSQL: {sql}")
+            });
+        let rs_col = stmt
+            .run(&ro_col, || execute_sql_query(&ro_col, sql))
+            .unwrap_or_else(|e| {
+                panic!("seed={seed} [{phase}] col_engine query failed: {e}\nSQL: {sql}")
+            });
+        let rs_scan = stmt
+            .run(&ro_ref_tx, || execute_sql_query(&ro_ref_tx, sql))
+            .unwrap_or_else(|e| {
+                panic!("seed={seed} [{phase}] scan_oracle query failed: {e}\nSQL: {sql}")
+            });
 
         // 1. Output column names, DataTypes, and PostgreSQL wire OIDs must match across all 3 paths.
         assert_eq!(
@@ -144,12 +170,16 @@ impl DifferentialCluster {
 
         // 2. Empty / LIMIT 0 result must preserve exact column names, DataTypes, and wire OIDs.
         let lim0_sql = make_limit_zero_sql(sql);
-        let rs_lim0_row = execute_sql_query(&ro_row, &lim0_sql).unwrap_or_else(|e| {
-            panic!("seed={seed} [{phase}] LIMIT 0 failed on row_engine: {e}\nSQL: {lim0_sql}")
-        });
-        let rs_lim0_col = execute_sql_query(&ro_col, &lim0_sql).unwrap_or_else(|e| {
-            panic!("seed={seed} [{phase}] LIMIT 0 failed on col_engine: {e}\nSQL: {lim0_sql}")
-        });
+        let rs_lim0_row = stmt
+            .run(&ro_row, || execute_sql_query(&ro_row, &lim0_sql))
+            .unwrap_or_else(|e| {
+                panic!("seed={seed} [{phase}] LIMIT 0 failed on row_engine: {e}\nSQL: {lim0_sql}")
+            });
+        let rs_lim0_col = stmt
+            .run(&ro_col, || execute_sql_query(&ro_col, &lim0_sql))
+            .unwrap_or_else(|e| {
+                panic!("seed={seed} [{phase}] LIMIT 0 failed on col_engine: {e}\nSQL: {lim0_sql}")
+            });
         assert_eq!(rs_lim0_row.row_count(), 0);
         assert_eq!(rs_lim0_col.row_count(), 0);
         assert_eq!(
@@ -187,8 +217,51 @@ impl DifferentialCluster {
     }
 }
 
+/// Compile-time exhaustive per-[`rizzdb_core::DataType`] SQL fixture (`(ddl_type, lit_a, lit_b)`)
+/// used to construct `all_types_oracle` across row, column, and full-scan engines with zero
+/// wildcard (`_`) or skip arms.
+fn sql_oracle_type_fixture(
+    dt: rizzdb_core::DataType,
+) -> (&'static str, &'static str, &'static str) {
+    use rizzdb_core::DataType;
+    match dt {
+        DataType::Int16 => ("SMALLINT", "-12", "34"),
+        DataType::Int32 => ("INTEGER", "-500", "777"),
+        DataType::Int64 => ("BIGINT", "-123456", "654321"),
+        DataType::Float32 => ("REAL", "0.5::real", "-4.25::real"),
+        DataType::Float64 => ("DOUBLE PRECISION", "1.75", "-2.5"),
+        DataType::Bool => ("BOOLEAN", "TRUE", "FALSE"),
+        DataType::Text => ("TEXT", "'oracle-a'", "'oracle-b'"),
+        DataType::Json => ("JSONB", "'{\"o\":1}'::jsonb", "'{\"o\":2}'::jsonb"),
+        DataType::Decimal { .. } => ("NUMERIC(12, 2)", "99.95", "-10.25"),
+        DataType::Date => ("DATE", "DATE '2026-03-08'", "DATE '2026-11-01'"),
+        DataType::Timestamp => (
+            "TIMESTAMP",
+            "TIMESTAMP '2026-03-08 02:30:00'",
+            "TIMESTAMP '2026-11-01 01:30:00'",
+        ),
+        DataType::Bytes => ("BYTEA", "'\\xdeadbeef'::bytea", "'\\x00cafe'::bytea"),
+        DataType::Uuid => (
+            "UUID",
+            "'550e8400-e29b-41d4-a716-446655440000'::uuid",
+            "'6ba7b810-9dad-11d1-80b4-00c04fd430c8'::uuid",
+        ),
+        DataType::Timestamptz => (
+            "TIMESTAMPTZ",
+            "TIMESTAMPTZ '2026-03-08 07:30:00+00'",
+            "TIMESTAMPTZ '2026-11-01 05:30:00+00'",
+        ),
+        DataType::Interval => ("INTERVAL", "INTERVAL '1 mon'", "INTERVAL '30 days'"),
+        DataType::Time => ("TIME", "TIME '09:30:45.125'", "TIME '23:59:59'"),
+        DataType::Enum(_) => ("oracle_mood", "'low'::oracle_mood", "'high'::oracle_mood"),
+        DataType::Array(_) => ("INTEGER[]", "ARRAY[1, 3]", "ARRAY[2, 4]"),
+    }
+}
+
 fn make_limit_zero_sql(sql: &str) -> String {
-    if let Some(idx) = sql.rfind(" LIMIT ") {
+    if sql.contains("FETCH ") || sql.contains("WITH TIES") {
+        format!("SELECT * FROM ({sql}) _lim0 LIMIT 0")
+    } else if let Some(idx) = sql.rfind(" LIMIT ") {
         format!("{} LIMIT 0", &sql[..idx])
     } else {
         format!("{sql} LIMIT 0")
@@ -905,6 +978,35 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
     let cluster = DifferentialCluster::new(seed);
 
     // Create portable tables on all 3 RizzDB engines (`Row`, `Column`, and `ScanOnly`).
+    cluster.exec_all("CREATE TYPE oracle_mood AS ENUM ('low', 'mid', 'high')");
+    {
+        let mut all_types: Vec<rizzdb_core::DataType> =
+            rizzdb_core::DataType::SCALAR_SAMPLE_TYPES.to_vec();
+        all_types.push(rizzdb_core::DataType::Array(
+            rizzdb_core::ArrayElemType::Int32,
+        ));
+        let mut cols = vec!["id INT PRIMARY KEY".to_owned()];
+        let mut row_a = vec!["1".to_owned()];
+        let mut row_b = vec!["2".to_owned()];
+        let mut row_n = vec!["3".to_owned()];
+        for (idx, dt) in all_types.into_iter().enumerate() {
+            let (ddl_ty, lit_a, lit_b) = sql_oracle_type_fixture(dt);
+            cols.push(format!("c{idx} {ddl_ty}"));
+            row_a.push(lit_a.to_owned());
+            row_b.push(lit_b.to_owned());
+            row_n.push("NULL".to_owned());
+        }
+        cluster.exec_all(&format!(
+            "CREATE TABLE all_types_oracle ({})",
+            cols.join(", ")
+        ));
+        cluster.exec_all(&format!(
+            "INSERT INTO all_types_oracle VALUES ({}), ({}), ({})",
+            row_a.join(", "),
+            row_b.join(", "),
+            row_n.join(", ")
+        ));
+    }
     cluster.exec_all(
         "CREATE TABLE customers (id INT PRIMARY KEY, name TEXT NOT NULL, region TEXT, score INT, active BOOL NOT NULL, legacy_c TEXT)"
     );
@@ -994,8 +1096,16 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
         cat_rows.join(", ")
     ));
 
-    // Pre-checkpoint UPDATE and DELETE in memtable.
+    // Pre-checkpoint UPDATE, joined DML (`UPDATE ... FROM` / `DELETE ... USING`), and DELETE.
     cluster.exec_all("UPDATE orders SET unit_cents = unit_cents + 15 WHERE id <= 108");
+    cluster.exec_all(
+        "UPDATE orders SET unit_cents = orders.unit_cents + 5 \
+         FROM customers WHERE orders.cust_id = customers.id AND customers.active = TRUE",
+    );
+    cluster.exec_all(
+        "DELETE FROM orders USING customers \
+         WHERE orders.cust_id = customers.id AND orders.id = 126",
+    );
     cluster.exec_all("DELETE FROM orders WHERE id = 127");
     cluster.exec_all("DELETE FROM catalog WHERE id = 17");
 
@@ -1013,14 +1123,19 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
         cluster.verify_query(seed, &format!("memtable-ext-{q_idx}"), &esql, eord, efuzzy);
     }
 
-    // Stage 2: SQL CHECKPOINT + Secondary Indexes + ALTER TABLE ADD/DROP COLUMN + post-ALTER DML.
+    // Stage 2: SQL CHECKPOINT + Secondary Indexes (including partial & expression indexes) +
+    // ALTER TABLE ADD/DROP COLUMN + post-ALTER DML.
     cluster.exec_all("CHECKPOINT");
     cluster.exec_all("CREATE INDEX idx_cust_active_name ON customers USING BITMAP (active, name)");
     cluster.exec_all(
         "CREATE INDEX idx_cust_reg_score ON customers USING ORDERED (region ASC, score DESC)",
     );
+    cluster.exec_all("CREATE INDEX idx_cust_lower_name ON customers USING ORDERED (LOWER(name))");
     cluster.exec_all(
         "CREATE INDEX idx_ord_status_cents ON orders USING ORDERED (status ASC, unit_cents DESC)",
+    );
+    cluster.exec_all(
+        "CREATE INDEX idx_ord_paid_partial ON orders USING ORDERED (unit_cents DESC, id ASC) WHERE status = 'paid'",
     );
     cluster.exec_all(
         "CREATE INDEX idx_ord_cents_bands ON orders USING BITMAP (unit_cents BANDS (50, 120, 200))",
@@ -1083,6 +1198,7 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
     cluster.exec_all("COMPACT TABLE customers");
     cluster.exec_all("COMPACT TABLE orders");
     cluster.exec_all("COMPACT TABLE catalog");
+    cluster.exec_all("COMPACT TABLE all_types_oracle");
     cluster.exec_all("CHECKPOINT");
     cluster.settle_lsm();
 
@@ -1101,6 +1217,114 @@ pub fn run_differential_seed(seed: u64, queries_per_phase: usize) {
         let (esql, eord, efuzzy) = gen_extension_query(&mut rng, state, true);
         cluster.verify_query(seed, &format!("compacted-ext-{q_idx}"), &esql, eord, efuzzy);
     }
+
+    // Stage 4: Exhaustive all-types, non-UTC TimeZone rotation, LATERAL, DISTINCT ON, row
+    // constructors, FETCH WITH TIES, partial/expression index lookups, and PREPARE/EXECUTE parity.
+    verify_modern_sql_clauses(&cluster, seed);
+}
+
+fn verify_modern_sql_clauses(cluster: &DifferentialCluster, seed: u64) {
+    let timezones = [
+        rizzdb_core::TimeZone::Utc,
+        rizzdb_core::TimeZone::parse("America/New_York").unwrap(),
+        rizzdb_core::TimeZone::parse("Asia/Kolkata").unwrap(),
+        rizzdb_core::TimeZone::parse("Pacific/Chatham").unwrap(),
+    ];
+    for (idx, tz) in timezones.iter().enumerate() {
+        cluster.verify_query_in_tz(
+            seed,
+            &format!("all-types-tz-{idx}"),
+            "SELECT * FROM all_types_oracle ORDER BY id ASC",
+            true,
+            false,
+            tz,
+        );
+        cluster.verify_query_in_tz(
+            seed,
+            &format!("tstz-expr-tz-{idx}"),
+            "SELECT id, c13, c13::text AS tz_txt, c14 + INTERVAL '2 days' AS shifted, c15 FROM all_types_oracle ORDER BY id ASC",
+            true,
+            false,
+            tz,
+        );
+    }
+    for (label, sql, ordered) in [
+        (
+            "lateral-top-order",
+            "SELECT c.id, c.name, l.max_cents FROM customers c \
+             LEFT JOIN LATERAL (SELECT MAX(o.unit_cents) AS max_cents FROM orders o WHERE o.cust_id = c.id) l ON TRUE \
+             ORDER BY c.id ASC",
+            true,
+        ),
+        (
+            "distinct-on-status",
+            "SELECT DISTINCT ON (status) status, id, unit_cents FROM orders \
+             ORDER BY status ASC NULLS LAST, unit_cents DESC, id ASC",
+            true,
+        ),
+        (
+            "row-constructor-cmp",
+            "SELECT id, cust_id, unit_cents FROM orders \
+             WHERE (COALESCE(cust_id, 0), unit_cents) > (3, 90) ORDER BY id ASC",
+            true,
+        ),
+        (
+            "fetch-with-ties",
+            "SELECT id, status, unit_cents FROM orders \
+             ORDER BY status ASC NULLS LAST FETCH FIRST 5 ROWS WITH TIES",
+            false,
+        ),
+        (
+            "partial-index-scan",
+            "SELECT id, unit_cents FROM orders WHERE status = 'paid' AND unit_cents >= 100 ORDER BY unit_cents DESC, id ASC",
+            true,
+        ),
+        (
+            "expr-index-scan",
+            "SELECT id, name FROM customers WHERE LOWER(name) LIKE 'a%' ORDER BY id ASC",
+            true,
+        ),
+    ] {
+        cluster.verify_query(seed, label, sql, ordered, false);
+    }
+
+    // PREPARE / EXECUTE command parsing + parameterized PreparedSql::query parity across all 3 engines.
+    let parsed_prep = rizzdb_query::parse_prepare_command(
+        "PREPARE p_ord(INT, TEXT) AS SELECT id, unit_cents FROM orders WHERE unit_cents >= $1 AND status = $2 ORDER BY id ASC",
+        1024,
+    )
+    .expect("parse PREPARE");
+    let parsed_exec = rizzdb_query::parse_execute_command("EXECUTE p_ord(100, 'paid')", 1024)
+        .expect("parse EXECUTE");
+    assert_eq!(parsed_prep.name, parsed_exec.name);
+    let prepared = prepare_sql(&parsed_prep.body_sql).expect("prepare inner SQL");
+    let bound_params = [Value::Int64(100), Value::text("paid")];
+    let ro_row = cluster.row_engine.begin_read_only();
+    let ro_col = cluster.col_engine.begin_read_only();
+    let ro_ref = cluster.ref_engine.begin_read_only();
+    let rs_row = prepared.query(&ro_row, &bound_params).unwrap();
+    let rs_col = prepared.query(&ro_col, &bound_params).unwrap();
+    let rs_ref = prepared.query(&ro_ref, &bound_params).unwrap();
+    assert_result_sets_match(
+        seed,
+        "prepare-execute",
+        &parsed_prep.body_sql,
+        "row vs col",
+        &rs_row,
+        &rs_col,
+        true,
+        false,
+    );
+    assert_result_sets_match(
+        seed,
+        "prepare-execute",
+        &parsed_prep.body_sql,
+        "row vs scan_oracle",
+        &rs_row,
+        &rs_ref,
+        true,
+        false,
+    );
 }
 
 /// Wide-table SQL differential past the 512-row `RANK_SLOTS` and 4,096-row column-chunk
