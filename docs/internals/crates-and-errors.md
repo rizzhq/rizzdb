@@ -10,7 +10,7 @@ testing/fuzzing oracles, see [architecture.md](architecture.md),
 ## 1. Workspace Crate Layering & Acyclic Dependency DAG
 
 All 20 root workspace members form an acyclic dependency DAG enforced on every push by
-`cargo xtask check-disallowed` (`WORKSPACE_DAG` in `tools/xtask/src/lint/deps_rules.rs`, inspecting
+`cargo xtask check-disallowed` (`WORKSPACE_DAG` in [`tools/xtask/src/lint/deps_rules.rs`](../../tools/xtask/src/lint/deps_rules.rs), inspecting
 `cargo metadata --no-deps` across normal, dev, and build edges; self-dev edges excepted;
 [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md)):
 
@@ -34,7 +34,7 @@ All 20 root workspace members form an acyclic dependency DAG enforced on every p
 | `rizzdb-query` | `rizzdb-core`, `rizzdb-exec`, `rizzdb-sql`, `rizzdb-txn` | `rizzdb-log`, `rizzdb-model`, `rizzdb-seed` | Public SQL entry, `SqlSession`, `GucStack`, DDL/sequences, `COPY`, `pg_catalog`. |
 | `rizzdb` | `rizzdb-core`, `rizzdb-log`, `rizzdb-query`, `rizzdb-txn` | *(none)* | Embedded Rust facade & `DatabaseMetrics` (zero server/TLS deps). |
 | `rizzdb-server` | `rizzdb`, `rizzdb-core`, `rizzdb-log`, `rizzdb-query`, `rizzdb-txn` | *(none)* | Standalone PostgreSQL v3.0 server, CLI, TLS/SCRAM, HTTP probes/metrics. |
-| `rizzdb-demo-shop` | `rizzdb` | `rizzdb-server` | Showcase app (`demo/shop`); links `rizzdb-server` only in integration tests. |
+| `rizzdb-demo-shop` | `rizzdb` | `rizzdb-server` | Showcase app ([`demo/shop`](../../demo/shop)); links `rizzdb-server` only in integration tests. |
 | `rizzdb-bench` | `rizzdb`, `rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-model` *(opt `verify`)*, `rizzdb-query`, `rizzdb-txn` | `rizzdb-seed` | Benchmarks, simulator, and allocator/resource oracles. |
 
 Key boundary invariants enforced statically alongside `WORKSPACE_DAG`:
@@ -48,15 +48,15 @@ Key boundary invariants enforced statically alongside `WORKSPACE_DAG`:
   only on `rizzdb-core` so `rizzdb-index` and `rizzdb-store` evaluate deterministic partial/expression
   index keys without coupling to `rizzdb-sql` or `rizzdb-exec`; `rizzdb-index` reads table rows
   through generic `RowSource` (zero dynamic dispatch); `rizzdb` never depends on `rizzdb-server`.
-- **Lock re-export & `#[doc(hidden)]` privacy (`deps_rules.rs`):** Because commit-section and
+- **Lock re-export & `#[doc(hidden)]` privacy ([`deps_rules.rs`](../../tools/xtask/src/lint/deps_rules.rs)):** Because commit-section and
   publication primitives live in `rizzdb-sync` ([ADR-0019](../adr/0019-lock-hold-invariant.md)),
-  `lock_reexports` requires `rizzdb-txn/src/locks.rs` to re-export exactly `{BUCKETS, LockClass,
+  `lock_reexports` requires [`rizzdb-txn/src/locks.rs`](../../crates/rizzdb-txn/src/locks.rs) to re-export exactly `{BUCKETS, LockClass,
   LockStats, LockStatsSnapshot, WORK_BOUND, rank}` and `rizzdb-txn/src/lib.rs` to re-export only
   `WaitHistogram`. `hidden_calls` forbids `rizzdb-query` and `rizzdb-bench` from naming
   `{Subscription, Published, LockStats, WaitHistogram, Timed, subscribe_at_current}` or calling
   hidden methods (`with_locks`, `without_patches`, `queued_mutations`, `lock_ranked`, `lock_std`,
   `record_wait`, `as_request`, or non-query `.cancel()`).
-- **Test-feature isolation (`safety_rules.rs`):** `tree_features` asserts `cargo tree -e
+- **Test-feature isolation ([`safety_rules.rs`](../../tools/xtask/src/lint/safety_rules.rs)):** `tree_features` asserts `cargo tree -e
   features,no-dev` never activates `testing` or `verify`. `testing_gates` and `test_feature_cfgs`
   require `pub`/`pub(crate)` `mod testing` / `struct TestHooks` to use exact `#[cfg(feature =
   "testing")]` (never `any(test, feature = "testing")`), `index_gates` enforces `feature = "testing"`
@@ -101,7 +101,7 @@ Key boundary invariants enforced statically alongside `WORKSPACE_DAG`:
   - **Optional TLS:** `rustls` + `rustls-pki-types` sit behind `default = ["tls"]` on
     `rizzdb-server` (`--no-default-features` keeps `TlsConfig` in the API and returns
     `Error::Unsupported` if `config.tls` is set).
-- **Workspace lints & overflow checks (`Cargo.toml`):** `[workspace.lints.rust]` denies
+- **Workspace lints & overflow checks ([`Cargo.toml`](../../Cargo.toml)):** `[workspace.lints.rust]` denies
   `unsafe_code` and `unused_must_use`, warns on `missing_docs`, and registers
   `cfg(loom | shuttle | kani)`. `[workspace.lints.clippy]` denies `all`, `dbg_macro`, `exit`,
   `mem_forget`, `todo`, `undocumented_unsafe_blocks`, `unimplemented`, and `unwrap_used` (plus
@@ -109,9 +109,9 @@ Key boundary invariants enforced statically alongside `WORKSPACE_DAG`:
   `overflow-checks = true` for all RizzDB crates (disabled only on third-party `roaring` SIMD loops).
 - **Audited `unsafe` confinement:** `cargo xtask check-disallowed` (`unsafe_words`) enforces that
   exactly two production files in the workspace may contain `unsafe`:
-  1. `crates/rizzdb-core/src/memory/alloc.rs` — custom Rust 1.100 `Allocator` / `CountingAlloc`
+  1. [`crates/rizzdb-core/src/memory/alloc.rs`](../../crates/rizzdb-core/src/memory/alloc.rs) — custom Rust 1.100 `Allocator` / `CountingAlloc`
      ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)).
-  2. `crates/rizzdb-log/src/vfs/io_uring.rs` — closure-scoped Linux `io_uring` `IoBatch` backend
+  2. [`crates/rizzdb-log/src/vfs/io_uring.rs`](../../crates/rizzdb-log/src/vfs/io_uring.rs) — closure-scoped Linux `io_uring` `IoBatch` backend
      ([ADR-0123](../adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md)).
 
 ## 4. Zero-Copy Binary Layouts & Panic-Free Trust Boundaries
@@ -149,11 +149,11 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
   `FsstDecodeError`, `ForDecodeError`, `TsDecodeError`, `ColumnDecodeError`, `BlockDecodeError` in
   `rizzdb-lsm`). Human-readable prose is formatted lazily only when crossing to `rizzdb_core::Error`.
 - **Tier 2 — Public `rizzdb_core::Error` (`#[non_exhaustive]`):** Shared engine, SQL, and server
-  error type (`crates/rizzdb-core/src/error.rs`). `DecodeError::{Corrupt(String), Error(Error)}`
+  error type ([`crates/rizzdb-core/src/error.rs`](../../crates/rizzdb-core/src/error.rs)). `DecodeError::{Corrupt(String), Error(Error)}`
   separates format corruption from operational blob-read errors (`MemoryBudgetExceeded`, `Io`;
   [ADR-0089](../adr/0089-out-of-row-blob-storage-for-large-values.md)). Zero production library
   modules may return `Result<_, String>` (`result_string_errors` lint across `crates/*/src/`,
-  excluding `rizzdb-bench`, `demo/shop`, `src/bin/`, `testing*`, and test/kani cfgs; typed
+  excluding `rizzdb-bench`, [`demo/shop`](../../demo/shop), `src/bin/`, `testing*`, and test/kani cfgs; typed
   `TypeAgreementError`, `AgreementError`, and `SegmentMonotonicityError` cover oracle/recovery
   helpers).
 - **Compact 32-byte layout & size gates:** Ten cold-path multi-field variants are boxed
@@ -168,7 +168,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
   (zero-alloc `Error::cancelled(kind)` via `CancelKind::message()`).
   - Compile-time 64-bit `const assert!` guards: `ConflictTarget <= 24 B`; `Error`, `Result<()>`,
     `Result<Value>`, `DecodeError <= 32 B`; `ManifestError <= 56 B`; `EditDecodeError <= 64 B`.
-  - `clippy.toml` sets `large-error-threshold = 65` (one 64-byte cache line across all workspace
+  - [`clippy.toml`](../../clippy.toml) sets `large-error-threshold = 65` (one 64-byte cache line across all workspace
     `Result<_, E>` types).
 - **Typed error kinds & exhaustive single-authority classification:**
   - `Error::InvalidQuery { kind: QueryErrorKind, message }`, `Error::InvalidSchema { kind:
@@ -181,7 +181,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
     with zero wildcard arms, so `rustc` rejects any new variant lacking an explicit SQLSTATE or
     recovery class (`SnapshotTooOld -> 72000`, `Closed -> 57P01`, `Io -> 58030`, `*Corrupted ->
     XX001`, `CancelKind::MemoryPressure -> 53200`).
-  - `tools/xtask/src/lint/error_rules.rs` enforces `result_string_errors`, `error_string_matching`
+  - [`tools/xtask/src/lint/error_rules.rs`](../../tools/xtask/src/lint/error_rules.rs) enforces `result_string_errors`, `error_string_matching`
     (forbidding `.contains`/`.starts_with`/`.ends_with`/`.find`/literal equality on `Error`
     `message`/`reason`/`detail`/boxed fields or `.to_string()`), and `error_classifier_wildcards`
     (banning wildcard/catch-all arms in `sqlstate`, `recovery_class`, and `classify_*_err`).
@@ -189,7 +189,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
 ## 6. Static Governance, Trait Conformance & Offline Formal Verification
 
 - **Fail-closed AST linting & escape-hatch governance ([ADR-0134](../adr/0134-fail-closed-ast-lints-and-allowlisted-escape-hatches.md)):**
-  Every `syn`-based lint in `tools/xtask/src/lint/` fails closed on parse errors. `clippy.toml`
+  Every `syn`-based lint in [`tools/xtask/src/lint/`](../../tools/xtask/src/lint/) fails closed on parse errors. [`clippy.toml`](../../clippy.toml)
   disallows ambient OS/FS/sleep/process APIs (`Path::{exists, try_exists, is_file, is_dir, metadata,
   symlink_metadata, canonicalize, read_dir}`, `File::{options, create_new}`, `std::fs::{hard_link,
   remove_dir, symlink_metadata, set_permissions, exists}`, `std::thread::{sleep, park,
@@ -201,7 +201,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
   `undocumented_unsafe_blocks`. Memory/query AST gates cover `untracked_struct_collections` (structs
   and enum variants), `byte_estimator_wildcards` (including catch-all ident arms), crate-wide
   opt-out `budgeted_blob_reads`, `unmetered_decode_calls`, and `query_limits` (incl. `MAX_WINDOWS`).
-- **Automated trait conformance & wrapper forwarding (`tools/xtask/src/lint/trait_rules.rs`; [ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):**
+- **Automated trait conformance & wrapper forwarding ([`tools/xtask/src/lint/trait_rules.rs`](../../tools/xtask/src/lint/trait_rules.rs); [ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):**
   - `REGULATED_TRAITS` governs 22 core contract traits (`Vfs`, `Clock`, `Executor`, `EventSink`,
     `BlobReader`, `Resources`, `Charge`, `LockModeOps`, `SegmentDelta`, `SegmentReader`,
     `SegmentCache`, `SegmentFamily`, `DerivedIndexStore`, `DocLenVisitor`, `TableReader`,
@@ -214,7 +214,7 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
     `CatalogStorage`, `CatalogReader`) forward every trait method—including defaulted methods—unless
     explicitly exempted.
 - **Offline `cargo-kani` CBMC formal verification ([ADR-0118](../adr/0118-offline-cargo-kani-formal-verification-scope-and.md)):**
-  Pinned `kani-verifier 0.69.0` runs nightly (`scripts/check-kani.py`, process-group timeout
+  Pinned `kani-verifier 0.69.0` runs nightly ([`scripts/check-kani.py`](../../scripts/check-kani.py), process-group timeout
   cleanup) over `#[cfg(kani)] mod verify_kani;` embedded directly in 8 production crates
   (`rizzdb-wire`, `rizzdb-core`, `rizzdb-log`, `rizzdb-lsm`, `rizzdb-exec`, `rizzdb-index`,
   `rizzdb-query`, `rizzdb-server`; harnesses never contain the `loom_` substring):
@@ -238,6 +238,6 @@ stack-size ceilings ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-
     ([ADR-0036](../adr/0036-manifest-edit-log.md); `rizzdb-log`).
 - **Runtime correctness & resource oracles:** Dynamic oracles—including the Type & Value Agreement
   Oracle (`check_type_agreement`, release `type-oracle` `Column::push` assertion, bind-once parity),
-  the child-process Hard-Cap Resource Oracle (`crates/rizzdb-bench/tests/resource/` under
+  the child-process Hard-Cap Resource Oracle ([`crates/rizzdb-bench/tests/resource/`](../../crates/rizzdb-bench/tests/resource/) under
   `CountingAlloc`), and the `N`-vs-`4N` Allocator Drift & OOM Oracles—are specified in
   [testing.md](testing.md).

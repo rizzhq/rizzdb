@@ -31,7 +31,7 @@ boundaries as bare parameters):
 
 ## 2. Commit Sequencer, Group Commit, and Watermarks
 
-A single commit sequencer (`CommitPipeline`, `crates/rizzdb-txn/src/commit_fence.rs`) enforces
+A single commit sequencer (`CommitPipeline`, [`crates/rizzdb-txn/src/commit_fence.rs`](../../crates/rizzdb-txn/src/commit_fence.rs)) enforces
 dense commit timestamps and strictly ordered publication across tables
 ([ADR-0003](../adr/0003-single-commit-sequencer.md), [ADR-0023](../adr/0023-group-commit-and-watermarks.md)).
 
@@ -97,7 +97,7 @@ allowed; aborts (`Error::WriteConflict`, SQLSTATE `40001`) are final at the stor
     `assert_unique_index_exists`, savepoint-restored). Referencing a key freed after `read_ts` or
     freeing a key referenced after `read_ts` aborts with `WriteConflict`, preventing orphaned
     children under SI in either commit order while allowing concurrent non-key parent updates.
-  - *Table-level & DDL–DML fences (`CommitValidator`, `crates/rizzdb-txn/src/txn/commit_validator.rs`):*
+  - *Table-level & DDL–DML fences (`CommitValidator`, [`crates/rizzdb-txn/src/txn/commit_validator.rs`](../../crates/rizzdb-txn/src/txn/commit_validator.rs)):*
     `ConflictTable`, `RowLockTable`, `TxnLocks`, and `EngineInner::table` accept only
     `CommittedTableId` (preventing staged IDs from entering global tables).
     `ConflictTable::record_bulk_load` fences concurrent writers predating a direct bulk load, and
@@ -114,7 +114,7 @@ allowed; aborts (`Error::WriteConflict`, SQLSTATE `40001`) are final at the stor
 
 ## 4. `SnapshotRegistry`, Two Horizons, and Pin Policy
 
-`SnapshotRegistry` (`crates/rizzdb-txn/src/registry.rs`) manages RAII `SnapshotPin` guards under
+`SnapshotRegistry` ([`crates/rizzdb-txn/src/registry.rs`](../../crates/rizzdb-txn/src/registry.rs)) manages RAII `SnapshotPin` guards under
 one leaf lock (`LockClass::Registry`), loading `visible_ts` and reading monotonic `Clock`
 (`MonoTime`, [ADR-0011](../adr/0011-deterministic-io-and-simulation.md)) atomically so no pin can
 land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and-two-horizons.md)).
@@ -141,7 +141,7 @@ land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and
 - **Work bound ([ADR-0019](../adr/0019-lock-hold-invariant.md)):** Outside `CommitSection`, no lock
   that `CommitSection` waits for may hold more than **`WORK_BOUND = 1_024`** items (tracked by
   `LockStats`, asserted in CI; `in_commit_section` exempts bounded commit-section work).
-- **Typed ranked locks (`crates/rizzdb-sync/src/locks.rs`):** Production locks use
+- **Typed ranked locks ([`crates/rizzdb-sync/src/locks.rs`](../../crates/rizzdb-sync/src/locks.rs)):** Production locks use
   `RankedMutex<T, RANK>`, `RankedEngineMutex<T, RANK>`, `RankedRwLock<T, RANK>`,
   `KeyedRankedMutex<T, RANK>`, and `KeyedRankedEngineMutex<T, RANK>`. Debug and `--cfg shuttle`
   check acquisition order on a thread-local `(rank, Option<key>)` stack (zero-sized no-op in
@@ -163,7 +163,7 @@ land below an already-used GC horizon ([ADR-0017](../adr/0017-conflict-table-and
 
 ## 6. Pessimistic Row Locks and Deadlock Detection
 
-`RowLockTable` (`crates/rizzdb-txn/src/lock_table.rs`, [ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md))
+`RowLockTable` ([`crates/rizzdb-txn/src/lock_table.rs`](../../crates/rizzdb-txn/src/lock_table.rs), [ADR-0082](../adr/0082-row-locks-in-a-lock-table-of-the-transaction.md))
 serializes contended writers while keeping FCW as the correctness authority:
 
 - **Surface & scope:** `SELECT ... FOR UPDATE | FOR NO KEY UPDATE` (`Exclusive`), `FOR SHARE | FOR
@@ -194,7 +194,7 @@ serializes contended writers while keeping FCW as the correctness authority:
 Transactions within `MAX_RECORD` (`16 MiB`) commit in one WAL frame; larger ones spill and commit
 via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-chunks-with-a-commit.md)):
 
-- **Unified `WriteOverlay` (`crates/rizzdb-txn/src/txn/overlay.rs`):** In-memory `writes` and
+- **Unified `WriteOverlay` ([`crates/rizzdb-txn/src/txn/overlay.rs`](../../crates/rizzdb-txn/src/txn/overlay.rs)):** In-memory `writes` and
   disk-backed `SpilledWriteSet` (`RZSPLT\0\x01`, opened via `FilePool`,
   [ADR-0106](../adr/0106-unified-bounded-filepool-shared-across-run-and.md)) are strictly private
   fields. Every lookup, streaming scan, index read, facet query, and FK check reads uncommitted
@@ -240,7 +240,7 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
   (`23514`) expressions persist as SQL text in `TableDef::constraints`;
   `rizzdb_exec::check_row_foreign_keys` and `CompiledTableConstraints` / `InsertFkValidator` unify
   `INSERT`, `UPDATE`, and `COPY FROM STDIN` enforcement.
-- **Additive catalog WAL versions (`CATALOG_KIND_VERSION_1..15`, `crates/rizzdb-log/src/codec/mod.rs`):**
+- **Additive catalog WAL versions (`CATALOG_KIND_VERSION_1..15`, [`crates/rizzdb-log/src/codec/mod.rs`](../../crates/rizzdb-log/src/codec/mod.rs)):**
   Records encode at the lowest version supporting their fields (fail-closed on downgrade):
   - **v1–v5:** Core tables/indexes (`v2` storage kind); `default_exprs`/`checks` (`v3`);
     `foreign_keys` (`Restrict` `23001`, `NoAction` `23503`, `Cascade`, `SetNull`, `v4`); keyless

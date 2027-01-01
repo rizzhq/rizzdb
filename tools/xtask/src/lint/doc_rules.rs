@@ -478,6 +478,84 @@ fn is_adr_id(s: &str) -> bool {
     b.len() == 8 && b.starts_with(b"ADR-") && b[4..8].iter().all(u8::is_ascii_digit)
 }
 
+const SOURCE_FILE_EXTS: &[&str] = &[".rs", ".py", ".toml", ".yml", ".yaml", ".sql"];
+const REPO_PATH_PREFIXES: &[&str] = &[
+    "crates/", "tools/", "tests/", "scripts/", "demo/", "deploy/", "fuzz/", ".github/",
+];
+
+fn is_source_ref(inner: &str) -> bool {
+    if inner.is_empty() || inner.contains([' ', '\t', '*', '<', '>', '$']) || inner.contains("::") {
+        return false;
+    }
+    let has_ext = SOURCE_FILE_EXTS
+        .iter()
+        .any(|ext| inner.len() > ext.len() && inner.ends_with(ext));
+    let has_prefix = REPO_PATH_PREFIXES.iter().any(|p| inner.starts_with(p))
+        || (inner.starts_with("rizzdb-") && inner.contains('/'));
+    has_ext || has_prefix
+}
+
+/// Reports unlinked inline-code references to repository source/config/workflow paths or bare
+/// source filenames (e.g. `` `reactor.rs` ``, `` `crates/rizzdb-log/src/vfs.rs` ``,
+/// `` `ci.yml` ``) in living specs under `docs/internals/`. Requiring relative Markdown links
+/// (`[`reactor.rs`](../../crates/rizzdb-server/src/reactor.rs)`) lets `broken_links` verify every
+/// referenced path still exists on every push.
+pub(crate) fn unlinked_source_refs(src: &Source) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in src.lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with('#') {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'['
+                && let Some(rel_mid) = line[i + 1..].find("](")
+            {
+                let after_open = i + 1 + rel_mid + 2;
+                let mut depth = 1usize;
+                let mut j = after_open;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += 1;
+                    }
+                }
+                if depth == 0 {
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if bytes[i] == b'`'
+                && let Some(rel_end) = line[i + 1..].find('`')
+            {
+                let inner = &line[i + 1..i + 1 + rel_end];
+                if is_source_ref(inner) {
+                    bad.push(format!(
+                        "{}:{}: unlinked source path `{inner}` (use a relative markdown link so existence is verified)",
+                        src.rel,
+                        idx + 1
+                    ));
+                }
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    bad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,5 +668,31 @@ Bare ADR-0011 and standalone `ADR-0012` must fail.
         assert_eq!(errs.len(), 2, "unexpected errs: {errs:#?}");
         assert!(errs[0].contains("ADR-0011"));
         assert!(errs[1].contains("ADR-0012"));
+    }
+
+    #[test]
+    fn unlinked_source_refs_flags_bare_filenames_and_repo_paths() {
+        let src = Source::from_text(
+            "docs/internals/server-and-security.md",
+            "\
+# Server (`reactor.rs` in heading ignored)
+Linked [`reactor.rs`](../../crates/rizzdb-server/src/reactor.rs) is fine.
+Templates `crates/<crate>/tests/fast/`, globs `*.rs`, commands `check-closeout.py --pre-push`,
+symbols `TableStorage::Lsm`, and extensions `.rs` or `.run` are fine.
+```bash
+scripts/check-closeout.py
+```
+Bare `reactor.rs`, `crates/rizzdb-log/src/vfs.rs`, `rizzdb-core/src/json/`, `ci.yml`, `clippy.toml`,
+and brace shorthand `crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}` must fail.
+",
+        );
+        let errs = unlinked_source_refs(&src);
+        assert_eq!(errs.len(), 6, "unexpected errs: {errs:#?}");
+        assert!(errs[0].contains("`reactor.rs`"));
+        assert!(errs[1].contains("`crates/rizzdb-log/src/vfs.rs`"));
+        assert!(errs[2].contains("`rizzdb-core/src/json/`"));
+        assert!(errs[3].contains("`ci.yml`"));
+        assert!(errs[4].contains("`clippy.toml`"));
+        assert!(errs[5].contains("`crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}`"));
     }
 }

@@ -9,7 +9,7 @@ engine-scoped plan caches, and `EXPLAIN` output. For SQL parsing, types, and bin
 
 ## 1. Columnar `Batch` Model & Byte-Capped Batching
 
-Operators and storage exchange immutable columnar batches (`rizzdb-core/src/batch.rs`,
+Operators and storage exchange immutable columnar batches ([`rizzdb-core/src/batch.rs`](../../crates/rizzdb-core/src/batch.rs),
 [ADR-0009](../adr/0009-own-batch-type-arrow-later.md)):
 
 - **Scan vs. result batches:** Scan batches are `Batch { row_ids: Vec<RowId>, columns: Vec<Column> }`
@@ -42,12 +42,12 @@ Operators and storage exchange immutable columnar batches (`rizzdb-core/src/batc
 into `rizzdb-exec`: inputs are finalized `BoundStatement` / `BoundSelect` / `TypedExpr` trees with
 integer `SlotId`s and explicit `Param` nodes ([ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md)).
 
-**Algebra nodes (`rizzdb-exec/src/{subquery,select,dml}/`):**
+**Algebra nodes ([`subquery/`](../../crates/rizzdb-exec/src/subquery/), [`select/`](../../crates/rizzdb-exec/src/select/), [`dml/`](../../crates/rizzdb-exec/src/dml/)):**
 - **`Statement`:** `Plan(SelectPlan)`, `WithInitPlans` (lazy uncorrelated subqueries), `Apply`,
   `CorrelatedLeftJoin`, `LateralJoin`, `TableFunc`, `CteScan`, `WithCtes`.
 - **`Source`:** `OneRow`, `Table(TableSource)`, `Aggregate`, `Window`, `ProjectSet` (target-list
   SRFs), `Join(JoinPlan)`, `Derived(Statement)`, `Union` (`UNION`/`INTERSECT`/`EXCEPT [ALL]`).
-- **Expressions:** One vectorized `Batch` evaluator (`rizzdb-exec/src/{expr,vector}/`) calling
+- **Expressions:** One vectorized `Batch` evaluator ([`expr.rs`](../../crates/rizzdb-exec/src/expr.rs), [`vector/`](../../crates/rizzdb-exec/src/vector/)) calling
   `rizzdb-funcs` pure scalar built-ins and linear-time Thompson NFA regexes (`rizzdb-funcs` depends
   only on `rizzdb-core`). A single row evaluates as a 1-row batch; constant folding shares the same
   evaluator.
@@ -79,7 +79,7 @@ integer `SlotId`s and explicit `Param` nodes ([ADR-0062](../adr/0062-unified-sql
    other is keyed (single-column PK or leading index column), the join picks `LookupJoin`; otherwise
    the smaller side builds a hash table and the larger streams. PK-joined queries with `ORDER BY`
    on the leading table and constant `LIMIT` read in ordered windows.
-5. **Execution-time cost-based access-path selection (`access/choose.rs`, `cost.rs`):** Resolves
+5. **Execution-time cost-based access-path selection ([`access/choose.rs`](../../crates/rizzdb-exec/src/access/choose.rs), [`cost.rs`](../../crates/rizzdb-exec/src/cost.rs)):** Resolves
    `Read` per table scan using bound parameter values, live indexes, and cost models
    (`estimate_ordered_vs_scan`, `estimate_bitmap_vs_scan`):
    - `Read::Nothing` (contradictory/empty predicates), `Read::Points(Vec<Value>)` (single-column PK
@@ -116,14 +116,14 @@ a fresh `TableId`; volatile across restarts until re-analyzed):
   holds `present`, `json_null`, `array`, and `string` counts, `ndistinct`, top-K MCVs (canonical
   text, optional numeric `f64`, frequency), and equi-depth numeric or text histograms. Collection is
   bounded in rows, paths, depth, key/value sizes, and samples, and metered via `QueryMemoryPool`.
-- **Conservative selectivity invariants (`rizzdb-exec/src/jsonb_selectivity.rs`):**
+- **Conservative selectivity invariants ([`rizzdb-exec/src/jsonb_selectivity.rs`](../../crates/rizzdb-exec/src/jsonb_selectivity.rs)):**
   - Distinguishes `->`/`#>` (`present`) from `->>`/`#>>` (`present - json_null`) and unwraps typed
     casts such as `(doc->>'price')::numeric` onto the terminal-text path record.
   - Bails out (`None` -> default heuristic) when an integer-like segment traverses any prefix with
     `array > 0`, or when `?`/`?|`/`?&` targets a prefix with `array > 0 || string > 0`.
   - Never estimates `~0` for an untracked path when `!complete`: bounds presence by `untracked_frac`.
   - Exposed via `Storage::jsonb_path_stats` and consumed by `Leaf::rows`, `JoinPlan::order` (path
-    `ndistinct`), and `access/choose.rs` (`stop_entries`).
+    `ndistinct`), and [`access/choose.rs`](../../crates/rizzdb-exec/src/access/choose.rs) (`stop_entries`).
 
 ## 4. Push Pipelines & Pull-Based Streaming Row Cursors
 
@@ -138,7 +138,7 @@ a fresh `TableId`; volatile across restarts until re-analyzed):
   sink-local state, avoid cross-pipeline per-value refcounted string churn, and hash-partition
   growing sink states so parallel drivers require zero operator rewrites.
 
-**Pull-based streaming storage cursors (`rizzdb-txn/src/row_cursor.rs`):**
+**Pull-based streaming storage cursors ([`rizzdb-txn/src/row_cursor.rs`](../../crates/rizzdb-txn/src/row_cursor.rs)):**
 - `rizzdb_txn::RowCursor` adapts key and ordered-index ranges (including primary keys via unified
   `Tree::Index(pk_id)`, [ADR-0090](../adr/0090-consolidate-primary-key-onto-ordered-unique.md)) into
   pull-based `Batches<'a>` streams (`scan_range_cursor`, `index_ranges_cursor` with `shared_limit`
@@ -158,7 +158,7 @@ a fresh `TableId`; volatile across restarts until re-analyzed):
 No `thread_local!`, global hook, or static carries per-statement state (enforced across execution
 and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-explicit-query-context-one-memory-reservation.md)):
 
-- **`Resources` (`rizzdb-core/src/ctx.rs`):** Trait passed below `rizzdb-exec` (`rizzdb-lsm`,
+- **`Resources` ([`rizzdb-core/src/ctx.rs`](../../crates/rizzdb-core/src/ctx.rs)):** Trait passed below `rizzdb-exec` (`rizzdb-lsm`,
   `rizzdb-index`, `rizzdb-txn`, `rizzdb-funcs`) exposing `check_cancel`, `reserve`, `try_reserve`,
   `release`, lock-free `try_claim_lock_free` / `release_lock_free` for `BoundedAlloc`
   ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)),
@@ -176,7 +176,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   client disconnect check, latched `CancelKind` ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)),
   statement timestamp, `search_path`, and `EXPLAIN ANALYZE` stats. `Txn::enter_statement` attaches
   `SharedResources` to the transaction for storage/index/cursor reads (including cancellable `LIKE`
-  filters). `QueryCtx::over(statement)` (`rizzdb-exec/src/ctx.rs`) narrows budgets via lock-free
+  filters). `QueryCtx::over(statement)` ([`rizzdb-exec/src/ctx.rs`](../../crates/rizzdb-exec/src/ctx.rs)) narrows budgets via lock-free
   `QueryCtxBudget` atomics and optionally attaches `CatalogFnSnapshot`.
 - **Pre-allocation reservations & `Tracked*` containers:** Every growing operator holds an RAII
   `Reservation` (`grow`, `try_grow`, `shrink`; refunds on drop) and uses `BoundedAlloc`-backed
@@ -185,7 +185,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   operators to flush cleanly.
 - **Cooperative cancellation:** Checked at every batch handover by drivers/iterators and inside
   long intra-batch loops (hash build, merge, sort, regex, `LIKE`).
-- **By-construction storage decode bounds (`rizzdb-lsm/src/decode_sink.rs`):** `BoundedDecodeSink`,
+- **By-construction storage decode bounds ([`rizzdb-lsm/src/decode_sink.rs`](../../crates/rizzdb-lsm/src/decode_sink.rs)):** `BoundedDecodeSink`,
   `BoundedByteSink`, and `BoundedColumnSink` enforce `MAX_DECOMPRESSED_BYTES` (`64 MiB`) *before*
   allocating or growing decode buffers (including `FsstTable::decompress_bounded`, eliminating
   `src.len() * 8` pre-allocation bombs), returning zero-allocation `Copy` errors
@@ -194,7 +194,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
 
 ## 6. Correlated Subqueries, Bounded CTE DAG & Spilling Operators
 
-**Subqueries & CTE DAG (`rizzdb-exec/src/subquery/`):**
+**Subqueries & CTE DAG ([`rizzdb-exec/src/subquery/`](../../crates/rizzdb-exec/src/subquery/)):**
 - **Uncorrelated subqueries (`WithInitPlans` & `InitPlanArena`):** Non-volatile uncorrelated
   scalar, `EXISTS`, `ARRAY`, `IN`, and row-`IN` subqueries lower inline to
   `TypedExpr::{InitPlan, InitIn, InitRowIn}` slots evaluated lazily on the first live row that
@@ -207,7 +207,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   back cleanly to a pre-planned spillable `JoinKind::Semi` (`semi_fallback`) if set
   materialization exceeds `QueryMemoryPool`.
 - **Correlated & volatile subqueries:** `WHERE` `[NOT] EXISTS` / `IN` conjuncts decorrelate into
-  semi/anti joins (`decorrelate.rs`). General correlated and volatile uncorrelated shapes run via
+  semi/anti joins ([`decorrelate.rs`](../../crates/rizzdb-exec/src/decorrelate.rs)). General correlated and volatile uncorrelated shapes run via
   `Apply` / `CorrelatedLeftJoin` / `LateralJoin` with outer slots passed as trailing parameters,
   per-distinct-outer-key memoization guarded by exhaustive recursive `is_volatile()`, short-circuit
   reachability guards for `CASE`/`AND`/`OR` (never executing unreachable erroring branches), and
@@ -221,7 +221,7 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
   executes a semi-naive fixpoint loop over `CteSpool` with `SqlSetKey` deduplication for `UNION`.
   `WithCtes` streams via `HoldIter` keeping CTE `Reservation`s alive until iterator drop.
 
-**VFS-backed disk spilling (`rizzdb-exec/src/spill.rs`):**
+**VFS-backed disk spilling ([`rizzdb-exec/src/spill.rs`](../../crates/rizzdb-exec/src/spill.rs)):**
 - On `Reservation::try_grow` refusal, blocking operators allocate private
   `query-spill-<16hex>-<8hex>.tmp` files via `Storage::create_spill_file` on the engine `Vfs`
   ([ADR-0011](../adr/0011-deterministic-io-and-simulation.md)), encoding rows with
@@ -235,8 +235,8 @@ and storage crates by `cargo xtask check-disallowed`; [ADR-0080](../adr/0080-exp
 | **Sort / Top-K** | In-memory sort or bounded top-K heap. | `RunSorter`: flushes sorted runs and runs bounded fan-in K-way stable merge. |
 | **Hash Aggregate** (`aggregate/`) | Streaming `Aggregate::fold` over per-statement `FoldMap` ([ADR-0105](../adr/0105-security-invariants-trust-boundaries-pre-auth.md)); supports `FILTER` and intra-agg `ORDER BY`. | Hash-partitions partial `AggState`s and remaining rows to spill files; `SortedAggIter` external-sort dedup for `DISTINCT` aggs (normalizing `STRING_AGG(DISTINCT)` to `Value::Text`). |
 | **Hash Join** (`join/`) | Build smaller side in `FoldMap`, probe larger side. | Grace partitioned hash join with recursive re-partitioning and chunked block-nested-loop fallback for single-key skew or cross joins. |
-| **`DISTINCT` / Set Ops** (`distinct.rs`, `set_op.rs`) | `FoldSet` / streaming `UnionRows` for `UNION [ALL]`. | `SpilledDistinctIter` hash-partitioning for `DISTINCT`/`UNION`; `INTERSECT [ALL]` and `EXCEPT [ALL]` use external `RunSorter` + $O(1)$-RAM sorted merge. |
-| **Window** (`window/`) | Partition-streaming `WindowSpecStream` per unique `(PARTITION BY, ORDER BY)`; $O(m)$ `InvertibleAgg` & `MonotonicDeque`, $O(\log m)$ `NonNullRange` binary search; shares `post_proj.rs` with `ProjectSet`. | `RunSorter` sorts partitions externally; `PartitionSpool` spills single huge partitions to `SpillFile`. |
+| **`DISTINCT` / Set Ops** ([`distinct.rs`](../../crates/rizzdb-exec/src/distinct.rs), [`set_op.rs`](../../crates/rizzdb-exec/src/set_op.rs)) | `FoldSet` / streaming `UnionRows` for `UNION [ALL]`. | `SpilledDistinctIter` hash-partitioning for `DISTINCT`/`UNION`; `INTERSECT [ALL]` and `EXCEPT [ALL]` use external `RunSorter` + $O(1)$-RAM sorted merge. |
+| **Window** ([`window/`](../../crates/rizzdb-exec/src/window/)) | Partition-streaming `WindowSpecStream` per unique `(PARTITION BY, ORDER BY)`; $O(m)$ `InvertibleAgg` & `MonotonicDeque`, $O(\log m)$ `NonNullRange` binary search; shares [`post_proj.rs`](../../crates/rizzdb-exec/src/post_proj.rs) with `ProjectSet`. | `RunSorter` sorts partitions externally; `PartitionSpool` spills single huge partitions to `SpillFile`. |
 
 ## 7. Engine-Scoped SQL Plan & Write-Template Caches
 
@@ -244,7 +244,7 @@ Plan and write-template caches are owned per engine instance inside `EngineInner
 (`OnceLock<Box<dyn Any + Send + Sync>>`, preserving crate layering per
 [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md)), with zero process-global statics:
 
-- **`PlanCache` (`rizzdb-exec/src/cache.rs`):** Keyed by `PlanKey { text: Arc<str>, params:
+- **`PlanCache` ([`rizzdb-exec/src/cache.rs`](../../crates/rizzdb-exec/src/cache.rs)):** Keyed by `PlanKey { text: Arc<str>, params:
   Vec<DataType>, env: BindEnvKey }` inside a CSPRNG-seeded SipHash-1-3 `SipMap`
   ([ADR-0105](../adr/0105-security-invariants-trust-boundaries-pre-auth.md)) with FIFO/LRU eviction,
   where `BindEnvKey { catalog_version, time_zone, search_path }` is shared across `PlanCache`,
@@ -252,7 +252,7 @@ Plan and write-template caches are owned per engine instance inside `EngineInner
   `MAX_PLAN_CACHE_SQL_BYTES = 64 KiB` bypass caching. Because access paths and join orders resolve
   at execution from live estimates and parameter values, cached plans adapt automatically to data
   growth and parameter selectivity without replanning.
-- **`WriteShapeCache` (`rizzdb-query/src/sql/write_template.rs`):** Caches up to `256` shapes per
+- **`WriteShapeCache` ([`rizzdb-query/src/sql/write_template.rs`](../../crates/rizzdb-query/src/sql/write_template.rs)):** Caches up to `256` shapes per
   engine (keyed by `BindEnvKey`) for unprepared `UPDATE`/`DELETE` statements via
   `Parsed::literals_as_params()`, lifting `WHERE` and assignment literals to trailing parameters
   whenever binding types each lifted parameter identically to its literal.
@@ -264,7 +264,7 @@ Plan and write-template caches are owned per engine instance inside `EngineInner
 
 ## 8. `EXPLAIN` & `EXPLAIN ANALYZE` Output Format
 
-`rizzdb-exec/src/explain.rs` prints the resolved physical plan outermost-operator first with
+[`rizzdb-exec/src/explain.rs`](../../crates/rizzdb-exec/src/explain.rs) prints the resolved physical plan outermost-operator first with
 two-space child indentation (`Join`, derived tables, `Union` arms, `SubPlan (once)`, `SubPlan (per
 row)`):
 

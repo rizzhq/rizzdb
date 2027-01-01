@@ -1,7 +1,7 @@
 # Server Runtime, Wire Protocol & Security
 
-This specification defines the standalone PostgreSQL v3.0 wire server (`crates/rizzdb-server`), its
-parity contract with the embedded Rust facade (`crates/rizzdb`), and the engine-wide security
+This specification defines the standalone PostgreSQL v3.0 wire server ([`crates/rizzdb-server`](../../crates/rizzdb-server)), its
+parity contract with the embedded Rust facade ([`crates/rizzdb`](../../crates/rizzdb)), and the engine-wide security
 invariants and trust boundaries. For high-level crate layering, memory budgeting, SQL semantics, and
 error taxonomies, see [architecture.md](architecture.md), [memory-and-io.md](memory-and-io.md),
 [sql-and-types.md](sql-and-types.md), [query-execution.md](query-execution.md), and
@@ -15,7 +15,7 @@ error taxonomies, see [architecture.md](architecture.md), [memory-and-io.md](mem
 Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::register`) for
 `SIGTERM`/`SIGINT`:
 
-- **Single reactor (`reactor.rs`):** One `rizzdb-reactor` thread polls the shutdown wake pipe, the
+- **Single reactor ([`reactor.rs`](../../crates/rizzdb-server/src/reactor.rs)):** One `rizzdb-reactor` thread polls the shutdown wake pipe, the
   `pgwire` TCP listener, the optional HTTP ops listener, and non-blocking pre-auth sockets.
 - **Resilient accept loops:** Both the `pgwire` and HTTP listeners retry transient `accept()` errors
   (`EMFILE`, `ENFILE`, `ECONNABORTED`, `ECONNRESET`, `Interrupted`) with bounded exponential backoff
@@ -47,7 +47,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   memory-pressure telemetry; directory/FD walks cache with `SLOW_STATS_TTL = 5 s` so scrapes stay
   O(1)).
 - **Modular protocol layer & panic teardown:** Connection handling is partitioned into
-  `protocol/{mod,conn,session,auth,control,simple,extended,prepared,portal_stream}.rs`. A panic at
+  [`protocol/`](../../crates/rizzdb-server/src/protocol/) (`mod`, `conn`, `session`, `auth`, `control`, `simple`, `extended`, `prepared`, `portal_stream`). A panic at
   the connection boundary is caught, logged to stderr, drops `SessionState` immediately (rolling
   back any `OwnedTxn` and releasing its MVCC snapshot pin), emits `FATAL XX000` only if
   `!stream.is_broken()`, and closes the socket without reusing session state. Structured stderr
@@ -56,7 +56,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
 
 ## 2. Wire Framing, Strict UTF-8 & Protocol Semantics
 
-- **Atomic framing (`wire/{mod,frame,transport}.rs`):** `write_msg` emits `[tag, len, payload]`
+- **Atomic framing ([`wire/`](../../crates/rizzdb-server/src/wire/) (`mod`, `frame`, `transport`)):** `write_msg` emits `[tag, len, payload]`
   atomically without an unmetered full-frame heap copy for payloads `> 512` bytes.
   `ClientStream::check_write_abort` never returns `ErrorKind::Interrupted` (which `Write::write_all`
   would silently retry): `CancelRequest` maps to `ConnectionAborted`, and statement timeout maps to
@@ -80,7 +80,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   - `StatementKind::Sql::cached_desc` is keyed by `BindEnvKey { catalog_version, time_zone, search_path }`.
   - `COPY FROM STDIN` wire desynchronization uses typed `CopyError::{Engine(Error), Desync(Box<Error>)}`
     ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `COPY TO STDOUT`
-    (`copy/copy_to.rs`) stages output in metered `TrackedBuf` buffers. `COPY ... WITH (NULL ...)`
+    ([`copy/copy_to.rs`](../../crates/rizzdb-server/src/copy/copy_to.rs)) stages output in metered `TrackedBuf` buffers. `COPY ... WITH (NULL ...)`
     rejects `\r`, `\n`, the `DELIMITER` byte (all formats), and the `QUOTE` byte (CSV) with
     `Error::InvalidParameterValue` (`22023`).
 - **Single SQL scanner (`rizzdb_sql::scanner`):** `split_sql_statements`,
@@ -91,7 +91,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
 
 ## 3. Pull-Based Resumable Portals & Embedded Facade Parity
 
-- **`StreamingPortal` for `PORTAL_ONE_SELECT` (`protocol/portal_stream.rs`):** On
+- **`StreamingPortal` for `PORTAL_ONE_SELECT` ([`protocol/portal_stream.rs`](../../crates/rizzdb-server/src/protocol/portal_stream.rs)):** On
   `Execute(max_rows > 0)` for a read-only `SELECT` over a clean snapshot (`!tx.has_writes() &&
   !tx.has_staged_ddl()`), `handle_execute` opens an owned `'static` read-only `OwnedTxn` at the
   exact snapshot timestamp (`Session::read_at(tx.snapshot_ts())` inside a transaction, or
@@ -109,7 +109,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
 - **Metered `Bind` & timed `Parse`/`Describe`:** `handle_bind` reserves decoded parameter bytes
   against `QueryMemoryPool` and `SessionMemoryPool`, holding RAII reservations on `StoredPortal`.
   `handle_parse` and `handle_describe` enforce `statement_timeout` (`57014`).
-- **Embedded facade parity (`crates/rizzdb/src/lib.rs`):** `Connection` wires `SessionGucs`
+- **Embedded facade parity ([`crates/rizzdb/src/lib.rs`](../../crates/rizzdb/src/lib.rs)):** `Connection` wires `SessionGucs`
   (`search_path`, `SET`/`SET LOCAL`/`RESET`/`SHOW`/`DISCARD`) and a cooperative
   `cancel_handle() -> Arc<AtomicBool>` into every `Statement` and `run_prepared_sql`.
   `Database::{bulk_load_with_mode, insert_rows_with_durability, fts_search}` honor `QueryMemoryPool`
@@ -122,7 +122,7 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
   passwords (`RIZZDB_PASSWORD=""`, `--password ""`, empty `--password-file`, empty
   `AuthConfig.password`) fail closed at startup. Binding a non-loopback address without auth, or
   enabling `cleartext` without `require_tls`, emits a loud stderr warning.
-- **Pre-derived `ScramVerifier` & constant-time verification (`scram.rs`):** `Server::start` builds
+- **Pre-derived `ScramVerifier` & constant-time verification ([`scram.rs`](../../crates/rizzdb-server/src/scram.rs)):** `Server::start` builds
   `RuntimeAuth` once at startup, deriving `(16 B salt, SCRAM_ITERATIONS = 4096 PBKDF2-HMAC-SHA-256,
   StoredKey, ServerKey)` plus a 32-byte per-instance `mock_nonce`, and pre-hashing expected
   usernames and `Cleartext` passwords into fixed 32-byte SHA-256 digests so plaintext passwords are
@@ -180,13 +180,13 @@ Unix self-pipes (`UnixStream::pair()`), and `signal-hook` (`low_level::pipe::reg
 | `MAX_PORTALS_PER_CONN` / params / results | `64` / `16 MiB` / `16 MiB` | Per-connection portal count, decoded params, and suspended result caps. |
 | `MAX_STREAMING_PORTALS_PER_CONN` | `4` | Per-connection streaming portal cap (`max_connections * 2` server-wide). |
 
-- **Cgroup-aware CLI auto-sizing (`system.rs`):** `ResourceLimits::detect()` probes Linux cgroup
+- **Cgroup-aware CLI auto-sizing ([`system.rs`](../../crates/rizzdb-server/src/system.rs)):** `ResourceLimits::detect()` probes Linux cgroup
   v2 (`memory.max`, CPU quota/cpuset), cgroup v1 (`memory.limit_in_bytes`), and `/proc/meminfo`,
   computing `effective_memory_bytes = min(host_total, cgroup_limit)` and `effective_cpus`.
   Unset CLI budgets auto-size `memory_budget` to 60% of effective RAM (floor `32 MiB`, or `8 MiB` in
   `< 64 MiB` containers), `soft_memory_limit_bytes` to 80% of effective RAM, and maintenance workers
   to `1..=4`.
-- **Memory-pressure watchdog (`pressure.rs`):** `MemoryPressureController` and `WatchdogThread`
+- **Memory-pressure watchdog ([`pressure.rs`](../../crates/rizzdb-server/src/pressure.rs)):** `MemoryPressureController` and `WatchdogThread`
   monitor live heap against `soft_memory_limit_bytes`, shedding load or cancelling victim queries
   with `CancelKind::MemoryPressure` (`53200`). Cleanup/txn-ending control commands (`COMMIT`,
   `ROLLBACK`, `ROLLBACK TO`, `RELEASE`, `DEALLOCATE`, `DISCARD`, `CLOSE ALL`) bypass memory-pressure
@@ -223,7 +223,7 @@ govern core and server trust boundaries:
      targets (including non-file entries via `list_other()`) fail with `DatabaseExists` without
      creating extra directories or `LOCK`.
    - `BACKUP TO` and `VERIFY DATABASE` share `enter_maintenance_control_query`
-     (`protocol/control.rs`) for `pressure.enter_query(...)` tracking and cooperative cancellation
+     ([`protocol/control.rs`](../../crates/rizzdb-server/src/protocol/control.rs)) for `pressure.enter_query(...)` tracking and cooperative cancellation
      through `EngineInner::{backup_with_cancel, verify_with_cancel}` (keeping
      `VerifyResources::try_claim_lock_free` strictly atomic).
 5. **CSPRNG, HashDoS defense & metered untrusted decoding:**

@@ -13,7 +13,7 @@ See also: [Architecture](architecture.md), [Storage & WAL](storage-and-wal.md),
 ## 1. Deterministic I/O, Time & Concurrency Seams
 
 Engine crates never call `std::fs`, OS clocks, `RandomState`, or raw thread spawning directly (enforced by
-`clippy.toml` and `cargo xtask check-disallowed`; [ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
+[`clippy.toml`](../../clippy.toml) and `cargo xtask check-disallowed`; [ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
 [ADR-0050](../adr/0050-minimal-runtime-dependency-surface-and-optional.md)). All implementations enroll in
 static `REGULATED_TRAITS` and `FORWARDING_WRAPPERS` conformance checks
 ([ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)).
@@ -39,7 +39,7 @@ static `REGULATED_TRAITS` and `FORWARDING_WRAPPERS` conformance checks
 
 ## 2. Unified `MemoryManager` & `SharedMemoryLedger`
 
-One `MemoryManager` per engine (`crates/rizzdb-core/src/memory/{mod.rs,ledger.rs}`) coordinates all seven
+One `MemoryManager` per engine ([`crates/rizzdb-core/src/memory/mod.rs`](../../crates/rizzdb-core/src/memory/mod.rs), [`ledger.rs`](../../crates/rizzdb-core/src/memory/ledger.rs)) coordinates all seven
 `MemoryClass`es and the physical slab arbitrator over a single lock-free `SharedMemoryLedger`
 ([ADR-0088](../adr/0088-unified-memorymanager-for-engine-query-txn-spill.md),
 [ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)).
@@ -92,12 +92,12 @@ backpressure caps (overrides stay capped so sums never exceed `total_budget`):
 ## 3. Per-Collection `Allocator` Wrappers & Memory Boundary
 
 RizzDB uses Rust `1.100`'s `std::alloc::Allocator` trait in
-`crates/rizzdb-core/src/memory/{alloc.rs,collections.rs,accounting_vec.rs,drift.rs}`
+[`alloc.rs`](../../crates/rizzdb-core/src/memory/alloc.rs), [`collections.rs`](../../crates/rizzdb-core/src/memory/collections.rs), [`accounting_vec.rs`](../../crates/rizzdb-core/src/memory/accounting_vec.rs), [`drift.rs`](../../crates/rizzdb-core/src/memory/drift.rs)
 ([ADR-0113](../adr/0113-per-collection-rust-1-100-allocator-integration.md)):
 
 - **Audited `unsafe` surface:** Only two modules in the workspace permit `#![allow(unsafe_code)]` (enforced
-  by `cargo xtask check-disallowed`): `crates/rizzdb-core/src/memory/alloc.rs` (custom allocators +
-  `TrackedUtf8::as_str`) and `crates/rizzdb-log/src/vfs/io_uring.rs` (`sq.push`). Every `unsafe` block
+  by `cargo xtask check-disallowed`): [`crates/rizzdb-core/src/memory/alloc.rs`](../../crates/rizzdb-core/src/memory/alloc.rs) (custom allocators +
+  `TrackedUtf8::as_str`) and [`crates/rizzdb-log/src/vfs/io_uring.rs`](../../crates/rizzdb-log/src/vfs/io_uring.rs) (`sq.push`). Every `unsafe` block
   carries a `SAFETY:` comment and never unwinds across allocator boundaries.
 - **Allocator wrappers:**
   - `AccountingAlloc` (`AccountingVec<T>`, `AccountingBuf`): delegates to `Global`, accounting exact
@@ -110,14 +110,14 @@ RizzDB uses Rust `1.100`'s `std::alloc::Allocator` trait in
     OOM-safe rollback), and `TrackedArc<T>` — whose `try_reserve`/`try_push` invoke
     `Resources::try_reclaim_for` outside the allocator retry boundary before returning
     `Error::MemoryBudgetExceeded` ([ADR-0080](../adr/0080-explicit-query-context-one-memory-reservation.md)).
-  - Deterministic `FxMap`/`FxSet` (`rizzdb-core/src/hash.rs`) replace `std::collections::HashMap`,
+  - Deterministic `FxMap`/`FxSet` ([`rizzdb-core/src/hash.rs`](../../crates/rizzdb-core/src/hash.rs)) replace `std::collections::HashMap`,
     `HashSet`, and `RandomState` workspace-wide.
 - **Calibrated third-party wrappers:** Third-party crates are wrapped rather than forked:
-  - `TrackedRoaring` (`crates/rizzdb-index/src/tracked_roaring.rs`): pairs `RoaringBitmap` with a
+  - `TrackedRoaring` ([`crates/rizzdb-index/src/tracked_roaring.rs`](../../crates/rizzdb-index/src/tracked_roaring.rs)): pairs `RoaringBitmap` with a
     `MemoryGuard` driven by `roaring_heap_bytes` (`40 B` container slot with `1.25×` midpoint factor, halved
     `n_bytes_array_containers`, run/bitset stores — calibrated within `[0.80×, 1.35×]` under `CountingAlloc`)
     plus pre-deserialization header validation (`validate_roaring_and_estimate_heap`).
-  - `TrackedTlsConn` (`crates/rizzdb-server/src/wire/mod.rs`): reserves `TLS_CONN_ESTIMATED_BYTES = 7,680 B`
+  - `TrackedTlsConn` ([`crates/rizzdb-server/src/wire/mod.rs`](../../crates/rizzdb-server/src/wire/mod.rs)): reserves `TLS_CONN_ESTIMATED_BYTES = 7,680 B`
     against `MemoryClass::Query` before allocating `rustls::ServerConnection`.
 - **Observability & drift verification:**
   - `CountingAlloc<A = System>`: zero-overhead `GlobalAlloc` tracking exact live bytes, cumulative
@@ -135,7 +135,7 @@ RizzDB uses Rust `1.100`'s `std::alloc::Allocator` trait in
     session state — bounded by budget-scaled hard caps and `Limit` checks.
   - **Tier 3 (`O(schema)`/`O(levels)` metadata):** catalog, plan shapes, fixed-level structs — plain
     collections.
-  - `cargo xtask check-disallowed` (`memory_rules.rs`, fail-closed on parse errors) bans
+  - `cargo xtask check-disallowed` ([`memory_rules.rs`](../../tools/xtask/src/lint/memory_rules.rs), fail-closed on parse errors) bans
     `MemoryManager::{unlimited,new}` and `QueryMemoryPool::new` in production, forbids `_ =>` / ident
     wildcards in `*_bytes` estimators, and flags unclamped dynamic allocations (`with_capacity`,
     `vec![x; n]`, `resize`, `reserve`) across data-path and untrusted-input crates unless bounded or marked
@@ -144,7 +144,7 @@ RizzDB uses Rust `1.100`'s `std::alloc::Allocator` trait in
 
 ## 4. Dynamic Physical Slab `MemoryArbitrator`
 
-`MemoryManager` embeds `Arc<MemoryArbitrator>` (`crates/rizzdb-core/src/memory/arbitrator.rs`), managing
+`MemoryManager` embeds `Arc<MemoryArbitrator>` ([`crates/rizzdb-core/src/memory/arbitrator.rs`](../../crates/rizzdb-core/src/memory/arbitrator.rs)), managing
 fixed `DEFAULT_SLAB_BYTES = 128 KiB` physical `Slab`s (`Box<[u8]>`, fallibly allocated via
 `try_reserve_exact`, never resized) ([ADR-0121](../adr/0121-dynamic-physical-slab-memoryarbitrator-and-cache.md)):
 
@@ -165,7 +165,7 @@ fixed `DEFAULT_SLAB_BYTES = 128 KiB` physical `Slab`s (`Box<[u8]>`, fallibly all
 - **Formal verification:** All accounting executes directly on the `#![no_std]` `ArbitratorAccounting`
   kernel under an O(1) leaf mutex with exact disjoint `ExternalUsage { non_cache_bytes, cache_bytes }` from
   `SharedMemoryLedger` — verified 1:1 by unbounded `cargo kani` induction in
-  `crates/rizzdb-core/src/verify_kani.rs`
+  [`crates/rizzdb-core/src/verify_kani.rs`](../../crates/rizzdb-core/src/verify_kani.rs)
   ([ADR-0118](../adr/0118-offline-cargo-kani-formal-verification-scope-and.md)).
 
 ## 5. `SizeClassSlabCache` & Unified `BlockCache` / `RowCache`
@@ -174,8 +174,8 @@ Raw storage byte caching and decoded LRU caching share two building blocks
 ([ADR-0122](../adr/0122-sizeclassslabcache-and-unified-blockcache.md),
 [ADR-0014](../adr/0014-lsm-row-store.md)):
 
-- **Bitmapped 128 KiB slab cache (`crates/rizzdb-lsm/src/slab_cache/`):**
-  - `SlabSlotBitmap` (`crates/rizzdb-core/src/memory/slab_bitmap.rs`, Kani-verified) partitions each 128 KiB
+- **Bitmapped 128 KiB slab cache ([`crates/rizzdb-lsm/src/slab_cache/`](../../crates/rizzdb-lsm/src/slab_cache/)):**
+  - `SlabSlotBitmap` ([`crates/rizzdb-core/src/memory/slab_bitmap.rs`](../../crates/rizzdb-core/src/memory/slab_bitmap.rs), Kani-verified) partitions each 128 KiB
     `Slab` into one of `NUM_SIZE_CLASSES = 5` power-of-two slot sizes (`4, 8, 16, 32, 64 KiB` — `32..=2`
     slots per slab) tracked by one `u32` bitmap (`trailing_zeros` O(1) alloc/free, zero compaction copies).
   - `SizeClassSlabCache` shards across up to `DEFAULT_SLAB_CACHE_SHARDS = 32` shards (auto-sized so each
@@ -191,9 +191,9 @@ Raw storage byte caching and decoded LRU caching share two building blocks
     Evicted/retired payloads drop outside shard locks via stack-inline `DeferredDrops` (8 slabs + 8 large
     entries inline, fallible overflow). Debug builds poison freed/reformatted slots with `0xFF`.
     `evict_namespace` invalidates by `FileId` or `TableId` (`evict_on_unpin` if pinned).
-- **Unified `LruIndex<K, V>` (`slab_cache/lru.rs`):** Both 16-shard `BlockCache` (`rizzdb-lsm/src/cache.rs`,
+- **Unified `LruIndex<K, V>` ([`slab_cache/lru.rs`](../../crates/rizzdb-lsm/src/slab_cache/lru.rs)):** Both 16-shard `BlockCache` ([`rizzdb-lsm/src/cache.rs`](../../crates/rizzdb-lsm/src/cache.rs),
   caching lazy `Block`s with growing reconciled charges, `CheckedChunk`s, `Custom` `.seg` blocks, and `Meta`)
-  and `RowCache` (`rizzdb-store/src/lsm/row_cache.rs`) delegate to one intrusive O(1) `LruIndex` returning
+  and `RowCache` ([`rizzdb-store/src/lsm/row_cache.rs`](../../crates/rizzdb-store/src/lsm/row_cache.rs)) delegate to one intrusive O(1) `LruIndex` returning
   evicted values for drop outside shard locks. `BlockCache` embeds `Arc<SizeClassSlabCache>` sharing
   `MemoryManager::arbitrator()`; `set_effective_capacity` shrinks `LruIndex` shards first and bounds
   `SizeClassSlabCache` to the remaining capacity, while `available_cache_target_bytes` subtracts disjoint
@@ -201,7 +201,7 @@ Raw storage byte caching and decoded LRU caching share two building blocks
 
 ## 6. Unified Bounded `FilePool`
 
-`rizzdb_log::FilePool` (`crates/rizzdb-log/src/file_pool.rs`) bounds open OS read file descriptors
+`rizzdb_log::FilePool` ([`crates/rizzdb-log/src/file_pool.rs`](../../crates/rizzdb-log/src/file_pool.rs)) bounds open OS read file descriptors
 engine-wide across `.run`, `.seg`, `.blb`, and temporary spill files (`txn-spill-*.tmp`, `query-spill-*.tmp`)
 ([ADR-0106](../adr/0106-unified-bounded-filepool-shared-across-run-and.md)):
 
@@ -222,7 +222,7 @@ engine-wide across `.run`, `.seg`, `.blb`, and temporary spill files (`txn-spill
 ## 7. Closure-Scoped `io_uring` `IoBatch` Over `WorkSlab`s
 
 Multi-block, multi-file storage reads use closure-scoped batched I/O
-(`crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}`,
+([`batch.rs`](../../crates/rizzdb-log/src/vfs/batch.rs), [`io_uring.rs`](../../crates/rizzdb-log/src/vfs/io_uring.rs),
 [ADR-0123](../adr/0123-closure-scoped-io-uring-iobatch-over-workslabs.md)):
 
 - **Borrow-checked `IoBatch` API:** `VfsReadFile::read_batch_unordered` accepts `&mut [IoReadSlot<'_>]` and
@@ -256,7 +256,7 @@ Multi-block, multi-file storage reads use closure-scoped batched I/O
 ## 8. Cgroup Auto-Sizing, Pressure Watchdog & Process Telemetry
 
 Host/container adaptation and OS telemetry live strictly in `rizzdb-server`
-(`crates/rizzdb-server/src/{system.rs,pressure.rs}`), keeping the engine core deterministic
+([`system.rs`](../../crates/rizzdb-server/src/system.rs), [`pressure.rs`](../../crates/rizzdb-server/src/pressure.rs)), keeping the engine core deterministic
 ([ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
 [ADR-0110](../adr/0110-event-driven-server-runtime-pre-auth.md)):
 
@@ -271,7 +271,7 @@ Host/container adaptation and OS telemetry live strictly in `rizzdb-server`
   `VmRSS`): cgroup v2 `memory.current - inactive_file` (fallback `anon + (kernel - slab_reclaimable)`),
   cgroup v1 `memory.usage_in_bytes - total_inactive_file` (fallback `total_rss`/`rss`), or non-cgroup Linux
   `RssAnon` from `/proc/self/status`.
-- **Three-tier memory-pressure watchdog (`pressure.rs`):** Evaluates
+- **Three-tier memory-pressure watchdog ([`pressure.rs`](../../crates/rizzdb-server/src/pressure.rs)):** Evaluates
   `effective_pressure = max(live_allocated_bytes, os_working_set_bytes)` against `soft_memory_limit_bytes`
   with 5% downward hysteresis on every tier:
   1. **Soft (`>= 80%` enter / `< 75%` exit):** Runs `MemoryManager::reclaim()` +

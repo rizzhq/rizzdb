@@ -17,7 +17,7 @@ adoption without leaking wire or catalog assumptions into storage ([ADR-0058](..
 | **Layer 1 — RizzDB SQL** | `rizzdb-sql`, `rizzdb-funcs`, `rizzdb-exec` | One coherent SQL dialect rooted in standard SQL + PostgreSQL conventions (`$1`, `::`, `->`/`->>`, `ILIKE`, `ON CONFLICT`, `RETURNING`, `COPY`) plus syntactically non-conflicting HTAP/Search extensions (`WITH (storage = 'column')`, `USING BITMAP (... BANDS ...)`, `USING FULLTEXT`, `fts_match()`, `bm25()`). No competing dialect flags. |
 | **Layer 2 — PG adapter** | `rizzdb-query`, `rizzdb-server` | Default `pgwire` v3.0 protocol, virtual `pg_catalog`/`information_schema`, PG catalog helper functions (`format_type`, `pg_get_indexdef`, `to_regtype`, `::regclass`), and session GUC/pooler handling. |
 
-**Lexical & identifier rules (`rizzdb-sql/src/lexer.rs`):** Unquoted identifiers fold to ASCII
+**Lexical & identifier rules ([`rizzdb-sql/src/lexer.rs`](../../crates/rizzdb-sql/src/lexer.rs)):** Unquoted identifiers fold to ASCII
 lowercase (`parse_ident`); double-quoted identifiers preserve exact case and reject empty `""`; all
 catalog, column, alias, CTE, and index lookups compare with exact (`==`) matching. Supports PG 16+
 radix integer literals (`0x`/`0o`/`0b`), `_` digit separators, trailing-junk rejection, `E'...'`/
@@ -45,7 +45,7 @@ radix integer literals (`0x`/`0o`/`0b`), `_` digit separators, trailing-junk rej
 
 `rizzdb-core` separates logical SQL types (`DataType: Copy`) from physical storage/kernel types
 (`PhysicalType`) and parameterless kinds (`TypeKind`). `Value` is compile-time asserted to
-`size_of::<Value>() == 24` (`crates/rizzdb-core/src/value.rs`). All type-specific dispatch lives
+`size_of::<Value>() == 24` ([`crates/rizzdb-core/src/value.rs`](../../crates/rizzdb-core/src/value.rs)). All type-specific dispatch lives
 solely in `rizzdb-core::types`: `DataType::physical()`, `admits(&Value)`, `decimal(p, s)`,
 `Value::physical()`, `from_physical`, capability predicates (`is_key_type`, `is_index_type`,
 `is_bandable`, `is_ordered_index_type`, `is_orderable`), aggregate typing/finishers (`sum_type`,
@@ -78,7 +78,7 @@ wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/01
   days (`86400s`) down only; `date_bin(stride, source, origin)` rejects `stride.months != 0`
   (`0A000`) and `stride <= 0` (`22008`), flooring toward `-infinity`. Columnar chunks use
   `Encoding::Interval = 15` with `ZoneValue::Int128(span_micros)`.
-- **Binary `ArrayVal` & order-preserving keys (`rizzdb-core/src/{array.rs,array_val.rs,key.rs}`):**
+- **Binary `ArrayVal` & order-preserving keys ([`array.rs`](../../crates/rizzdb-core/src/array.rs), [`array_val.rs`](../../crates/rizzdb-core/src/array_val.rs), [`key.rs`](../../crates/rizzdb-core/src/key.rs)):**
   Layout: `[elem_tag: u8, ndim: u8, flags: u8 (bit 0 = has_nulls), reserved: u8 = 0]`, followed for
   `TAG_ENUM = 17` by 4B LE `EnumTypeId`, then `ndim` LE `u32` dims, `ndim` LE `i32` lower bounds,
   optional `ceil(nitems / 8)` LSB-first validity bitmap, and row-major non-null payloads (`1+16`B
@@ -86,7 +86,7 @@ wildcard-free `value_bytes` and `columns_bytes` estimators ([ADR-0113](../adr/01
   Out-of-row `.blb` uses `BlobKind::Array = 4` (`TAG_BLOB_ARRAY = 20`). Comparison matches PG
   `array_cmp`: row-major element-wise with inner `NULL` **LAST** (`NULL > non-NULL`), mixed-scale
   `NUMERIC[]` via `Decimal::cmp_mixed`/`canonical_key()`, then `nitems`, `ndim`, `dims`, `lbounds`.
-  `key.rs` encodes non-JSON arrays prefix-freely: `0x01` + self-delimiting element or `0x02` (null),
+  [`key.rs`](../../crates/rizzdb-core/src/key.rs) encodes non-JSON arrays prefix-freely: `0x01` + self-delimiting element or `0x02` (null),
   `0x00` terminator, `ndim`, BE `dims`, sign-flipped BE `lbounds` (`!b` for `DESC`). `parse_pg_array`
   strictly requires `{...}` (whitespace parsing is confined to 1D 0-based `int2vector` OID `22` /
   `oidvector` OID `30`).
@@ -116,7 +116,7 @@ the static `jiff-tzdb` table (zero transitive deps, zero proc-macros, no host fi
 [ADR-0011](../adr/0011-deterministic-io-and-simulation.md),
 [ADR-0050](../adr/0050-minimal-runtime-dependency-surface-and-optional.md),
 [ADR-0117](../adr/0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)). `TimeZone`
-(`crates/rizzdb-core/src/types/timezone.rs`) stores `Utc`, `Fixed(i32)` (seconds east of UTC), or
+([`crates/rizzdb-core/src/types/timezone.rs`](../../crates/rizzdb-core/src/types/timezone.rs)) stores `Utc`, `Fixed(i32)` (seconds east of UTC), or
 `Arc<TzifZone>` (pre-parsed 64-bit transitions + local types + POSIX footer), giving $O(1)$ clones
 and $O(\log T)$ allocation-free lookups. String specs (`SET TIME ZONE 'str'`, `AT TIME ZONE`, 3-arg
 `date_trunc`) resolve case-insensitive IANA zones, PG abbreviations, and POSIX TZ (`+` = west, `-` =
@@ -154,9 +154,9 @@ Columns carry permanent `ColumnId`s indexing an append-only slot list in `TableD
 ## 5. Frontend Query Limits & Recursion Safety
 
 All syntactic and structural bounds live in one enum table `rizzdb_sql::Limit`
-(`crates/rizzdb-sql/src/limits.rs`), checked solely through `Limit::check` / `Limit::check_at`
+([`crates/rizzdb-sql/src/limits.rs`](../../crates/rizzdb-sql/src/limits.rs)), checked solely through `Limit::check` / `Limit::check_at`
 (uniform wording `"{subject} exceeds maximum {what} ({max}{unit})"`). Production code outside
-`limits.rs` is forbidden by `cargo xtask check-disallowed` from naming `MAX_*` constants directly
+[`limits.rs`](../../crates/rizzdb-sql/src/limits.rs) is forbidden by `cargo xtask check-disallowed` from naming `MAX_*` constants directly
 ([ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):
 
 | `Limit` Variant | Max | Bounded Construct |
@@ -175,7 +175,7 @@ All syntactic and structural bounds live in one enum table `rizzdb_sql::Limit`
 - `rizzdb_core::DepthBudget` (`Copy`) threads explicit recursion budgets through JSON parsing and
   shredding, core `Expr` binding, SQL parsing (`Parser::with_depth`), binding
   (`SqlBinder::with_depth`, `resolve_named_window`), row evaluation, and vectorized compilation.
-  `cargo xtask check-disallowed` (`recursion_rules.rs`) verifies every recursive cycle in
+  `cargo xtask check-disallowed` ([`recursion_rules.rs`](../../tools/xtask/src/lint/recursion_rules.rs)) verifies every recursive cycle in
   AST/JSON/SQL/eval modules carries a `DepthBudget` check or `// recursion-bounded:` marker.
 - `SqlExpr`, `Expr`, `BoundExpr`, `TypedExpr`, and `CompiledExpr` implement iterative heap-stack
   `Drop`, and tree predicates (`contains_agg`, `contains_srf`, `contains_window`, `may_error`,
@@ -190,21 +190,21 @@ The parser AST is `pub(crate)` inside `rizzdb-sql` — no downstream crate can n
 exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `explained()`,
 `is_locking_select()`, `utility()`, `estimated_bytes()`, and `literals_as_params()`.
 
-- **Integer `SlotId` IR (`rizzdb-sql/src/ir/`):** `SqlBinder::bind` resolves every column reference
+- **Integer `SlotId` IR ([`rizzdb-sql/src/ir/`](../../crates/rizzdb-sql/src/ir/)):** `SqlBinder::bind` resolves every column reference
   to `ColumnBinding { scope: ScopeId, slot: SlotId, depth: u16, data_type }` (`depth == 0` local;
   `depth > 0` enclosing outer scope, collected in `BoundSelect::outer_refs`) and produces
   `BoundStatement` (`Query`, `Insert`, `Update`, `Delete`, `Other`). Every `TypedExpr` carries
   `ExprType::{Known(DataType), Null, Unknown}`. When parameters are present, `bind` binds twice so
   parameter types inferred at a later occurrence propagate everywhere; `check_final_types` rejects
   any remaining indeterminate type (unconstrained `$n` or bare `NULL` defaults to `Text`).
-- **One `FROM`-clause namespace (`BindScope`):** `BindScope` (`ir/scope.rs`) is the sole authority
+- **One `FROM`-clause namespace (`BindScope`):** `BindScope` ([`ir/scope.rs`](../../crates/rizzdb-sql/src/ir/scope.rs)) is the sole authority
   for `FROM` scoping: `push_item`, `push_join` (returning `NATURAL` common `(left, right)` pairs,
   shadowing the right side, rejecting left-side ambiguity or incompatible pair types), `close_join`
   (hiding the right side of `SEMI`/`ANTI` after `ON`), `star`/`qualified_star`, `resolve_local`, and
-  `TableRef::qualifier`. Statement `Describe` (`describe.rs`) binds through `SqlBinder` +
+  `TableRef::qualifier`. Statement `Describe` ([`describe.rs`](../../crates/rizzdb-sql/src/describe.rs)) binds through `SqlBinder` +
   `TypeCoercer` and returns `BoundSelect::output_schema`, guaranteeing identical column names and
   types across `Describe`, `EXPLAIN`, and execution.
-- **DML binding (`RowBinder`, `row_bind.rs`, `bound/dml.rs`):** Binds `DEFAULT`, `VALUES`, `CHECK`,
+- **DML binding (`RowBinder`, [`row_bind.rs`](../../crates/rizzdb-sql/src/row_bind.rs), [`bound/dml.rs`](../../crates/rizzdb-sql/src/bound/dml.rs)):** Binds `DEFAULT`, `VALUES`, `CHECK`,
   `UPDATE SET`, `ON CONFLICT` (with `EXCLUDED` as a `NATURAL` right side reachable only qualified), and
   `RETURNING` once against the target table's live columns (`SqlBinder::bind_expr_lent` avoids scope
   copies). `INSERT ... SELECT` and `UPDATE ... SET (c1, c2, ...) = (SELECT ...)` share one target-column
@@ -212,11 +212,11 @@ exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `expl
   `$n` parameters across all `UNION`/`VALUES` arms before defaulting to `Text`, coerces all-branch
   untyped string/`NULL` literals uniformly, and enforces `CoercionContext::Assignment` against the
   unified `output_schema` across every branch.
-- **Bound aggregate plan (`AggregatePlan` / `PlanAgg`, `grouping.rs`):** Applies `GROUP BY` /
+- **Bound aggregate plan (`AggregatePlan` / `PlanAgg`, [`grouping.rs`](../../crates/rizzdb-sql/src/grouping.rs)):** Applies `GROUP BY` /
   `HAVING` output-alias rules, rejects ungrouped column reads outside aggregates, deduplicates
   aggregate calls (with optional boolean `FILTER (WHERE ...)` and intra-aggregate `ORDER BY`), and
   rewrites `SELECT`/`HAVING`/`ORDER BY` expressions onto depth-0 slots `[groups..., aggs...]`.
-- **3-tier `TypeCoercer` & canonical semantics (`coercion.rs`, `rizzdb-core/src/semantics.rs`):**
+- **3-tier `TypeCoercer` & canonical semantics ([`coercion.rs`](../../crates/rizzdb-sql/src/coercion.rs), [`rizzdb-core/src/semantics.rs`](../../crates/rizzdb-core/src/semantics.rs)):**
   Implements PostgreSQL's `CoercionContext::{Implicit, Assignment, Explicit}`, `BinaryTypeCoercer`,
   `select_common_type_opt`, `CastTarget`/`CastRegistry`, and `SqlSetKey` (`sql_set_eq`/`sql_set_hash`).
   - Untyped `'...'` (`unknown`) literals parse at bind time via `DataType::parse_untyped_cmp_literal`
@@ -271,7 +271,7 @@ exposes only `kind() -> StatementKind`, `returns_rows()`, `param_count()`, `expl
 
 Both `rizzdb-server` (`SessionState`) and embedded `rizzdb::Connection` delegate transaction
 lifecycle, GUCs, savepoints, sequence state, and row-lock retries to one `rizzdb_query::SqlSession`
-(`crates/rizzdb-query/src/session/`):
+([`crates/rizzdb-query/src/session/`](../../crates/rizzdb-query/src/session/)):
 
 - **Lifecycle & ownership:** Holds `Weak<Engine>` (idle sessions never pin `Database::close`),
   `Option<OwnedTxn>`, `TxnBlockState::{Idle, Implicit, Explicit, Aborted}`, a savepoint stack
@@ -285,7 +285,7 @@ lifecycle, GUCs, savepoints, sequence state, and row-lock retries to one `rizzdb
   deadline). `Parsed::is_locking_select()` recursively detects `FOR UPDATE/SHARE` across CTEs,
   subqueries, unions, and `EXPLAIN ANALYZE`. `COPY` validates schema stability via table-scoped
   `Catalog::table_schema_unchanged_since` so unrelated DDL never spuriously aborts with `40001`.
-- **4-state transactional `GucStack` (`session/gucs.rs`):** Models PostgreSQL's `GucStackState::{Save,
+- **4-state transactional `GucStack` ([`session/gucs.rs`](../../crates/rizzdb-query/src/session/gucs.rs)):** Models PostgreSQL's `GucStackState::{Save,
   Local, Set, SetLocal}` per GUC across `GucAction::{Set, Local, Save}` (`SET`, `SET LOCAL`,
   `RESET`, savepoint rollback, and `COMMIT`/`ROLLBACK` transitions) for 13 tracked parameters
   (`application_name`, `client_encoding`, `DateStyle`, `IntervalStyle`, `TimeZone`, `search_path`,
@@ -297,7 +297,7 @@ lifecycle, GUCs, savepoints, sequence state, and row-lock retries to one `rizzdb
 ## 9. Virtual `pg_catalog` & `information_schema`
 
 System introspection views are synthesized on demand from the active MVCC catalog snapshot with
-zero persisted shadow tables (`crates/rizzdb-query/src/sql/pg_catalog/`):
+zero persisted shadow tables ([`crates/rizzdb-query/src/sql/pg_catalog/`](../../crates/rizzdb-query/src/sql/pg_catalog/)):
 
 - **Snapshot-derived `Storage` overlay:** `CatalogReader` / `CatalogStorage` maps `pg_catalog.*`,
   unqualified `pg_*` views, and `information_schema.*` to reserved `TableId`s starting at

@@ -20,9 +20,9 @@ contributions (pull requests).
 
 ## Local Build & Verification Setup
 
-Requirements: Rust toolchain (auto-selected by `rust-toolchain.toml`), Python 3.12+, and
+Requirements: Rust toolchain (auto-selected by [`rust-toolchain.toml`](../../rust-toolchain.toml)), Python 3.12+, and
 `cargo-nextest` (`cargo install cargo-nextest --locked`). Optional fast linkers (`mold` or `lld`)
-are auto-detected by `scripts/check-closeout.py`.
+are auto-detected by [`scripts/check-closeout.py`](../../scripts/check-closeout.py).
 
 ```bash
 # Build and run the server

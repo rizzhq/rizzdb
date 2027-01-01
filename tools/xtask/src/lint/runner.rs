@@ -21,7 +21,8 @@ use super::{
     memory_method_bans, model_uses, raw_parts_uses, result_string_errors, scope_rules, slot_reads,
     std_locks, test_feature_cfgs, testing_gates, thread_locals, tree_features,
     unbounded_dynamic_allocations, unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs,
-    unmetered_decode_calls, unranked_sync_locks, unsafe_words, user_doc_leaks, whole_reads,
+    unlinked_source_refs, unmetered_decode_calls, unranked_sync_locks, unsafe_words,
+    user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -869,15 +870,19 @@ impl Lint<'_> {
         let mut control = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
+        let mut unlinked_sources = Vec::new();
         let mut oversized_specs = Vec::new();
         for path in &link_paths {
             let src = Source::text(self.root, path)?;
-            if src.rel.starts_with("docs/internals/") && src.lines.len() > MAX_LIVING_SPEC_LINES {
-                oversized_specs.push(format!(
-                    "{}: {} lines exceeds living-spec cap of {MAX_LIVING_SPEC_LINES} lines (condense in place or split into focused subsystem specs)",
-                    src.rel,
-                    src.lines.len()
-                ));
+            if src.rel.starts_with("docs/internals/") {
+                if src.lines.len() > MAX_LIVING_SPEC_LINES {
+                    oversized_specs.push(format!(
+                        "{}: {} lines exceeds living-spec cap of {MAX_LIVING_SPEC_LINES} lines (condense in place or split into focused subsystem specs)",
+                        src.rel,
+                        src.lines.len()
+                    ));
+                }
+                unlinked_sources.extend(unlinked_source_refs(&src));
             }
             for (idx, line) in src.lines.iter().enumerate() {
                 if let Some(b) = line
@@ -921,6 +926,12 @@ impl Lint<'_> {
             return Err(format!(
                 "unlinked ADR-NNNN reference(s) in markdown:\n{}",
                 unlinked.join("\n")
+            ));
+        }
+        if !unlinked_sources.is_empty() {
+            return Err(format!(
+                "unlinked source/config path(s) in docs/internals/ (link every path so existence is verified):\n{}",
+                unlinked_sources.join("\n")
             ));
         }
         if !oversized_specs.is_empty() {

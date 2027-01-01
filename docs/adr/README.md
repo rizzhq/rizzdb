@@ -73,6 +73,8 @@ details and current specifications live in [`docs/internals/`](../internals/READ
 - canonical header keys, ordering, statuses, dates, and ascending relative link lists;
 - concise length budgets (`<= 80` lines for new ADRs, `<= 100` lines for historical ADRs, and
   `<= 450` lines per living specification under `docs/internals/`);
+- clickable relative links for every source, script, config, and workflow path cited in
+  `docs/internals/` (verified to exist on every push);
 - bidirectional graph symmetry (`Supersedes` ↔ `Superseded by`, `Amends` ↔ `Amended by`);
 - cross-ADR-only `## Amendments` headings (`### YYYY-MM-DD — [ADR-NNNN](...)`, `<= 5` non-empty
   lines per entry) matching `Amended by` / `Superseded by` headers;

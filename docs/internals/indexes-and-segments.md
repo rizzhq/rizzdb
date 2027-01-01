@@ -21,7 +21,7 @@ See also: [Architecture](architecture.md), [Storage & WAL](storage-and-wal.md),
 | `Fulltext` (1–16 `Text`/`Json` cols) | `.seg` (`IndexSegmentFamily::Fulltext`) | Exact MVCC multi-layer overlay | No | `rizzdb-index::segment::fulltext`, `rizzdb-seg` |
 
 Crate ownership ([ADR-0041](../adr/0041-foundation-crate-and-index-crate.md)): `rizzdb-core` owns schemas
-(`IndexDef`, `IndexKind`, `IndexKey`, `IndexExpr`, `Bands`), order-preserving keys (`key.rs`), and JSON
+(`IndexDef`, `IndexKind`, `IndexKey`, `IndexExpr`, `Bands`), order-preserving keys ([`key.rs`](../../crates/rizzdb-core/src/key.rs)), and JSON
 shredding; `rizzdb-wire` owns `#![no_std]` zero-copy `.seg` parsers
 ([ADR-0116](../adr/0116-zerocopy-binary-layouts-and-panic-free-trust.md),
 [ADR-0117](../adr/0117-two-tier-no-std-crate-boundary-for-wire-kernels.md)); `rizzdb-funcs::index_eval`
@@ -50,7 +50,7 @@ are optional (`0..=16` columns) and consolidated onto the ordered unique index m
   forbidden (allowed only inside a `CatalogChange::Batch` with `DropTable`); `DROP COLUMN` rejects PK columns
   before `ColumnInUse`. `pg_catalog` and `information_schema` expose the real `IndexDef` without synthetic
   `_pkey` rows. A live authority never detaches its PK tree on `DROP`/`TRUNCATE` so pre-drop snapshots finish.
-- **Unified reads, cache & formats:** `TableReader` (`crates/rizzdb-store/src/table.rs`, 11 methods) serves
+- **Unified reads, cache & formats:** `TableReader` ([`crates/rizzdb-store/src/table.rs`](../../crates/rizzdb-store/src/table.rs), 11 methods) serves
   PK and ordered-index reads via `index_get_projected`, `index_probe`, `index_probes`, and `index_entries*`.
   `RowCache` activates when `index == def.primary_key_index`; misses use zero-allocation `prefix_probe` /
   `multi_prefix_probe` in `rizzdb-lsm` without a `MergeCursor`. Direct-run `bulk_load` builds `Tree::Index(pk_id)`
@@ -73,7 +73,7 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
   `RowId.sequence` big-endian). Unique per-row keys need no duplicate lists. Format-3 index runs use
   key-prefix compression, optional LZ4 blocks, and omit the redundant 8-byte owner value on puts
   (reconstructing `RowId` from trailing key bytes). Every run's Bloom filter hashes prefix `enc(k1, …, kn)`.
-- **Component codecs (`crates/rizzdb-core/src/key.rs`):** Nullable components prefix `0x00` (`NULL`) or
+- **Component codecs ([`crates/rizzdb-core/src/key.rs`](../../crates/rizzdb-core/src/key.rs)):** Nullable components prefix `0x00` (`NULL`) or
   `0x01` (present). `Float64`/`Float32` use canonical IEEE big-endian bits (one canonical `NaN` sorting last,
   no `-0.0`; non-negative flips sign bit, negative flips all bits). `DESC` components bitwise-invert (`!b`)
   every byte for mixed-direction `ORDER BY … LIMIT` via forward (`first(N)`) or reverse (`last(N)`) scans.
@@ -108,10 +108,10 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
 
 `IndexKind::Ordered` carries `keys: Vec<IndexKey>`, `desc: Vec<bool>`, `unique: bool`, and
 `predicate: Option<IndexExpr>`, where `IndexKey` is `Column(ColumnId)` or
-`Expr { expr: IndexExpr, data_type: DataType }` (`crates/rizzdb-core/src/schema/index_expr.rs`):
+`Expr { expr: IndexExpr, data_type: DataType }` ([`crates/rizzdb-core/src/schema/index_expr.rs`](../../crates/rizzdb-core/src/schema/index_expr.rs)):
 
 - **Typed `#![no_std]` IR & `IMMUTABLE` purity (`42P17`):** `IndexExpr` binds stable `ColumnId`s (never SQL
-  text) and typed `BuiltinScalarOp` variants (`crates/rizzdb-core/src/scalar_op.rs`), preserving
+  text) and typed `BuiltinScalarOp` variants ([`crates/rizzdb-core/src/scalar_op.rs`](../../crates/rizzdb-core/src/scalar_op.rs)), preserving
   `RENAME`/`DROP COLUMN`, `TRUNCATE`, and `ALTER TABLE` slot remapping while encoding identically on the
   wire as canonical uppercase names (`CATALOG_KIND_VERSION_14`;
   [ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
@@ -178,7 +178,7 @@ unmanifested sidecars exist.
 
 ### Shared `.seg` Container & Manifest Registration
 
-All three families write `FileKind::IndexSegment` (`<id:020>.seg`) via `crates/rizzdb-index/src/segment/container.rs`:
+All three families write `FileKind::IndexSegment` (`<id:020>.seg`) via [`crates/rizzdb-index/src/segment/container.rs`](../../crates/rizzdb-index/src/segment/container.rs):
 
 ```text
 [0..8]         Magic: "RZSEG\0\0\x01"
@@ -200,16 +200,16 @@ All three families write `FileKind::IndexSegment` (`<id:020>.seg`) via `crates/r
   `Flush`, `Merge`, `RaiseReplayFrom`, `Remove`) register `.seg` files in `ManifestV2`
   ([ADR-0036](../adr/0036-manifest-edit-log.md)), unifying backup, `min_replay_from()`, orphan sweep, and
   deferred `RetireQueue` deletion (`FilePool::forget` in `Drop` before unlink). `BlockCacheAdapter`
-  (`crates/rizzdb-seg/src/lib.rs`) caches decoded blocks inside `BlockCache`
+  ([`crates/rizzdb-seg/src/lib.rs`](../../crates/rizzdb-seg/src/lib.rs)) caches decoded blocks inside `BlockCache`
   ([ADR-0088](../adr/0088-unified-memorymanager-for-engine-query-txn-spill.md)).
 
 ### Unified `SegmentedIndexStore<F>` & Lifecycle
 
-`crates/rizzdb-seg` consolidates per-family orchestration into `SegmentedIndexStore<F: SegmentFamily>` and
+[`crates/rizzdb-seg`](../../crates/rizzdb-seg) consolidates per-family orchestration into `SegmentedIndexStore<F: SegmentFamily>` and
 object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
 [ADR-0119](../adr/0119-automated-trait-conformance-registry-wrapper.md)):
 
-- **Signed deltas & merge policy (`crates/rizzdb-index/src/segment/merge.rs`):** Commit preparation extracts
+- **Signed deltas & merge policy ([`crates/rizzdb-index/src/segment/merge.rs`](../../crates/rizzdb-index/src/segment/merge.rs)):** Commit preparation extracts
   old/new values outside `CommitSection` (no resident per-row latest-value table). Commits apply to an active
   delta (`MemoryClass::IndexDelta`), freezing at `DEFAULT_MAX_DELTA_BYTES` (`4 MiB`, floors `64 KiB` bitmap /
   `32 KiB` FTS & JSON via `derived_max_delta_bytes`). Wait-free snapshots read `base + deltas + frozen + active`.
@@ -257,7 +257,7 @@ object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
 
 ## 7. JSON Dynamic Subcolumns & JSON Path Indexing
 
-- **SQL path operators & streaming parser (`rizzdb-sql`, `rizzdb-core/src/json/`):** Supports `->`, `->>`,
+- **SQL path operators & streaming parser (`rizzdb-sql`, [`rizzdb-core/src/json/`](../../crates/rizzdb-core/src/json/)):** Supports `->`, `->>`,
   `JSON_EXTRACT`, typed accessors (`JSON_TEXT`/`JSON_INT`/`JSON_FLOAT`/`JSON_BOOL`), `CAST`/`::`, and
   `col.key` sugar resolved in `SqlBinder` at any subquery depth
   ([ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md)). Zero-copy streaming extraction
@@ -273,7 +273,7 @@ object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
   absent with empty residual), and decodes only requested paths. `ANALYZE` collects `JsonbPathStats` (MCV,
   `ndistinct`, histograms, `untracked_frac`) for planner costing.
 - **JSON path bitmaps (`IndexKind::JsonBitmap`):** `CREATE INDEX … USING BITMAP (json_col)` stores
-  `JsonKey(path, typed_scalar) -> Candidates` in `.seg` files (`segment/json_bitmap/`) with `type_mask`,
+  `JsonKey(path, typed_scalar) -> Candidates` in `.seg` files ([`segment/json_bitmap/`](../../crates/rizzdb-index/src/segment/json_bitmap/)) with `type_mask`,
   `overflow_any_{add,del}`, and `dirty_by_ts`. `JsonBitmapSnapshot` enforces `&dyn Resources` budgeting and
   cancellation and feeds `JsonBitmapScan` and disjunctive `FacetPath::Bitmap`.
 
@@ -281,7 +281,7 @@ object-safe `DerivedIndexStore` (`REGULATED_TRAITS`,
 
 `IndexKind::Fulltext { columns }` indexes 1–16 live `Text` or `Json` columns (`columns[0]` gets 2× title
 boost; `Json` tokenizes string leaves) as 64-bit `RowId` `.seg` segments (`IndexSegmentFamily::Fulltext = 2`,
-`crates/rizzdb-index/src/segment/fulltext/`):
+[`crates/rizzdb-index/src/segment/fulltext/`](../../crates/rizzdb-index/src/segment/fulltext/)):
 
 - **Tokenization & `.seg` layout:** Lowercased, diacritic/hyphen-folded, light-English-stemmed tokens
   (`MAX_TOKEN_BYTES = 1,024`) record per-doc `tf_all`/`tf_title`, word-slot `dl`, and positions with
@@ -297,10 +297,10 @@ boost; `Json` tokenizes string leaves) as 64-bit `RowId` `.seg` segments (`Index
     `DOC_LEN_BLOCK_DOCS = 4,096` docs) with 128-doc `sub_min_dl` bounds for WAND pruning.
 - **MVCC Block-Max WAND, prefix & typo search:** Wait-free `FtsSnapshot` overlays
   `base + deltas + frozen + active` + own writes, summing signed `i64` `doc_count`/`total_doc_len` deltas and
-  masking older layers via `written_docs`/`deleted`. `eval/wand.rs` computes exact Okapi BM25F (`k1 = 1.2`,
+  masking older layers via `written_docs`/`deleted`. [`eval/wand.rs`](../../crates/rizzdb-index/src/segment/fulltext/eval/wand.rs) computes exact Okapi BM25F (`k1 = 1.2`,
   `b = 0.75`, `tf = tf_all + tf_title`), bit-identical to brute-force scoring. Exact matches borrow postings
   unless suffixed with `*`; prefix expansion caps at `MAX_PREFIX_EXPANSIONS = 64` (`0.75×`). Zero-allocation
-  `Lev1Automaton` (Damerau-Levenshtein-1 NFA, `fts/automaton.rs`) probes `BlockBloom` filters on miss
+  `Lev1Automaton` (Damerau-Levenshtein-1 NFA, [`fts/automaton.rs`](../../crates/rizzdb-index/src/fts/automaton.rs)) probes `BlockBloom` filters on miss
   (`0.55×`), reading each surviving block at most once.
 - **SQL pushdown (`rizzdb-exec`):** Supports `fts_match(['idx',] query)`, `MATCH (c1, ...) AGAINST (query)`,
   and `bm25(['idx',] [query])`. Pure top-K queries push into `FtsIndexScan` (Block-Max WAND fetching `k + o`

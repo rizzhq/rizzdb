@@ -35,7 +35,7 @@ and consistency verification. See [architecture.md](architecture.md) for the cra
 
 ## 2. Directory Layout and `RZ*` Binary Headers
 
-A database lives in one flat directory behind `Vfs` (`crates/rizzdb-log/src/vfs.rs`). Every binary
+A database lives in one flat directory behind `Vfs` ([`crates/rizzdb-log/src/vfs.rs`](../../crates/rizzdb-log/src/vfs.rs)). Every binary
 file begins with an 8-byte `RZ*` magic whose offset-7 byte is its format version; id-named data
 files (`<id:020>.<ext>`) carry a 16-byte common header (`magic[8] | file_id: u64 LE`) and are
 referenced in the manifest by `FileRef { id: FileId, len: u64, footer_crc: u32 }`.
@@ -72,7 +72,7 @@ referenced in the manifest by `FileRef { id: FileId, len: u64, footer_crc: u32 }
 
 RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002-logical-only-wal.md)).
 
-- **Segment & frame wire layouts (`rizzdb-wire` / `crates/rizzdb-log/src/wal/`):**
+- **Segment & frame wire layouts (`rizzdb-wire` / [`crates/rizzdb-log/src/wal/`](../../crates/rizzdb-log/src/wal/)):**
   - *Segment header (`WalSegmentHeaderWire`, 28 B):* `RZWAL\0\0\x09 | first_commit_ts: u64 LE |
     salt: u64 LE | header_crc: u32 LE` (`salt` from `Vfs::random_u64`). When `preallocate = true`
     and `segment_size > 1 MiB`, `WalWriter` ramps zero-filled, pre-synced spares adaptively from
@@ -124,7 +124,7 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
 
 ## 4. Manifest Edit Log and Checkpointing
 
-`Checkpointer` (`crates/rizzdb-log/src/checkpoint.rs`) is the single manifest writer
+`Checkpointer` ([`crates/rizzdb-log/src/checkpoint.rs`](../../crates/rizzdb-log/src/checkpoint.rs)) is the single manifest writer
 ([ADR-0036](../adr/0036-manifest-edit-log.md)).
 
 - **Snapshot + edit log:** `MANIFEST-<n:020>` holds a `ManifestV2` snapshot frame (`RZMAN\0\0\x0a`
@@ -158,7 +158,7 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
 ### 5.1 `RowId` and Memcomparable `Key`
 
 - **`RowId { sequence: u64 }`:** 8-byte monotonic table-local identifier, never reused once durable.
-- **`Key` (`crates/rizzdb-core/src/key.rs`):** Inline up to `Key::INLINE = 22` B, `Arc<[u8]>` above.
+- **`Key` ([`crates/rizzdb-core/src/key.rs`](../../crates/rizzdb-core/src/key.rs)):** Inline up to `Key::INLINE = 22` B, `Arc<[u8]>` above.
   Stored keys are capped at `MAX_ENCODED_KEY_BYTES = 16 KiB` (`16,376` B for primary keys to reserve
   the 8-byte big-endian `RowId` suffix in `Tree::Index(pk_id)`); probe keys are uncapped.
 - **Prefix-free component encodings:** Sign-bit-flipped big-endian for `I16`/`I32`/`I64`, `Decimal`,
@@ -241,7 +241,7 @@ Non-PK `Text`/`Json`/`Bytes`/`Array` values above `LsmConfig::inline_value_thres
 
 ## 7. `LsmAuthority`, Storage Policy, and Maintenance
 
-- **Narrow traits (`crates/rizzdb-store/src/table.rs`):** `TableReader` has 11 orthogonal methods
+- **Narrow traits ([`crates/rizzdb-store/src/table.rs`](../../crates/rizzdb-store/src/table.rs)):** `TableReader` has 11 orthogonal methods
   (`lower`, `get`, `multi_get`, `scan`, `scan_columns_owned`, `index_get`, `index_probes`,
   `index_entries`, `index_entries_count`, `index_range`, `estimate`, plus
   `TableReaderExt::index_probe`); `ApplySink`, `DurableComponent`, `Gc`, and `TableProbe` isolate

@@ -1,7 +1,7 @@
 # RizzDB Architecture
 
 RizzDB is a single-node transactional database written in safe Rust (`#![deny(unsafe_code)]`, with
-narrow audited exceptions in `crates/rizzdb-core/src/memory/alloc.rs` and `io_uring` buffer seams).
+narrow audited exceptions in [`crates/rizzdb-core/src/memory/alloc.rs`](../../crates/rizzdb-core/src/memory/alloc.rs) and `io_uring` buffer seams).
 It unifies OLTP, columnar analytics, faceted bitmaps, and BM25 full-text search over one MVCC
 engine.
 
@@ -20,8 +20,8 @@ the dedicated living docs below, while [`docs/adr/`](../adr/README.md) records t
 | SQL Dialect, Types, Binder & Session | [SQL & Type System](sql-and-types.md) | `rizzdb-core`, `rizzdb-sql`, `rizzdb-funcs`, `rizzdb-query` |
 | Relational Algebra, Optimizer & Vectorized Exec | [Query Execution](query-execution.md) | `rizzdb-exec`, `rizzdb-query` |
 | `pgwire`, Auth, Runtime & Trust Boundaries | [Server & Security](server-and-security.md) | `rizzdb`, `rizzdb-server` |
-| Crate DAG, `no_std`, Errors & Static Gates | [Crates, Errors & Static Gates](crates-and-errors.md) | Workspace-wide, `tools/xtask` |
-| Simulation, Oracles & Verification | [Testing & Verification](testing.md) | `tests/`, `crates/rizzdb-bench`, `fuzz/` |
+| Crate DAG, `no_std`, Errors & Static Gates | [Crates, Errors & Static Gates](crates-and-errors.md) | Workspace-wide, [`tools/xtask`](../../tools/xtask) |
+| Simulation, Oracles & Verification | [Testing & Verification](testing.md) | [`tests/`](../../tests/), [`crates/rizzdb-bench`](../../crates/rizzdb-bench), [`fuzz/`](../../fuzz/) |
 
 ## 1. Core Invariants
 
@@ -86,7 +86,7 @@ flowchart TB
     log --> core
 ```
 
-The interactive showcase application lives under `demo/{shop,web}` and connects to `rizzdb-server`
+The interactive showcase application lives under [`demo/shop`](../../demo/shop) and [`demo/web`](../../demo/web) and connects to `rizzdb-server`
 strictly over `pgwire`.
 
 *Design rationale:* [ADR-0041](../adr/0041-foundation-crate-and-index-crate.md),
