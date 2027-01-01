@@ -124,6 +124,15 @@ impl SegmentFamily for BitmapFamily {
         }
     }
 
+    fn merge_change_meta(dst: &mut Self::ChangeMeta, more: Self::ChangeMeta) {
+        if dst.len() < more.len() {
+            dst.resize(more.len(), 0);
+        }
+        for (d, m) in dst.iter_mut().zip(more) {
+            *d = d.saturating_add(m);
+        }
+    }
+
     fn record_prebuilt_metrics(
         metrics: &Self::Metrics,
         (skips, dirty_inserts): &Self::PrebuiltMeta,
@@ -719,4 +728,203 @@ fn build_bitmap_shard_from_groups(
         Ok(builder.approx_bytes() >= max_build_bytes)
     })?;
     Ok((builder, consumed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rizzdb_core::{
+        BitmapColumn, ColumnId, DataType, IndexDef, IndexId, IndexKind, MemoryManager, TableId,
+    };
+    use rizzdb_index::segment::SegmentDelta;
+    use rizzdb_index::segment::cache::SegmentCache;
+    use rizzdb_log::{FilePool, SimVfs};
+
+    fn test_bitmap_def_and_spec() -> (IndexDef, Vec<PositionHeader>) {
+        let col = BitmapColumn {
+            column: ColumnId::new(0),
+            bands: None,
+        };
+        let def = IndexDef {
+            id: IndexId::new(10),
+            table: TableId::new(1),
+            name: "bm_idx".to_owned(),
+            kind: IndexKind::Bitmap { columns: vec![col] },
+        };
+        let spec = vec![PositionHeader {
+            column: ColumnId::new(0),
+            data_type: DataType::Int64,
+            bands: None,
+        }];
+        (def, spec)
+    }
+
+    #[test]
+    fn temp_seg_spill_tiered_compaction_logarithmic_write_amp_and_drop_cleanup() {
+        let run_spills = |spill_count: usize| -> (u64, u64, usize) {
+            let vfs = Arc::new(SimVfs::new(0xBEEF_0000 + spill_count as u64));
+            let cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+            let manifest = crate::authority::ManifestMutex::new(cp);
+            let pool = Arc::new(FilePool::new(vfs.clone(), 8));
+            let mem = MemoryManager::new(32 << 20);
+            let cache: Arc<dyn SegmentCache> = rizzdb_seg::uncached_segment_cache(mem, Some(pool));
+            let (def, spec) = test_bitmap_def_and_spec();
+            let at_ts = Timestamp::new(1);
+            let mut spill = TempSegSpill::<BitmapFamily>::new(
+                vfs.as_ref(),
+                &manifest,
+                &def,
+                &spec,
+                at_ts,
+                &cache,
+            );
+
+            let rows_per_spill = 128u64;
+            for s in 0..spill_count {
+                let mut delta = BitmapDelta::empty(spec.len());
+                let mut changes = Vec::with_capacity(rows_per_spill as usize);
+                for r in 0..rows_per_spill {
+                    let seq = (s as u64) * rows_per_spill + r + 1;
+                    changes.push(BitmapRowChange {
+                        row_seq: seq,
+                        old_codes: None,
+                        new_codes: Some(vec![Value::Int64((seq % 64) as i64)]),
+                    });
+                }
+                delta.apply_row_changes(at_ts, &changes);
+                spill.spill_delta(&mut delta).unwrap();
+            }
+            let base_ref = spill.finish_base().unwrap();
+            let total_seg_bytes = vfs.appended_bytes_ending(".seg");
+            // Only the single final base `.seg` file may remain on disk.
+            let remaining_segs: Vec<String> = vfs
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.ends_with(".seg"))
+                .collect();
+            (total_seg_bytes, base_ref.row_count, remaining_segs.len())
+        };
+
+        let (bytes_n, rows_n, rem_n) = run_spills(16);
+        let (bytes_4n, rows_4n, rem_4n) = run_spills(64);
+        assert_eq!(rows_n, 16 * 128);
+        assert_eq!(rows_4n, 64 * 128);
+        assert_eq!(rem_n, 1);
+        assert_eq!(rem_4n, 1);
+        // Flat O(N^2) compaction into slot 0 would scale 4N -> ~16x bytes written; tiered
+        // O(N log_8 N) scales by ~4x-6x (strictly well below 8x).
+        assert!(
+            bytes_4n <= bytes_n * 8,
+            "expected logarithmic TempSegSpill write amp for 4N vs N: N={bytes_n}, 4N={bytes_4n} (ratio={:.2}x)",
+            bytes_4n as f64 / bytes_n.max(1) as f64
+        );
+
+        // Dropping an unfinished TempSegSpill deletes all intermediate `.seg` files.
+        let vfs = Arc::new(SimVfs::new(0xDEAD_BEEF));
+        let cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+        let manifest = crate::authority::ManifestMutex::new(cp);
+        let mem = MemoryManager::new(16 << 20);
+        let cache: Arc<dyn SegmentCache> = rizzdb_seg::uncached_segment_cache(mem, None);
+        let (def, spec) = test_bitmap_def_and_spec();
+        {
+            let mut spill = TempSegSpill::<BitmapFamily>::new(
+                vfs.as_ref(),
+                &manifest,
+                &def,
+                &spec,
+                Timestamp::new(1),
+                &cache,
+            );
+            for s in 0..10u64 {
+                let mut delta = BitmapDelta::empty(spec.len());
+                delta.apply_row_changes(
+                    Timestamp::new(1),
+                    &[BitmapRowChange {
+                        row_seq: s + 1,
+                        old_codes: None,
+                        new_codes: Some(vec![Value::Int64(s as i64)]),
+                    }],
+                );
+                spill.spill_delta(&mut delta).unwrap();
+            }
+            assert!(vfs.list().unwrap().iter().any(|n| n.ends_with(".seg")));
+        }
+        assert!(
+            !vfs.list().unwrap().iter().any(|n| n.ends_with(".seg")),
+            "Drop on TempSegSpill must delete all un-finished temp `.seg` files"
+        );
+    }
+
+    #[test]
+    fn recovered_seg_map_drop_cleans_up_spilled_files() {
+        let vfs = Arc::new(SimVfs::new(0x5E60_CAFE));
+        let cp = rizzdb_log::checkpoint::bootstrap(vfs.clone()).unwrap();
+        let manifest = crate::authority::ManifestMutex::new(cp);
+        let pool = Arc::new(FilePool::new(vfs.clone(), 4));
+        let mem = MemoryManager::new(16 << 20);
+        let cache: Arc<dyn SegmentCache> =
+            rizzdb_seg::uncached_segment_cache(mem, Some(Arc::clone(&pool)));
+        let (def, spec) = test_bitmap_def_and_spec();
+
+        let fid = rizzdb_seg::alloc_segment_file_id(&manifest).unwrap();
+        let mut delta = BitmapDelta::empty(spec.len());
+        delta.apply_row_changes(
+            Timestamp::new(2),
+            &[BitmapRowChange {
+                row_seq: 1,
+                old_codes: None,
+                new_codes: Some(vec![Value::Int64(7)]),
+            }],
+        );
+        let seg_ref = BitmapFamily::flush_delta(rizzdb_seg::FlushSegParams {
+            vfs: vfs.as_ref(),
+            file_id: fid,
+            def: &def,
+            spec: &spec,
+            delta: &delta,
+            as_base: false,
+            prev_lower: Timestamp::new(1),
+            version_horizon: Timestamp::new(1),
+        })
+        .unwrap();
+        let reader = Arc::new(
+            BitmapFamily::open_reader(rizzdb_seg::OpenSegParams {
+                vfs: vfs.as_ref(),
+                def: &def,
+                spec: &spec,
+                seg_ref: &seg_ref,
+                cache,
+            })
+            .unwrap(),
+        );
+        assert!(vfs.list().unwrap().iter().any(|n| n.ends_with(".seg")));
+
+        {
+            let mut map = rizzdb_seg::RecoveredSegMap::<BitmapFamily>::new(
+                vfs.clone(),
+                Some(Arc::clone(&pool)),
+            );
+            map.active.insert(
+                def.id,
+                rizzdb_seg::RecoveredSeg {
+                    def,
+                    spec: spec.clone(),
+                    base: None,
+                    deltas: Vec::new(),
+                    active: BitmapDelta::empty(spec.len()),
+                    spilled: vec![(seg_ref, reader)],
+                    replay_from: Timestamp::new(1),
+                    lower: Timestamp::new(1),
+                    upper: Timestamp::new(2),
+                    bytes_read: 0,
+                    force_pending_retry: false,
+                },
+            );
+        }
+        assert!(
+            !vfs.list().unwrap().iter().any(|n| n.ends_with(".seg")),
+            "Drop on RecoveredSegMap must remove un-installed seg.spilled files"
+        );
+    }
 }

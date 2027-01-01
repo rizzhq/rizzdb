@@ -140,18 +140,30 @@ pub(crate) fn row_projected_bytes(row: &rizzdb_core::Row, slots: Option<&[usize]
     rizzdb_core::query_memory::row_entry_bytes(row).saturating_add(blob_bytes)
 }
 
-/// The byte bound of one chunk read ([`CHUNK_BYTES`]); the chunk's reader polls the
+/// The byte bound of one chunk read (defaults to [`CHUNK_BYTES`]); the chunk's reader polls the
 /// statement's cancellation between chunks.
-#[derive(Default)]
 pub struct ChunkBytes {
     held: usize,
+    cap: usize,
+}
+
+impl Default for ChunkBytes {
+    fn default() -> Self {
+        Self::with_cap(CHUNK_BYTES)
+    }
 }
 
 impl ChunkBytes {
-    /// Counts `row`; `true` once the chunk holds [`CHUNK_BYTES`].
+    /// Creates a chunk byte counter capped at `cap` bytes (e.g. from `chunk_byte_cap`).
+    #[must_use]
+    pub fn with_cap(cap: usize) -> Self {
+        Self { held: 0, cap }
+    }
+
+    /// Counts `row`; `true` once the chunk holds at least `cap` bytes.
     pub fn add(&mut self, row: &rizzdb_core::Row) -> bool {
         self.held = self.held.saturating_add(row_projected_bytes(row, None));
-        self.held >= CHUNK_BYTES
+        self.held >= self.cap
     }
 }
 

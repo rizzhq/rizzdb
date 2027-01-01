@@ -36,7 +36,14 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             .as_ref()
             .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
         let mut cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
-        walk_rows(&mut cursor, &mut None, ts, range.until, max)
+        walk_rows(
+            &mut cursor,
+            &mut None,
+            ts,
+            range.until,
+            max,
+            crate::chunked::CHUNK_BYTES,
+        )
     }
 
     fn index_chunk(

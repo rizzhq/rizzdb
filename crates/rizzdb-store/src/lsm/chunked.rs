@@ -131,16 +131,20 @@ struct IndexSpillFile {
 
 struct IndexSpillCursor {
     file: String,
-    rf: Box<dyn rizzdb_log::VfsReadFile>,
+    pool: std::sync::Arc<rizzdb_log::FilePool>,
     file_len: u64,
     offset: u64,
     buf: Vec<u8>,
     pos: usize,
+    buf_guard: rizzdb_core::MemoryGuard,
 }
 
 impl IndexSpillCursor {
-    fn open(vfs: &dyn Vfs, spill: &IndexSpillFile) -> Result<Self> {
-        let rf = vfs.open_read(&spill.file)?;
+    fn open(
+        pool: std::sync::Arc<rizzdb_log::FilePool>,
+        memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
+        spill: &IndexSpillFile,
+    ) -> Result<Self> {
         if spill.len < INDEX_SPILL_HDR_LEN as u64 {
             return Err(spill_corrupt(
                 &spill.file,
@@ -148,6 +152,7 @@ impl IndexSpillCursor {
                 "truncated index spill header",
             ));
         }
+        let rf = pool.get_named(&spill.file)?;
         let magic = rf.read_at(0, INDEX_SPILL_HDR_LEN)?;
         if magic.as_slice() != INDEX_SPILL_MAGIC {
             return Err(spill_corrupt(
@@ -158,17 +163,33 @@ impl IndexSpillCursor {
         }
         Ok(Self {
             file: spill.file.clone(),
-            rf,
+            pool,
             file_len: spill.len,
             offset: INDEX_SPILL_HDR_LEN as u64,
             buf: Vec::new(),
             pos: 0,
+            buf_guard: rizzdb_core::MemoryGuard::empty(
+                std::sync::Arc::clone(memory),
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            ),
         })
+    }
+
+    fn sync_buf_guard(&mut self) {
+        let cap = self.buf.capacity() as u64;
+        if !self.buf_guard.try_resize(cap) {
+            // mem-mandatory: post-WAL chunked index spill cursor read buffer
+            self.buf_guard.resize_mandatory(cap);
+        }
     }
 
     fn next_item(&mut self) -> Result<Option<(Vec<u8>, Option<u64>)>> {
         if self.pos >= self.buf.len() {
             if self.offset >= self.file_len {
+                if self.buf.capacity() > 0 {
+                    self.buf = Vec::new();
+                    self.buf_guard.clear();
+                }
                 return Ok(None);
             }
             let block_offset = self.offset;
@@ -179,7 +200,8 @@ impl IndexSpillCursor {
                     "truncated spill block header",
                 ));
             }
-            let hdr = self.rf.read_at(self.offset, INDEX_SPILL_FRAME_HDR)?;
+            let rf = self.pool.get_named(&self.file)?;
+            let hdr = rf.read_at(self.offset, INDEX_SPILL_FRAME_HDR)?;
             if hdr.len() != INDEX_SPILL_FRAME_HDR {
                 return Err(spill_corrupt(
                     &self.file,
@@ -198,7 +220,7 @@ impl IndexSpillCursor {
                     "truncated spill block body",
                 ));
             }
-            let buf = self.rf.read_at(self.offset, block_len)?;
+            let buf = rf.read_at(self.offset, block_len)?;
             if buf.len() != block_len {
                 return Err(spill_corrupt(
                     &self.file,
@@ -217,6 +239,7 @@ impl IndexSpillCursor {
                 ));
             }
             self.buf = buf;
+            self.sync_buf_guard();
             self.offset += block_len as u64;
             self.pos = 0;
         }
@@ -254,10 +277,20 @@ impl IndexSpillCursor {
 
 fn write_index_spill_file(
     vfs: &dyn Vfs,
+    memory: &std::sync::Arc<rizzdb_core::MemoryManager>,
     file: String,
     entries: impl Iterator<Item = Result<(Vec<u8>, Option<u64>)>>,
 ) -> Result<IndexSpillFile> {
     let mut writer = IndexSpillWriter::create(vfs, file.clone())?;
+    let mut block_guard = rizzdb_core::MemoryGuard::empty(
+        std::sync::Arc::clone(memory),
+        rizzdb_core::MemoryClass::MaintenanceRecovery,
+    );
+    let block_reserve = INDEX_SPILL_BLOCK_BYTES as u64;
+    if !block_guard.try_resize(block_reserve) {
+        // mem-mandatory: post-WAL chunked index spill writer block buffer
+        block_guard.resize_mandatory(block_reserve);
+    }
     let res = (|| -> Result<IndexSpillFile> {
         let mut block = rizzdb_log::codec::Writer::with_capacity(INDEX_SPILL_BLOCK_BYTES);
         for item in entries {
@@ -288,40 +321,71 @@ fn write_index_spill_file(
     res
 }
 
+/// One tiered temporary spill run tracked by generation tier (`0` = direct buffer spill,
+/// `t + 1` = result of merging `fanin` tier-`t` runs) for `O(N log_F N)` write amplification.
+struct TieredIndexSpill {
+    tier: u8,
+    file: IndexSpillFile,
+}
+
 /// Bounded-memory external sorter for one `Tree::Index(id)` during chunked L0 build (`ADR-0081`).
 struct ChunkedIndexSorter {
     vfs: std::sync::Arc<dyn Vfs>,
+    pool: std::sync::Arc<rizzdb_log::FilePool>,
+    memory: std::sync::Arc<rizzdb_core::MemoryManager>,
     table_id: rizzdb_core::TableId,
     index_id: IndexId,
     buf_cap: usize,
     buf_bytes: usize,
     entries: Vec<(Vec<u8>, Option<u64>)>,
-    spills: Vec<IndexSpillFile>,
+    spills: Vec<TieredIndexSpill>,
 }
 
 impl Drop for ChunkedIndexSorter {
     fn drop(&mut self) {
-        for s in &self.spills {
-            let _ = self.vfs.remove(&s.file);
-        }
+        self.remove_all_spills();
     }
 }
 
 impl ChunkedIndexSorter {
     fn new(
         vfs: std::sync::Arc<dyn Vfs>,
+        pool: std::sync::Arc<rizzdb_log::FilePool>,
+        memory: std::sync::Arc<rizzdb_core::MemoryManager>,
         table_id: rizzdb_core::TableId,
         index_id: IndexId,
         buf_cap: usize,
     ) -> Self {
         Self {
             vfs,
+            pool,
+            memory,
             table_id,
             index_id,
             buf_cap: buf_cap.max(64 * 1024),
             buf_bytes: 0,
             entries: Vec::new(),
             spills: Vec::new(),
+        }
+    }
+
+    /// Adaptive merge fan-in derived from both the sorter's memory budget and `FilePool` FD
+    /// capacity (`[2, MAX_INDEX_SPILL_FANIN]`).
+    fn merge_fanin(&self) -> usize {
+        let mem_fanin = self.buf_cap / INDEX_SPILL_BLOCK_BYTES;
+        let pool_fanin = self.pool.stats().capacity.max(2);
+        mem_fanin.clamp(2, MAX_INDEX_SPILL_FANIN).min(pool_fanin)
+    }
+
+    fn remove_spill_file(&self, file: &IndexSpillFile) {
+        self.pool.forget_named(&file.file);
+        let _ = self.vfs.remove(&file.file);
+    }
+
+    fn remove_all_spills(&mut self) {
+        let spills = std::mem::take(&mut self.spills);
+        for s in spills {
+            self.remove_spill_file(&s.file);
         }
     }
 
@@ -358,23 +422,109 @@ impl ChunkedIndexSorter {
         let file = temp_index_spill_name(self.table_id, self.index_id);
         let entries = std::mem::take(&mut self.entries);
         self.buf_bytes = 0;
-        let spilled = write_index_spill_file(self.vfs.as_ref(), file, entries.into_iter().map(Ok))?;
-        self.spills.push(spilled);
-        if self.spills.len() >= MAX_INDEX_SPILL_FANIN {
-            self.compact_spills()?;
+        let spilled = write_index_spill_file(
+            self.vfs.as_ref(),
+            &self.memory,
+            file,
+            entries.into_iter().map(Ok),
+        )?;
+        self.spills.push(TieredIndexSpill {
+            tier: 0,
+            file: spilled,
+        });
+        self.compact_full_tiers()?;
+        Ok(())
+    }
+
+    /// Generation-tiered `O(N log_F N)` compaction: whenever any tier `t` accumulates `fanin`
+    /// runs, merges **only those `fanin` runs of tier `t`** into one tier `t + 1` run, never
+    /// re-merging a large higher-tier run with small tier-0 spills.
+    fn compact_full_tiers(&mut self) -> Result<()> {
+        let fanin = self.merge_fanin();
+        loop {
+            let mut tier_counts: FxMap<u8, usize> = FxMap::new();
+            for s in &self.spills {
+                *tier_counts.entry(s.tier).or_insert(0) += 1;
+            }
+            let Some(target_tier) = tier_counts
+                .into_iter()
+                .filter(|&(_, count)| count >= fanin)
+                .map(|(tier, _)| tier)
+                .min()
+            else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(fanin.min(MAX_INDEX_SPILL_FANIN));
+            // alloc-bounded: bounded by active tiered spill count (<= fanin * log_F(N))
+            let mut remaining = Vec::with_capacity(self.spills.len().saturating_sub(fanin));
+            for s in self.spills.drain(..) {
+                if s.tier == target_tier && batch.len() < fanin {
+                    batch.push(s);
+                } else {
+                    remaining.push(s);
+                }
+            }
+            self.spills = remaining;
+            let res = self.merge_spill_batch(&batch);
+            match res {
+                Ok(merged) => {
+                    for s in &batch {
+                        self.remove_spill_file(&s.file);
+                    }
+                    self.spills.push(TieredIndexSpill {
+                        tier: target_tier.saturating_add(1),
+                        file: merged,
+                    });
+                }
+                Err(e) => {
+                    // Re-attach unremoved batch runs so `Drop` cleans up every temp file.
+                    self.spills.extend(batch);
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
 
-    fn compact_spills(&mut self) -> Result<()> {
-        if self.spills.len() < 2 {
-            return Ok(());
+    /// Reduces `self.spills.len()` to at most `fanin` before the final merge by merging the
+    /// `fanin` smallest runs per pass (minimizing rewritten bytes).
+    fn compact_for_final_merge(&mut self) -> Result<()> {
+        let fanin = self.merge_fanin();
+        while self.spills.len() > fanin {
+            self.spills.sort_by_key(|s| s.file.len);
+            let batch: Vec<TieredIndexSpill> = self.spills.drain(..fanin).collect();
+            let next_tier = batch
+                .iter()
+                .map(|s| s.tier)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            match self.merge_spill_batch(&batch) {
+                Ok(merged) => {
+                    for s in &batch {
+                        self.remove_spill_file(&s.file);
+                    }
+                    self.spills.push(TieredIndexSpill {
+                        tier: next_tier,
+                        file: merged,
+                    });
+                }
+                Err(e) => {
+                    self.spills.extend(batch);
+                    return Err(e);
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn merge_spill_batch(&self, batch: &[TieredIndexSpill]) -> Result<IndexSpillFile> {
         type IndexHeapItem = Reverse<(Vec<u8>, usize, Option<u64>)>;
-        let mut cursors = Vec::with_capacity(self.spills.len());
-        let mut heap: BinaryHeap<IndexHeapItem> = BinaryHeap::with_capacity(self.spills.len());
-        for (i, s) in self.spills.iter().enumerate() {
-            let mut c = IndexSpillCursor::open(self.vfs.as_ref(), s)?;
+        let mut cursors = Vec::with_capacity(batch.len());
+        let mut heap: BinaryHeap<IndexHeapItem> = BinaryHeap::with_capacity(batch.len());
+        for (i, s) in batch.iter().enumerate() {
+            let mut c =
+                IndexSpillCursor::open(std::sync::Arc::clone(&self.pool), &self.memory, &s.file)?;
             if let Some((k, v)) = c.next_item()? {
                 heap.push(Reverse((k, i, v)));
             }
@@ -404,12 +554,7 @@ impl ChunkedIndexSorter {
             }
             Some(Ok((key, val)))
         });
-        let merged = write_index_spill_file(self.vfs.as_ref(), file, iter)?;
-        let old = std::mem::replace(&mut self.spills, vec![merged]);
-        for s in &old {
-            let _ = self.vfs.remove(&s.file);
-        }
-        Ok(())
+        write_index_spill_file(self.vfs.as_ref(), &self.memory, file, iter)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -460,11 +605,16 @@ impl ChunkedIndexSorter {
             }
         } else {
             self.spill_buffer()?;
+            self.compact_for_final_merge()?;
             type IndexHeapItem = Reverse<(Vec<u8>, usize, Option<u64>)>;
             let mut cursors = Vec::with_capacity(self.spills.len());
             let mut heap: BinaryHeap<IndexHeapItem> = BinaryHeap::with_capacity(self.spills.len());
             for (i, s) in self.spills.iter().enumerate() {
-                let mut c = IndexSpillCursor::open(self.vfs.as_ref(), s)?;
+                let mut c = IndexSpillCursor::open(
+                    std::sync::Arc::clone(&self.pool),
+                    &self.memory,
+                    &s.file,
+                )?;
                 if let Some((k, v)) = c.next_item()? {
                     heap.push(Reverse((k, i, v)));
                 }
@@ -488,6 +638,8 @@ impl ChunkedIndexSorter {
                 }
                 emit(&key, val)?;
             }
+            drop(cursors);
+            self.remove_all_spills();
         }
         if let Some(w) = writer {
             runs.push(w.finish()?);
@@ -636,6 +788,8 @@ impl LsmAuthority {
                 idx_id,
                 ChunkedIndexSorter::new(
                     std::sync::Arc::clone(&self.env.vfs),
+                    std::sync::Arc::clone(self.env.files.pool()),
+                    std::sync::Arc::clone(&self.env.memory),
                     self.def.id,
                     idx_id,
                     per_idx_cap,
@@ -1029,27 +1183,32 @@ impl ChunkedL0Builder {
 #[cfg(test)]
 mod index_spill_tests {
     use super::*;
-    use rizzdb_log::SimVfs;
+    use rizzdb_log::{FilePool, SimVfs};
 
     #[test]
     fn index_spill_checks_magic_length_crc_and_poisons_writer() {
-        let vfs = SimVfs::new(0x1D5B_1101);
+        let vfs = std::sync::Arc::new(SimVfs::new(0x1D5B_1101));
+        let pool = std::sync::Arc::new(FilePool::new(vfs.clone(), 4));
+        let mem = rizzdb_core::MemoryManager::new(16 << 20);
         let name = "txn-spill-idx-test.tmp".to_owned();
         let entries = vec![
             Ok((b"alpha".to_vec(), Some(1))),
             Ok((b"beta".to_vec(), None)),
             Ok((b"gamma".to_vec(), Some(3))),
         ];
-        let spill = write_index_spill_file(&vfs, name.clone(), entries.into_iter()).unwrap();
+        let spill =
+            write_index_spill_file(vfs.as_ref(), &mem, name.clone(), entries.into_iter()).unwrap();
         let orig = vfs.open_read(&name).unwrap().read_all().unwrap();
         assert_eq!(&orig[0..INDEX_SPILL_HDR_LEN], &INDEX_SPILL_MAGIC);
 
         // Clean round-trip.
-        let mut cur = IndexSpillCursor::open(&vfs, &spill).unwrap();
+        let mut cur = IndexSpillCursor::open(std::sync::Arc::clone(&pool), &mem, &spill).unwrap();
         let mut got = Vec::new();
         while let Some(item) = cur.next_item().unwrap() {
             got.push(item);
         }
+        drop(cur);
+        assert_eq!(mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery), 0);
         assert_eq!(
             got,
             vec![
@@ -1060,6 +1219,7 @@ mod index_spill_tests {
         );
 
         let rewrite = |bytes: &[u8]| {
+            pool.forget_named(&name);
             vfs.remove(&name).unwrap();
             vfs.create(&name).unwrap().append(bytes).unwrap();
         };
@@ -1068,7 +1228,9 @@ mod index_spill_tests {
         let mut bad_magic = orig.clone();
         bad_magic[0] ^= 0x01;
         rewrite(&bad_magic);
-        let err = IndexSpillCursor::open(&vfs, &spill).err().unwrap();
+        let err = IndexSpillCursor::open(std::sync::Arc::clone(&pool), &mem, &spill)
+            .err()
+            .unwrap();
         assert!(
             matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("magic")),
             "expected magic error, got {err:?}"
@@ -1084,7 +1246,8 @@ mod index_spill_tests {
         bad_len[INDEX_SPILL_HDR_LEN..INDEX_SPILL_HDR_LEN + 4]
             .copy_from_slice(&(orig_len - 1).to_le_bytes());
         rewrite(&bad_len);
-        let mut cur_len = IndexSpillCursor::open(&vfs, &spill).unwrap();
+        let mut cur_len =
+            IndexSpillCursor::open(std::sync::Arc::clone(&pool), &mem, &spill).unwrap();
         let err = cur_len.next_item().unwrap_err();
         assert!(
             matches!(err, Error::StorageCorrupted(ref c) if c.reason.contains("CRC-32C")),
@@ -1093,7 +1256,7 @@ mod index_spill_tests {
 
         // 3. IndexSpillWriter poisons on append failure.
         let poison_name = "txn-spill-idx-poison.tmp".to_owned();
-        let mut w = IndexSpillWriter::create(&vfs, poison_name.clone()).unwrap();
+        let mut w = IndexSpillWriter::create(vfs.as_ref(), poison_name.clone()).unwrap();
         vfs.fail_writes(1.0);
         assert!(w.write_block(b"block1").is_err());
         vfs.clear_faults();
@@ -1102,5 +1265,95 @@ mod index_spill_tests {
         let err = w.finish().err().unwrap();
         assert!(matches!(err, Error::Io(ref io) if io.message.contains("poisoned")));
         let _ = vfs.remove(&poison_name);
+    }
+
+    #[test]
+    fn tiered_index_sorter_logarithmic_write_amp_bounded_fds_and_cleanup() {
+        let run_spills = |spill_count: usize| -> (u64, Vec<String>) {
+            let vfs = std::sync::Arc::new(SimVfs::new(0x71E2_0000 + spill_count as u64));
+            // Tight open-FD cap proves FilePool bounds spill reads instead of opening 16 raw FDs.
+            vfs.set_max_open_handles(Some(6));
+            let pool = std::sync::Arc::new(FilePool::new(vfs.clone(), 4));
+            let mem = rizzdb_core::MemoryManager::new(16 << 20);
+            let mut sorter = ChunkedIndexSorter::new(
+                vfs.clone(),
+                std::sync::Arc::clone(&pool),
+                std::sync::Arc::clone(&mem),
+                rizzdb_core::TableId::new(1),
+                IndexId::new(1),
+                256 * 1024, // fanin = min(256K/64K, pool=4) = 4
+            );
+            // Push enough 128-byte keys in reverse order to trigger `spill_count` tier-0 spills.
+            let entries_per_spill = 256 * 1024 / (128 + 32);
+            let total_entries = spill_count * entries_per_spill;
+            for i in (0..total_entries).rev() {
+                let mut key = vec![b'k'; 128];
+                key[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+                sorter.push(key, Some(i as u64)).unwrap();
+            }
+            sorter.spill_buffer().unwrap();
+            sorter.compact_for_final_merge().unwrap();
+            assert!(
+                sorter.spills.len() <= sorter.merge_fanin(),
+                "spills={} > fanin={}",
+                sorter.spills.len(),
+                sorter.merge_fanin()
+            );
+            assert!(
+                pool.stats().open <= 4,
+                "FilePool open FDs {} exceeded capacity 4",
+                pool.stats().open
+            );
+            // Verify sorted output across all tiered runs on the smaller case.
+            if spill_count == 16 {
+                type HeapItem = Reverse<(Vec<u8>, usize, Option<u64>)>;
+                let mut cursors = Vec::with_capacity(sorter.spills.len());
+                let mut heap: BinaryHeap<HeapItem> = BinaryHeap::new();
+                for (i, s) in sorter.spills.iter().enumerate() {
+                    let mut c = IndexSpillCursor::open(std::sync::Arc::clone(&pool), &mem, &s.file)
+                        .unwrap();
+                    if let Some((k, v)) = c.next_item().unwrap() {
+                        heap.push(Reverse((k, i, v)));
+                    }
+                    cursors.push(c);
+                }
+                let mut seen = 0usize;
+                while let Some(Reverse((k, idx, v))) = heap.pop() {
+                    assert_eq!(u64::from_be_bytes(k[0..8].try_into().unwrap()), seen as u64);
+                    assert_eq!(v, Some(seen as u64));
+                    seen += 1;
+                    if let Some((nk, nv)) = cursors[idx].next_item().unwrap() {
+                        heap.push(Reverse((nk, idx, nv)));
+                    }
+                }
+                assert_eq!(seen, total_entries);
+            }
+            let written = vfs.appended_bytes("txn-spill-");
+            drop(sorter);
+            assert_eq!(
+                mem.used(rizzdb_core::MemoryClass::MaintenanceRecovery),
+                0,
+                "all cursor/writer memory guards must be released on drop"
+            );
+            let leftover: Vec<String> = vfs
+                .list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with("txn-spill-"))
+                .collect();
+            (written, leftover)
+        };
+
+        let (written_n, left_n) = run_spills(16);
+        let (written_4n, left_4n) = run_spills(64);
+        assert!(left_n.is_empty(), "leftover spill files: {left_n:?}");
+        assert!(left_4n.is_empty(), "leftover spill files: {left_4n:?}");
+        // Quadratic compaction would scale 4N -> ~16x bytes written; tiered O(N log_4 N) scales
+        // by ~4 * (3 / 2) = ~6x (strictly well below 8x).
+        assert!(
+            written_4n <= written_n * 8,
+            "expected logarithmic write amp for 4N vs N spills: N={written_n}, 4N={written_4n} (ratio={:.2}x)",
+            written_4n as f64 / written_n.max(1) as f64
+        );
     }
 }

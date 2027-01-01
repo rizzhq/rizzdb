@@ -19,9 +19,10 @@ pub(super) fn walk_rows(
     ts: Timestamp,
     until: Option<RowId>,
     max: usize,
+    byte_cap: usize,
 ) -> Result<crate::chunked::RowsChunk> {
     let mut chunk = crate::chunked::RowsChunk::default();
-    let mut bytes = crate::chunked::ChunkBytes::default();
+    let mut bytes = crate::chunked::ChunkBytes::with_cap(byte_cap);
     let mut visited = 0;
     loop {
         let kv = match pending.take() {
@@ -146,7 +147,9 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
             });
         }
         let mut rows = Vec::new();
-        let mut bytes = crate::chunked::ChunkBytes::default();
+        let byte_cap =
+            crate::chunked::chunk_byte_cap(self.budgeted_blobs.as_deref().map(|b| b.resources()));
+        let mut bytes = crate::chunked::ChunkBytes::with_cap(byte_cap);
         let mut last = None;
         let mut visited = 0;
         let slots = &self.slots;
@@ -154,6 +157,7 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
         let vals_buf = &mut self.vals_buf;
         let table_id = self.table_id;
         let blob_reader = self.blob_reader.as_ref();
+        let budgeted_blobs = self.budgeted_blobs.as_deref();
         while visited < max {
             let next = self
                 .cursor
@@ -168,16 +172,18 @@ impl ChunkedRead for LsmFilteredRowScan<'_> {
                                 Error::storage_corrupted(format!("table {table_id}"), 0, reason)
                             })
                         })?;
-                    if !is_put {
-                        return Ok(false);
+                    let matched = is_put
+                        && checks.iter().all(|&(pos, range, default)| {
+                            let v = vals_buf[pos].as_ref().unwrap_or(default);
+                            range.matches(v)
+                        });
+                    // Release temporary filter-evaluation blob values immediately so rejected
+                    // (and already-checked) rows never accumulate blob reservations across a chunk.
+                    vals_buf.clear();
+                    if let Some(b) = budgeted_blobs {
+                        b.release_all();
                     }
-                    for &(pos, range, default) in checks {
-                        let v = vals_buf[pos].as_ref().unwrap_or(default);
-                        if !range.matches(v) {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
+                    Ok(matched)
                 })?;
             let Some(matched) = next else {
                 self.done = true;
@@ -274,12 +280,14 @@ impl ChunkedRead for LsmRowScan<'_> {
                 more: false,
             });
         }
+        let byte_cap = crate::chunked::chunk_byte_cap(self.res.as_ref());
         let chunk = walk_rows(
             &mut self.cursor,
             &mut self.pending,
             self.ts,
             self.until,
             max,
+            byte_cap,
         )?;
         self.done = !chunk.more;
         Ok(crate::table::ReadChunk {

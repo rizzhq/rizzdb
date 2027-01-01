@@ -186,7 +186,7 @@ where
     while cursor_idx < all_groups.len() || !overflow_groups.is_empty() {
         ctx.check_closing()?;
         ctx.maybe_spill_concurrent_deltas()?;
-        let (wave_budget, wave_guard) =
+        let (wave_budget, mut wave_guard) =
             ctx.reserve_build_wave(consumer, max_wave_cap, min_wave_bytes);
         let budget_workers = (wave_budget / (min_wave_bytes as usize).max(1)).clamp(1, max_workers);
         if wave_budget <= 256 * 1024 {
@@ -251,7 +251,6 @@ where
                 .map(|slot| slot.lock().take().expect("build task produced result"))
                 .collect()
         };
-        drop(wave_guard);
 
         let mut shards = Vec::with_capacity(results.len());
         let mut total_consumed = 0usize;
@@ -270,14 +269,34 @@ where
                 .unwrap_or(64)
                 .clamp(1, 64);
         }
+        // Keep `wave_guard` alive across `on_wave` serialization for the actual materialized shard
+        // bytes, while releasing excess speculative headroom so metered `TempSegSpill` merges
+        // inside `on_wave` retain at least half of `MaintenanceRecovery`'s share.
+        if let Some(guard) = wave_guard.as_mut() {
+            let max_hold = ctx.cache.memory().share(MemoryClass::MaintenanceRecovery) / 2;
+            let keep = total_bytes.min(max_hold).min(guard.bytes());
+            if keep < guard.bytes() {
+                guard.shrink(guard.bytes() - keep);
+            }
+        }
         let is_final_wave = cursor_idx >= all_groups.len() && overflow_groups.is_empty();
         on_wave(shards, is_final_wave)?;
+        drop(wave_guard);
     }
     Ok(())
 }
 
-/// RAII manager for temporary `.seg` spill files during base-segment construction with tiered
-/// compaction (`SPILL_MERGE_FANIN = 8`) and automatic disk cleanup on drop (`docs/internals/indexes-and-segments.md`).
+/// One temporary `.seg` file tracked by generation tier (`0` = direct spill, `t + 1` = result of
+/// merging `SPILL_MERGE_FANIN` tier-`t` segments) for `O(N log_F N)` base-build write amplification.
+struct TieredTempSeg<F: SegmentFamily> {
+    tier: u8,
+    seg: IndexSegmentRef,
+    reader: Arc<F::Reader>,
+}
+
+/// RAII manager for temporary `.seg` spill files during base-segment construction with
+/// generation/size-tiered compaction (`SPILL_MERGE_FANIN = 8`) and automatic disk cleanup on drop
+/// (`docs/internals/indexes-and-segments.md`).
 pub struct TempSegSpill<'a, F: SegmentFamily> {
     vfs: &'a dyn Vfs,
     manifest: &'a ManifestMutex,
@@ -285,7 +304,7 @@ pub struct TempSegSpill<'a, F: SegmentFamily> {
     spec: &'a F::Spec,
     at_ts: Timestamp,
     uncached: Arc<dyn SegmentCache>,
-    segs: Vec<(IndexSegmentRef, Arc<F::Reader>)>,
+    segs: Vec<TieredTempSeg<F>>,
 }
 
 impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
@@ -316,14 +335,15 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         self.segs.is_empty()
     }
 
-    /// Appends a newly written temporary `.seg` file and compacts the oldest `SPILL_MERGE_FANIN`
-    /// temp files into one intermediate `.seg` whenever `segs.len() >= SPILL_MERGE_FANIN`.
+    /// Appends a newly written temporary `.seg` file at tier 0 and runs generation-tiered
+    /// compaction whenever any tier accumulates `SPILL_MERGE_FANIN` segments.
     pub fn push(&mut self, seg_ref: IndexSegmentRef, reader: Arc<F::Reader>) -> Result<()> {
-        self.segs.push((seg_ref, reader));
-        if self.segs.len() >= SPILL_MERGE_FANIN {
-            self.compact_tier()?;
-        }
-        Ok(())
+        self.segs.push(TieredTempSeg {
+            tier: 0,
+            seg: seg_ref,
+            reader,
+        });
+        self.compact_full_tiers()
     }
 
     /// Allocates a file ID, writes one temporary `.seg` via `write_fn`, opens an uncached reader,
@@ -379,14 +399,11 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
         })
     }
 
-    fn reserve_merge_guard(
-        &self,
-        segs: &[(IndexSegmentRef, Arc<F::Reader>)],
-    ) -> Option<MemoryGuard> {
+    fn reserve_merge_guard(&self, segs: &[TieredTempSeg<F>]) -> Option<MemoryGuard> {
         let mem = self.uncached.memory();
         let est = segs
             .iter()
-            .map(|(s, _)| s.file.len)
+            .map(|s| s.seg.file.len)
             .fold(0u64, u64::saturating_add)
             .saturating_mul(3);
         let cap = est.min(mem.remaining(MemoryClass::MaintenanceRecovery) / 2);
@@ -395,16 +412,26 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             .flatten()
     }
 
-    fn compact_tier(&mut self) -> Result<()> {
-        let count = SPILL_MERGE_FANIN.min(self.segs.len());
-        if count < 2 {
-            return Ok(());
-        }
-        let _merge_guard = self.reserve_merge_guard(&self.segs[..count]);
-        let readers: Vec<Arc<F::Reader>> = self.segs[..count]
-            .iter()
-            .map(|(_, r)| Arc::clone(r))
+    fn cleanup_batch(&self, batch: &mut Vec<TieredTempSeg<F>>) {
+        let pool = self.uncached.file_pool();
+        let fids: Vec<FileId> = batch
+            .drain(..)
+            .map(|t| {
+                drop(t.reader);
+                t.seg.file.id
+            })
             .collect();
+        for fid in fids {
+            if let Some(p) = &pool {
+                p.forget(fid, FileKind::IndexSegment);
+            }
+            let _ = self.vfs.remove(&file_name(fid, FileKind::IndexSegment));
+        }
+    }
+
+    fn merge_batch(&self, batch: &[TieredTempSeg<F>]) -> Result<(IndexSegmentRef, Arc<F::Reader>)> {
+        let _merge_guard = self.reserve_merge_guard(batch);
+        let readers: Vec<Arc<F::Reader>> = batch.iter().map(|s| Arc::clone(&s.reader)).collect();
         let fid = alloc_segment_file_id(self.manifest)?;
         let (merged_ref, _) = match F::merge_temp_segments(super::MergeSegParams {
             vfs: self.vfs,
@@ -435,18 +462,91 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
                 return Err(e);
             }
         };
-        drop(readers);
-        let mut drained: Vec<_> = self.segs.drain(..count).collect();
-        cleanup_temp_segs::<F>(self.vfs, &mut drained);
-        self.segs.insert(0, (merged_ref, merged_reader));
+        Ok((merged_ref, merged_reader))
+    }
+
+    /// Generation-tiered `O(N log_F N)` compaction: whenever any tier `t` accumulates
+    /// `SPILL_MERGE_FANIN` temporary segments, merges **only those `SPILL_MERGE_FANIN` segments
+    /// of tier `t`** into a single tier `t + 1` segment (never re-merging large higher-tier
+    /// segments with small tier-0 spills).
+    fn compact_full_tiers(&mut self) -> Result<()> {
+        const MAX_TIER_SLOTS: usize = 32;
+        loop {
+            let mut counts = [0usize; MAX_TIER_SLOTS];
+            for s in &self.segs {
+                counts[usize::from(s.tier).min(MAX_TIER_SLOTS - 1)] += 1;
+            }
+            let Some(target_tier) = counts
+                .iter()
+                .position(|&c| c >= SPILL_MERGE_FANIN)
+                .map(|t| t as u8)
+            else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(SPILL_MERGE_FANIN);
+            let mut remaining =
+                Vec::with_capacity(self.segs.len().saturating_sub(SPILL_MERGE_FANIN));
+            for s in self.segs.drain(..) {
+                let slot = s.tier.min((MAX_TIER_SLOTS - 1) as u8);
+                if slot == target_tier && batch.len() < SPILL_MERGE_FANIN {
+                    batch.push(s);
+                } else {
+                    remaining.push(s);
+                }
+            }
+            self.segs = remaining;
+            match self.merge_batch(&batch) {
+                Ok((merged_ref, merged_reader)) => {
+                    self.cleanup_batch(&mut batch);
+                    self.segs.push(TieredTempSeg {
+                        tier: target_tier
+                            .saturating_add(1)
+                            .min((MAX_TIER_SLOTS - 1) as u8),
+                        seg: merged_ref,
+                        reader: merged_reader,
+                    });
+                }
+                Err(e) => {
+                    // Re-attach unremoved batch segments so `Drop` deletes every temp file.
+                    self.segs.extend(batch);
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Merges all spilled temporary `.seg` files into the final base `.seg` file and removes all
-    /// temporary files.
+    /// Merges all spilled temporary `.seg` files into the final base `.seg` file (folding the
+    /// `SPILL_MERGE_FANIN` smallest segments first whenever `segs.len() > SPILL_MERGE_FANIN`) and
+    /// removes all temporary files.
     pub fn finish_base(mut self) -> Result<IndexSegmentRef> {
+        while self.segs.len() > SPILL_MERGE_FANIN {
+            self.segs.sort_by_key(|s| s.seg.file.len);
+            let mut batch: Vec<TieredTempSeg<F>> = self.segs.drain(..SPILL_MERGE_FANIN).collect();
+            let next_tier = batch
+                .iter()
+                .map(|s| s.tier)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            match self.merge_batch(&batch) {
+                Ok((merged_ref, merged_reader)) => {
+                    self.cleanup_batch(&mut batch);
+                    self.segs.push(TieredTempSeg {
+                        tier: next_tier,
+                        seg: merged_ref,
+                        reader: merged_reader,
+                    });
+                }
+                Err(e) => {
+                    self.segs.extend(batch);
+                    return Err(e);
+                }
+            }
+        }
         let _merge_guard = self.reserve_merge_guard(&self.segs);
-        let readers: Vec<Arc<F::Reader>> = self.segs.iter().map(|(_, r)| Arc::clone(r)).collect();
+        let readers: Vec<Arc<F::Reader>> =
+            self.segs.iter().map(|s| Arc::clone(&s.reader)).collect();
         let fid = alloc_segment_file_id(self.manifest)?;
         let merged = F::merge_temp_segments(super::MergeSegParams {
             vfs: self.vfs,
@@ -459,7 +559,8 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
             version_horizon: self.at_ts,
         });
         drop(readers);
-        cleanup_temp_segs::<F>(self.vfs, &mut self.segs);
+        let mut all = std::mem::take(&mut self.segs);
+        self.cleanup_batch(&mut all);
         match merged {
             Ok((r, _)) => Ok(r),
             Err(e) => {
@@ -472,7 +573,8 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
 
 impl<F: SegmentFamily> Drop for TempSegSpill<'_, F> {
     fn drop(&mut self) {
-        cleanup_temp_segs::<F>(self.vfs, &mut self.segs);
+        let mut all = std::mem::take(&mut self.segs);
+        self.cleanup_batch(&mut all);
     }
 }
 

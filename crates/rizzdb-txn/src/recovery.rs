@@ -112,9 +112,8 @@ pub(crate) struct EngineReplay<'a> {
     vfs: &'a dyn Vfs,
     seg_cache: Arc<dyn SegmentCache>,
     max_delta_bytes: u64,
-    /// Spill threshold for derived index deltas during WAL replay (scaled with `memory_budget`
-    /// so recovery avoids fragmenting disk space with many tiny unmerged `.seg` files).
-    replay_spill_bytes: u64,
+    /// Tracks live in-memory derived-index replay deltas under `MemoryClass::MaintenanceRecovery`.
+    derived_replay_guard: rizzdb_core::MemoryGuard,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
     checkpointer: &'a ManifestMutex,
     tables: BTreeMap<TableId, RecoveredTable>,
@@ -312,19 +311,23 @@ impl<'a> EngineReplay<'a> {
         ));
         let max_delta_bytes =
             ((config.lsm.memtable_bytes() as u64) / 2).clamp(64 * 1024, DEFAULT_MAX_DELTA_BYTES);
-        let derived_count = (plan.manifest.index_segments.len() as u64).max(1);
-        let replay_spill_bytes = if config.lsm.memory_budget == u64::MAX {
-            max_delta_bytes.max(128 * 1024 * 1024)
-        } else {
-            (config.lsm.memory_budget / 2 / derived_count)
-                .clamp(32 * 1024, 128 * 1024 * 1024)
-                .min(max_delta_bytes.max(config.lsm.memory_budget / 2))
-        };
+        let derived_replay_guard = rizzdb_core::MemoryGuard::empty(
+            Arc::clone(&env.memory),
+            rizzdb_core::MemoryClass::MaintenanceRecovery,
+        );
         let mut derived = DerivedReport::default();
-        let mut bitmap_segs = RecoveredSegMap::<crate::bitmap_segments::BitmapFamily>::default();
-        let mut json_bitmap_segs =
-            RecoveredSegMap::<crate::json_bitmap::JsonBitmapFamily>::default();
-        let mut fts_segs = RecoveredSegMap::<crate::fts::FtsFamily>::default();
+        let mut bitmap_segs = RecoveredSegMap::<crate::bitmap_segments::BitmapFamily>::new(
+            Arc::clone(&env.vfs),
+            Some(Arc::clone(env.files.pool())),
+        );
+        let mut json_bitmap_segs = RecoveredSegMap::<crate::json_bitmap::JsonBitmapFamily>::new(
+            Arc::clone(&env.vfs),
+            Some(Arc::clone(env.files.pool())),
+        );
+        let mut fts_segs = RecoveredSegMap::<crate::fts::FtsFamily>::new(
+            Arc::clone(&env.vfs),
+            Some(Arc::clone(env.files.pool())),
+        );
         if config.test_load_representations() {
             for (&idx_id, entry) in &plan.manifest.index_segments {
                 let catalog_def = catalog.indexes.get(&idx_id).map(|(d, _)| d);
@@ -376,7 +379,7 @@ impl<'a> EngineReplay<'a> {
             vfs,
             seg_cache,
             max_delta_bytes,
-            replay_spill_bytes,
+            derived_replay_guard,
             checkpointer,
             tables,
             last_mutation: BTreeMap::new(),
@@ -636,6 +639,7 @@ impl ReplayTarget for EngineReplay<'_> {
         self.bitmap_segs.on_drop_index(index, self.vfs);
         self.json_bitmap_segs.on_drop_index(index, self.vfs);
         self.fts_segs.on_drop_index(index, self.vfs);
+        self.sync_derived_replay_guard();
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
             table.missing_trees.retain(|(i, _)| *i != index);
@@ -654,6 +658,7 @@ impl ReplayTarget for EngineReplay<'_> {
         self.json_bitmap_segs
             .on_drop_or_truncate_table(table, self.vfs);
         self.fts_segs.on_drop_or_truncate_table(table, self.vfs);
+        self.sync_derived_replay_guard();
         self.tables.remove(&table);
     }
 
@@ -710,6 +715,7 @@ impl ReplayTarget for EngineReplay<'_> {
             &self.seg_cache,
         )?;
         self.derived_spill_blocked = b1 || b2 || b3;
+        self.sync_derived_replay_guard();
         Ok(())
     }
 
@@ -888,8 +894,11 @@ impl ReplayTarget for EngineReplay<'_> {
             }
         }
         // Recovery step 3 (segmented Bitmap / JsonBitmap / FTS): apply WAL tail mutations above
-        // each index's `replay_from` into its in-memory delta, spilling if it reaches
-        // `replay_spill_bytes` (`docs/internals/indexes-and-segments.md`).
+        // each index's `replay_from` into its in-memory delta, scaling the per-index spill
+        // threshold dynamically across all currently active derived indexes and metering live
+        // replay delta memory under `MemoryClass::MaintenanceRecovery`
+        // (`docs/internals/indexes-and-segments.md`).
+        let replay_spill_bytes = self.effective_replay_spill_bytes();
         let in_chunked = self.chunked_ts == Some(ts);
         let spill_blocked = in_chunked && self.derived_spill_blocked;
         let applies = |tid: TableId| self.tables.get(&tid).is_some_and(|t| ts > t.replay_from);
@@ -908,7 +917,7 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             self.checkpointer,
             &self.seg_cache,
-            self.replay_spill_bytes,
+            replay_spill_bytes,
             spill_blocked,
             in_chunked,
         )?;
@@ -922,7 +931,7 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             self.checkpointer,
             &self.seg_cache,
-            self.replay_spill_bytes,
+            replay_spill_bytes,
             spill_blocked,
             in_chunked,
         )?;
@@ -936,11 +945,43 @@ impl ReplayTarget for EngineReplay<'_> {
             self.vfs,
             self.checkpointer,
             &self.seg_cache,
-            self.replay_spill_bytes,
+            replay_spill_bytes,
             spill_blocked,
             in_chunked,
         )?;
+        self.sync_derived_replay_guard();
         Ok(())
+    }
+}
+
+impl EngineReplay<'_> {
+    /// Computes the per-index WAL replay spill threshold dynamically from the current number of
+    /// active derived indexes across all three segment families so post-checkpoint `CreateIndex`
+    /// records scale down per-index delta memory cleanly.
+    fn effective_replay_spill_bytes(&self) -> u64 {
+        let derived_count = (self.bitmap_segs.active.len()
+            + self.json_bitmap_segs.active.len()
+            + self.fts_segs.active.len())
+        .max(1) as u64;
+        if self.config.lsm.memory_budget == u64::MAX {
+            self.max_delta_bytes.max(128 * 1024 * 1024)
+        } else {
+            (self.config.lsm.memory_budget / 2 / derived_count)
+                .clamp(32 * 1024, 128 * 1024 * 1024)
+                .min(self.max_delta_bytes.max(self.config.lsm.memory_budget / 2))
+        }
+    }
+
+    fn sync_derived_replay_guard(&mut self) {
+        let live = self
+            .bitmap_segs
+            .active_delta_bytes()
+            .saturating_add(self.json_bitmap_segs.active_delta_bytes())
+            .saturating_add(self.fts_segs.active_delta_bytes());
+        if !self.derived_replay_guard.try_resize(live) {
+            // mem-mandatory: startup WAL replay derived-index active deltas
+            self.derived_replay_guard.resize_mandatory(live);
+        }
     }
 }
 

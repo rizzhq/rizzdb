@@ -109,6 +109,8 @@ pub struct RecoveredSegMap<F: SegmentFamily> {
     pub active: BTreeMap<IndexId, RecoveredSeg<F>>,
     /// Manifest entries whose `CreateIndex` record lies after the checkpoint in the WAL.
     pub uncreated: BTreeMap<IndexId, IndexSegmentsEntry>,
+    vfs: Option<Arc<dyn Vfs>>,
+    file_pool: Option<Arc<rizzdb_log::FilePool>>,
 }
 
 impl<F: SegmentFamily> Default for RecoveredSegMap<F> {
@@ -116,7 +118,51 @@ impl<F: SegmentFamily> Default for RecoveredSegMap<F> {
         Self {
             active: BTreeMap::new(),
             uncreated: BTreeMap::new(),
+            vfs: None,
+            file_pool: None,
         }
+    }
+}
+
+impl<F: SegmentFamily> Drop for RecoveredSegMap<F> {
+    fn drop(&mut self) {
+        let Some(vfs) = self.vfs.as_ref() else {
+            return;
+        };
+        let pool = self.file_pool.as_ref();
+        for (_, seg) in std::mem::take(&mut self.active) {
+            let fids: Vec<FileId> = seg.spilled.iter().map(|(r, _)| r.file.id).collect();
+            drop(seg);
+            for fid in fids {
+                if let Some(p) = pool {
+                    p.forget(fid, FileKind::IndexSegment);
+                }
+                remove_seg_file(vfs.as_ref(), fid);
+            }
+        }
+    }
+}
+
+impl<F: SegmentFamily> RecoveredSegMap<F> {
+    /// Creates an empty recovery map wired to `vfs` and `file_pool` so any un-installed
+    /// `seg.spilled` files are deleted automatically if recovery aborts or returns an error.
+    #[must_use]
+    pub fn new(vfs: Arc<dyn Vfs>, file_pool: Option<Arc<rizzdb_log::FilePool>>) -> Self {
+        Self {
+            active: BTreeMap::new(),
+            uncreated: BTreeMap::new(),
+            vfs: Some(vfs),
+            file_pool,
+        }
+    }
+
+    /// Total approximate in-memory bytes across all active replay deltas in this map.
+    #[must_use]
+    pub fn active_delta_bytes(&self) -> u64 {
+        self.active
+            .values()
+            .map(|s| s.active.approx_bytes())
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -622,7 +668,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
         }
 
         // Clean up any leftover dropped entries' spilled files.
-        for (_, seg) in self.active {
+        for (_, seg) in std::mem::take(&mut self.active) {
             cleanup_recovered_spills(vfs, seg);
         }
         Ok(recovered)
@@ -995,7 +1041,7 @@ fn rebuild_missing_seg<F: SegmentFamily, FTable>(
     table_defs: &BTreeMap<TableId, TableDef>,
     table_lookup: &FTable,
     visible_ts: Timestamp,
-    needed: bool,
+    _needed: bool,
     load_reps: bool,
     plan_manifest: &ManifestV2,
     vfs: &dyn Vfs,
@@ -1074,10 +1120,7 @@ where
                     deltas: Vec::new(),
                 }),
             });
-            if F::FAMILY == IndexSegmentFamily::Bitmap
-                && !needed
-                && plan_manifest.derived.contains_key(&key)
-            {
+            if plan_manifest.derived.contains_key(&key) {
                 acc.extra_ops.push(EditOp::Derived { key, state: None });
             }
             let empty = F::empty_delta(&spec);

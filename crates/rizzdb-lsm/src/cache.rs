@@ -214,6 +214,7 @@ impl Shard {
 
     fn remove(&mut self, key: &Key) -> Option<Entry> {
         let (entry, charged) = self.lru.remove(key)?;
+        self.lru.compact_if_sparse();
         self.arc_overhead_bytes -= entry.arc_overhead();
         if entry.is_meta() {
             self.meta_bytes -= charged;
@@ -226,6 +227,7 @@ impl Shard {
     /// outside the shard lock.
     fn remove_file(&mut self, file: FileId) -> Vec<Entry> {
         let removed = self.lru.remove_where(|k| k.0 == file);
+        self.lru.compact_if_sparse();
         let mut out = Vec::with_capacity(removed.len());
         for (entry, charged) in removed {
             self.arc_overhead_bytes -= entry.arc_overhead();
@@ -250,19 +252,38 @@ impl Shard {
 
     /// Evicts least recently used entries until total shard memory (`payload + LruIndex
     /// containers + Arc headers`) is at most `capacity` (or all entries when `capacity == 0`,
-    /// including zero-charge entries). Because `LruIndex::shrink_if_empty` zeroes backing
-    /// allocations when the last entry is removed, this loop always terminates with
-    /// `self.memory_bytes() <= capacity` (`ADR-0113`, `ADR-0122`).
+    /// including zero-charge entries). Compacts sparse `LruIndex` backing arenas before and
+    /// periodically during eviction so shrinking a large shard reclaims dead arena memory while
+    /// preserving the hot working set (`ADR-0113`, `ADR-0122`).
     fn evict_to_memory(&mut self, capacity: u64) -> Vec<Entry> {
         if capacity > 0 && self.memory_bytes() <= capacity {
             return Vec::new();
         }
+        if capacity > 0 {
+            self.lru.compact_if_sparse();
+            if self.memory_bytes() <= capacity {
+                return Vec::new();
+            }
+        }
         let mut out = Vec::new();
+        let mut evicted_since_compact = 0usize;
         while !self.is_empty() && (capacity == 0 || self.memory_bytes() > capacity) {
             let Some(entry) = self.pop_lru() else {
                 break;
             };
             out.push(entry);
+            if capacity > 0 {
+                evicted_since_compact += 1;
+                if evicted_since_compact >= 64 || self.lru.len() <= 32 {
+                    evicted_since_compact = 0;
+                    if self.lru.compact_if_sparse() && self.memory_bytes() <= capacity {
+                        break;
+                    }
+                }
+            }
+        }
+        if capacity > 0 {
+            self.lru.compact_if_sparse();
         }
         out
     }
@@ -1550,6 +1571,37 @@ mod tests {
         assert_eq!(evicted.len(), 100);
         assert!(lru.is_empty());
         assert_eq!(lru.container_heap_bytes(), 0);
+    }
+
+    #[test]
+    fn shrink_compacts_sparse_lru_arenas_and_preserves_hot_working_set() {
+        let mgr = rizzdb_core::MemoryManager::new(64 << 20);
+        let cache = BlockCache::with_shards(32 << 20, 1, mgr.slot(rizzdb_core::MemoryClass::Cache));
+        let total = 40_000u64;
+        for i in 0..total {
+            cache.insert_custom(FileId(9), i, 1, Arc::new(i), 8);
+        }
+        let peak_mem = mgr.used(rizzdb_core::MemoryClass::Cache);
+        assert!(
+            peak_mem > 4 << 20,
+            "expected >4 MiB peak container+entry memory, got {peak_mem}"
+        );
+
+        let shrunk_cap = 64 * 1024u64;
+        cache.set_effective_capacity(shrunk_cap);
+        assert!(
+            mgr.used(rizzdb_core::MemoryClass::Cache) <= shrunk_cap,
+            "used={} > cap={}",
+            mgr.used(rizzdb_core::MemoryClass::Cache),
+            shrunk_cap
+        );
+        assert!(
+            cache.stats().blocks > 100,
+            "compaction must preserve hot working set instead of flushing to 0 (blocks={})",
+            cache.stats().blocks
+        );
+        // Most recently inserted entry must still hit in cache.
+        assert!(cache.get_custom::<u64>(FileId(9), total - 1, 1).is_some());
     }
 }
 

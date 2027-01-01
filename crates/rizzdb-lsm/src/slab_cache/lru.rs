@@ -65,15 +65,14 @@ impl<K, V> LruIndex<K, V> {
         if map_cap == 0 {
             0
         } else {
-            // `hashbrown` allocates power-of-two bucket arrays (minimum 4 buckets) at 7/8 load
-            // factor plus 1 control byte per bucket and a 16-byte SIMD control tail.
-            let buckets = (map_cap.saturating_mul(8) / 7)
-                .max(map_cap.saturating_add(1))
-                .max(4)
+            // `FxMap` (`OpenTable`) allocates power-of-two bucket arrays (minimum 8 buckets) at
+            // 7/10 load factor with `Vec<u8>` control bytes and `Vec<Option<(K, usize)>>` slots.
+            let buckets = map_cap
+                .saturating_mul(10)
+                .div_ceil(7)
+                .max(8)
                 .next_power_of_two();
-            buckets
-                .saturating_mul(std::mem::size_of::<(K, usize)>().saturating_add(1))
-                .saturating_add(16)
+            buckets.saturating_mul(std::mem::size_of::<Option<(K, usize)>>().saturating_add(1))
         }
     }
 
@@ -97,7 +96,7 @@ impl<K, V> LruIndex<K, V> {
     }
 
     /// Minimum backing-container heap bytes of a non-empty [`LruIndex`] (1 entry: 4-slot `nodes`
-    /// allocation + 4-bucket `hashbrown` table).
+    /// allocation + 8-bucket `FxMap` table).
     #[must_use]
     pub fn min_non_empty_container_bytes() -> u64 {
         let nodes_bytes = 4usize.saturating_mul(std::mem::size_of::<Option<LruNode<K, V>>>());
@@ -161,6 +160,63 @@ impl<K, V> LruIndex<K, V> {
             self.head = LRU_NONE;
             self.tail = LRU_NONE;
         }
+    }
+
+    /// Compacts sparse backing arenas (`nodes`, `free`, and `map`) with 4× hysteresis when live
+    /// entries drop far below capacity, preserving exact LRU (`head -> tail`) order without
+    /// cloning keys (`ADR-0113`, `ADR-0122`).
+    ///
+    /// Returns `true` if compaction or empty-arena release reclaimed backing memory.
+    pub fn compact_if_sparse(&mut self) -> bool
+    where
+        K: Eq + Hash,
+    {
+        let live = self.map.len();
+        if live == 0 {
+            let was_allocated = !self.nodes.is_empty()
+                || self.nodes.capacity() > 0
+                || self.free.capacity() > 0
+                || self.map.capacity() > 0;
+            self.shrink_if_empty();
+            return was_allocated;
+        }
+        let sparse = (self.nodes.capacity() >= 16
+            && live.saturating_mul(4) <= self.nodes.capacity())
+            || (self.map.capacity() >= 16 && live.saturating_mul(4) <= self.map.capacity())
+            || (self.free.capacity() >= 16 && live.saturating_mul(4) <= self.free.capacity());
+        if !sparse {
+            return false;
+        }
+        let mut new_nodes: Vec<Option<LruNode<K, V>>> = Vec::with_capacity(live.max(4));
+        let mut new_map: FxMap<K, usize> = FxMap::with_capacity(live);
+        let mut cur = self.head;
+        let mut prev = LRU_NONE;
+        while cur != LRU_NONE {
+            let mut node = self.nodes[cur].take().expect("valid lru node index");
+            let next = node.next;
+            let (map_key, _) = self
+                .map
+                .remove_entry(&node.key)
+                .expect("mapped lru node exists");
+            let new_idx = new_nodes.len();
+            node.prev = prev;
+            node.next = LRU_NONE;
+            if prev != LRU_NONE {
+                new_nodes[prev].as_mut().expect("valid compacted prev").next = new_idx;
+            }
+            new_nodes.push(Some(node));
+            new_map.insert(map_key, new_idx);
+            prev = new_idx;
+            cur = next;
+        }
+        debug_assert_eq!(new_nodes.len(), live);
+        debug_assert_eq!(new_map.len(), live);
+        self.head = 0;
+        self.tail = live - 1;
+        self.nodes = new_nodes;
+        self.free = Vec::new();
+        self.map = new_map;
+        true
     }
 
     #[inline]
@@ -432,5 +488,59 @@ impl<K, V> LruIndex<K, V> {
         }
         self.shrink_if_empty();
         evicted
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_non_empty_container_bytes_matches_eight_bucket_floor() {
+        let mut single = LruIndex::<u64, u64>::new();
+        single.insert(1, 10, 8);
+        assert_eq!(
+            LruIndex::<u64, u64>::min_non_empty_container_bytes(),
+            single.container_heap_bytes(),
+            "1-entry LruIndex must match 4-slot nodes + 8-bucket FxMap floor"
+        );
+    }
+
+    #[test]
+    fn compact_if_sparse_reclaims_dead_arenas_and_preserves_lru_order() {
+        let mut lru = LruIndex::<u64, u64>::new();
+        let total = 200_000u64;
+        for i in 0..total {
+            lru.insert(i, i * 10, 16);
+        }
+        let peak_containers = lru.container_heap_bytes();
+        assert!(peak_containers > 10 * 1024 * 1024);
+
+        // Evict all but the 128 hottest entries without emptying the index.
+        let keep = 128u64;
+        for _ in 0..(total - keep) {
+            assert!(lru.pop_lru().is_some());
+        }
+        assert_eq!(lru.len(), keep as usize);
+        // Before compaction, arenas retain peak capacity plus the grown free-list.
+        assert!(lru.container_heap_bytes() >= peak_containers);
+
+        // Compaction reclaims >99% of dead backing memory and is idempotent.
+        assert!(lru.compact_if_sparse());
+        let after = lru.container_heap_bytes();
+        assert!(
+            after < 64 * 1024,
+            "expected compacted containers < 64 KiB, got {after}"
+        );
+        assert!(!lru.compact_if_sparse(), "second call must be a no-op");
+
+        // Exact LRU order (oldest remaining = total - keep .. total) must be preserved.
+        for expected in (total - keep)..total {
+            let (val, charged) = lru.pop_lru().expect("remaining entry");
+            assert_eq!(val, expected * 10);
+            assert_eq!(charged, 16);
+        }
+        assert!(lru.is_empty());
+        assert_eq!(lru.container_heap_bytes(), 0);
     }
 }

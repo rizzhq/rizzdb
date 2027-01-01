@@ -341,6 +341,9 @@ pub trait SegmentFamily: Send + Sync + 'static {
         !changes.is_empty()
     }
 
+    /// Merges auxiliary metadata `more` into `dst` when coalescing sub-batches for the same index.
+    fn merge_change_meta(_dst: &mut Self::ChangeMeta, _more: Self::ChangeMeta) {}
+
     /// Builds a base `.seg` file at `at_ts` with bounded memory, tiered spill compaction, and
     /// chunk-boundary close checks (`docs/internals/indexes-and-segments.md`).
     #[allow(clippy::too_many_arguments)]
@@ -1356,6 +1359,8 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
                 if !need_old_ids.is_empty()
                     && let Some(reader) = reader.as_ref()
                 {
+                    need_old_ids.sort_unstable();
+                    need_old_ids.dedup();
                     let batch = reader
                         .multi_get(
                             read_ts,
@@ -1414,7 +1419,16 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             let (changes, meta) =
                 F::prepare_index_ops(&live.def, &live.spec, def, ops, proj_cols, old_by_row);
             if F::has_prepared_work(&changes, &meta) {
-                prepared.by_index.push((live.def.id, changes, meta));
+                if let Some((_, existing_changes, existing_meta)) = prepared
+                    .by_index
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == live.def.id)
+                {
+                    existing_changes.extend(changes);
+                    F::merge_change_meta(existing_meta, meta);
+                } else {
+                    prepared.by_index.push((live.def.id, changes, meta));
+                }
             }
         }
     }

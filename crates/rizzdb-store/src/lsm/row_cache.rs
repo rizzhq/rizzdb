@@ -98,8 +98,10 @@ struct Shard {
 
 impl Shard {
     #[inline]
-    fn bytes(&self) -> u64 {
-        self.lru.bytes()
+    fn memory_bytes(&self) -> u64 {
+        self.lru
+            .bytes()
+            .saturating_add(self.lru.container_heap_bytes())
     }
 
     fn get(&mut self, key: &[u8], read_ts: Timestamp) -> Option<(RowId, Row)> {
@@ -132,7 +134,7 @@ impl Shard {
 
     /// Inserts or updates `key`, taking `*row` only if stored and returning
     /// `(inserted_new, dropped_entries)` so callers drop both unconsumed and replaced/evicted
-    /// [`Row`] payloads **outside** the shard mutex (`ADR-0122`).
+    /// [`Row`] payloads **outside** the shard mutex (`ADR-0113`, `ADR-0122`).
     #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
@@ -145,7 +147,10 @@ impl Shard {
         capacity: u64,
         owner_entries: &Arc<AtomicUsize>,
     ) -> (bool, Vec<RowEntry>) {
-        if charge > capacity {
+        let min_entry_mem = charge.saturating_add(
+            rizzdb_lsm::LruIndex::<Box<[u8]>, RowEntry>::min_non_empty_container_bytes(),
+        );
+        if capacity == 0 || min_entry_mem > capacity {
             let removed = self.remove(key).into_iter().collect();
             return (false, removed);
         }
@@ -173,6 +178,25 @@ impl Shard {
             }
             false
         } else {
+            // Pre-evict LRU entries before inserting so `LruIndex` reuses freed `nodes`/`map`
+            // slots instead of doubling backing containers past `capacity`.
+            self.lru.compact_if_sparse();
+            while !self.lru.is_empty() {
+                let growth = self.lru.projected_insert_growth(false);
+                let projected = self
+                    .memory_bytes()
+                    .saturating_add(charge)
+                    .saturating_add(growth);
+                if projected <= capacity {
+                    break;
+                }
+                let Some((evicted, _)) = self.lru.pop_lru() else {
+                    break;
+                };
+                evicted.owner_entries.fetch_sub(1, Ordering::Relaxed);
+                to_drop.push(evicted);
+                self.lru.compact_if_sparse();
+            }
             let entry = RowEntry {
                 owner_entries: Arc::clone(owner_entries),
                 valid_from,
@@ -186,16 +210,13 @@ impl Shard {
             }
             true
         };
-        for (evicted, _) in self.lru.evict_to(capacity) {
-            evicted.owner_entries.fetch_sub(1, Ordering::Relaxed);
-            to_drop.push(evicted);
-        }
+        to_drop.extend(self.evict_to_memory(capacity));
         (inserted_new, to_drop)
     }
 
     /// Updates or removes `key` if cached, taking `*value` only on an actual in-place update and
     /// returning replaced/removed/evicted entries so all [`Row`] drops happen **outside** the
-    /// shard mutex (`ADR-0122`).
+    /// shard mutex (`ADR-0113`, `ADR-0122`).
     fn update_if_present(
         &mut self,
         key: &[u8],
@@ -210,7 +231,12 @@ impl Shard {
         match value.as_ref() {
             Some((_, row_ref)) => {
                 let charge = estimate_charge(key, row_ref);
-                if charge > capacity {
+                let min_entry_mem = charge.saturating_add(rizzdb_lsm::LruIndex::<
+                    Box<[u8]>,
+                    RowEntry,
+                >::min_non_empty_container_bytes(
+                ));
+                if capacity == 0 || min_entry_mem > capacity {
                     if let Some(removed) = self.remove(key) {
                         to_drop.push(removed);
                     }
@@ -232,10 +258,7 @@ impl Shard {
                         row: old_row,
                     });
                 }
-                for (evicted, _) in self.lru.evict_to(capacity) {
-                    evicted.owner_entries.fetch_sub(1, Ordering::Relaxed);
-                    to_drop.push(evicted);
-                }
+                to_drop.extend(self.evict_to_memory(capacity));
             }
             None => {
                 if let Some(removed) = self.remove(key) {
@@ -248,16 +271,44 @@ impl Shard {
 
     fn remove(&mut self, key: &[u8]) -> Option<RowEntry> {
         let (entry, _) = self.lru.remove(key)?;
+        self.lru.compact_if_sparse();
         entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
         Some(entry)
     }
 
-    fn evict_to(&mut self, capacity: u64) -> Vec<RowEntry> {
-        let evicted = self.lru.evict_to(capacity);
-        let mut out = Vec::with_capacity(evicted.len());
-        for (entry, _) in evicted {
+    /// Evicts least-recently-used entries until total shard memory (`payload + LruIndex
+    /// containers`) is at most `capacity` (or all entries when `capacity == 0`), compacting sparse
+    /// backing arenas before and periodically during eviction (`ADR-0113`, `ADR-0122`).
+    fn evict_to_memory(&mut self, capacity: u64) -> Vec<RowEntry> {
+        if capacity > 0 && self.memory_bytes() <= capacity {
+            return Vec::new();
+        }
+        if capacity > 0 {
+            self.lru.compact_if_sparse();
+            if self.memory_bytes() <= capacity {
+                return Vec::new();
+            }
+        }
+        let mut out = Vec::new();
+        let mut evicted_since_compact = 0usize;
+        while !self.lru.is_empty() && (capacity == 0 || self.memory_bytes() > capacity) {
+            let Some((entry, _)) = self.lru.pop_lru() else {
+                break;
+            };
             entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
             out.push(entry);
+            if capacity > 0 {
+                evicted_since_compact += 1;
+                if evicted_since_compact >= 64 || self.lru.len() <= 32 {
+                    evicted_since_compact = 0;
+                    if self.lru.compact_if_sparse() && self.memory_bytes() <= capacity {
+                        break;
+                    }
+                }
+            }
+        }
+        if capacity > 0 {
+            self.lru.compact_if_sparse();
         }
         out
     }
@@ -266,6 +317,7 @@ impl Shard {
     /// without touching other tables' cached entries, returning them to drop outside the lock.
     fn clear_table(&mut self, table_prefix: [u8; 4]) -> Vec<RowEntry> {
         let removed = self.lru.remove_where(|k| k.starts_with(&table_prefix));
+        self.lru.compact_if_sparse();
         let mut out = Vec::with_capacity(removed.len());
         for (entry, _) in removed {
             entry.owner_entries.fetch_sub(1, Ordering::Relaxed);
@@ -277,8 +329,9 @@ impl Shard {
 
 fn estimate_charge(key: &[u8], row: &Row) -> u64 {
     let row_bytes = rizzdb_log::codec::row_len(row) as u64;
-    // Key bytes (stored twice: map + node) + row payload + fixed struct/slot overhead.
-    (key.len() as u64) * 2 + row_bytes + 128
+    // Key heap bytes (stored twice: map + node) + row payload; backing `LruIndex` container
+    // allocations (`nodes`, `free`, `map`) are charged directly via `container_heap_bytes()`.
+    (key.len() as u64) * 2 + row_bytes
 }
 
 #[inline]
@@ -366,14 +419,15 @@ impl RowCache {
             for shard in &self.shards {
                 let evicted = {
                     let mut s = shard.lock();
-                    let before = s.bytes();
+                    let before = s.memory_bytes();
                     let cap = self.shard_capacity.load(Ordering::Acquire);
-                    let evicted = if s.bytes() > cap {
-                        s.evict_to(cap)
+                    let evicted = if (cap == 0 && !s.lru.is_empty()) || s.memory_bytes() > cap {
+                        s.evict_to_memory(cap)
                     } else {
+                        s.lru.compact_if_sparse();
                         Vec::new()
                     };
-                    self.adjust_used_bytes(before, s.bytes());
+                    self.adjust_used_bytes(before, s.memory_bytes());
                     evicted
                 };
                 drop(evicted);
@@ -554,13 +608,16 @@ impl TableRowCache {
         let mut row = Some(row);
         with_table_key(self.table_id, key, |tk| {
             let charge = estimate_charge(tk, row.as_ref().expect("incoming row"));
-            if charge > fast_cap {
+            let min_entry_mem = charge.saturating_add(
+                rizzdb_lsm::LruIndex::<Box<[u8]>, RowEntry>::min_non_empty_container_bytes(),
+            );
+            if min_entry_mem > fast_cap {
                 return;
             }
             let dropped = {
                 let mut s = self.shared.shard(tk);
                 let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
-                if shard_cap == 0 || charge > shard_cap {
+                if shard_cap == 0 || min_entry_mem > shard_cap {
                     return;
                 }
                 self.entries.fetch_add(1, Ordering::Relaxed);
@@ -569,7 +626,7 @@ impl TableRowCache {
                     self.entries.fetch_sub(1, Ordering::Relaxed);
                     return;
                 }
-                let before = s.bytes();
+                let before = s.memory_bytes();
                 let (inserted_new, dropped) = s.put(
                     tk,
                     valid_from,
@@ -583,7 +640,7 @@ impl TableRowCache {
                 if !inserted_new {
                     self.entries.fetch_sub(1, Ordering::Relaxed);
                 }
-                self.shared.adjust_used_bytes(before, s.bytes());
+                self.shared.adjust_used_bytes(before, s.memory_bytes());
                 dropped
             };
             drop(dropped);
@@ -608,9 +665,9 @@ impl TableRowCache {
             let dropped = {
                 let mut s = self.shared.shard(tk);
                 let shard_cap = self.shared.shard_capacity.load(Ordering::Acquire);
-                let before = s.bytes();
+                let before = s.memory_bytes();
                 let dropped = s.update_if_present(tk, commit_ts, &mut value, shard_cap);
-                self.shared.adjust_used_bytes(before, s.bytes());
+                self.shared.adjust_used_bytes(before, s.memory_bytes());
                 dropped
             };
             drop(dropped);
@@ -634,9 +691,9 @@ impl TableRowCache {
         for shard in &self.shared.shards {
             let removed = {
                 let mut s = shard.lock();
-                let before = s.bytes();
+                let before = s.memory_bytes();
                 let removed = s.clear_table(prefix);
-                self.shared.adjust_used_bytes(before, s.bytes());
+                self.shared.adjust_used_bytes(before, s.memory_bytes());
                 removed
             };
             drop(removed);
@@ -907,6 +964,60 @@ mod tests {
         assert!(cache.is_empty());
         assert_eq!(cache.entries.load(Ordering::SeqCst), 0);
         assert_eq!(shared.used_bytes(), 0);
+    }
+
+    #[test]
+    fn row_cache_accounts_containers_and_compacts_on_shrink() {
+        let mgr = rizzdb_core::MemoryManager::new(64 << 20);
+        let cap = 32 << 20u64;
+        let shared = Arc::new(RowCache::new(
+            cap,
+            mgr.slot(rizzdb_core::MemoryClass::Cache),
+        ));
+        let table = RowCache::for_table(&shared, 42);
+        let wgen = AtomicU64::new(0);
+        let total = 30_000u64;
+        for i in 0..total {
+            let k = i.to_be_bytes();
+            let row = Row::new(vec![Value::Int64(i as i64)]);
+            table.insert_if_clean(
+                &k,
+                Timestamp::new(1),
+                Timestamp::new(1),
+                RowId::new(i + 1),
+                row,
+                &wgen,
+                0,
+            );
+        }
+        // `used_bytes()` must equal the exact sum of payload + container_heap_bytes across shards.
+        let shard_sum: u64 = shared.shards.iter().map(|s| s.lock().memory_bytes()).sum();
+        assert_eq!(shared.used_bytes(), shard_sum);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), shard_sum);
+        let payload_sum: u64 = shared.shards.iter().map(|s| s.lock().lru.bytes()).sum();
+        assert!(
+            shard_sum > payload_sum,
+            "RowCache must include LruIndex container_heap_bytes (total={shard_sum}, payload={payload_sum})"
+        );
+
+        // Shrinking from 32 MiB down to 64 KiB must reclaim sparse arenas and retain hot rows.
+        let shrunk = 64 * 1024u64;
+        shared.set_effective_capacity(shrunk);
+        let after_sum: u64 = shared.shards.iter().map(|s| s.lock().memory_bytes()).sum();
+        assert_eq!(shared.used_bytes(), after_sum);
+        assert_eq!(mgr.used(rizzdb_core::MemoryClass::Cache), after_sum);
+        assert!(after_sum <= shrunk, "after={after_sum} > shrunk={shrunk}");
+        assert!(
+            table.len() > 50,
+            "compaction must preserve hot rows instead of flushing to 0 (len={})",
+            table.len()
+        );
+        // Most recent key must still hit.
+        assert!(
+            table
+                .get(&(total - 1).to_be_bytes(), Timestamp::new(1))
+                .is_some()
+        );
     }
 }
 

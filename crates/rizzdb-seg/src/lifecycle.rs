@@ -437,10 +437,6 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             base,
             deltas: staged_deltas.clone(),
         };
-        let edit = ManifestEdit::new(vec![EditOp::IndexSegments {
-            index: live.def.id,
-            edit: IndexSegmentsEdit::Set(entry),
-        }]);
         let mut c = lock_manifest(manifest);
         if live.state.lock().dropped {
             if let Some(b) = base {
@@ -451,6 +447,18 @@ impl<F: SegmentFamily> SegmentedIndexStore<F> {
             }
             return Ok(false);
         }
+        let mut ops = vec![EditOp::IndexSegments {
+            index: live.def.id,
+            edit: IndexSegmentsEdit::Set(entry),
+        }];
+        let derived_key = rizzdb_log::manifest::RepKey::Index(live.def.id);
+        if c.current().derived.contains_key(&derived_key) {
+            ops.push(EditOp::Derived {
+                key: derived_key,
+                state: None,
+            });
+        }
+        let edit = ManifestEdit::new(ops);
         let outcome = c.install_edit(&edit)?;
         self.retire_unreferenced(&c.retire_queue(), outcome.unreferenced);
         c.cleanup();
