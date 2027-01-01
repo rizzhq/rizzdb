@@ -697,6 +697,7 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
     let e = Engine::create(vfs, EngineConfig::default()).unwrap();
     let mut tx = e.begin();
     let seq = SequenceDef {
+        id: rizzdb_core::SequenceId::ZERO,
         name: rizzdb_core::ObjectName::in_public("my_seq"),
         data_type: DataType::Int64,
         increment: 1,

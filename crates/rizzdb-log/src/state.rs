@@ -304,7 +304,7 @@ impl DurableState {
                         CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
                             self.sequences.insert(def.name.clone(), def.clone());
                         }
-                        CatalogChange::DropSequence { name } => {
+                        CatalogChange::DropSequence { name, .. } => {
                             self.sequences.remove(name);
                         }
                         CatalogChange::RenameIndex { index, name } => {

@@ -540,3 +540,83 @@ fn eval_scalar_func<E, V: ScalarExprView<E>>(
     }
     eval_scalar(name, &vals, rc)
 }
+
+/// Evaluates a SQL row-value comparison `(l1, ..., lk) op (r1, ..., rk)` using PostgreSQL
+/// lexicographic three-valued logic.
+///
+/// # Errors
+///
+/// Propagates element evaluation errors, type mismatches, or JSON ordering rejections.
+#[inline(never)]
+pub fn eval_row_compare_tree<E, V: ScalarExprView<E>>(
+    ctx: &V,
+    op: CmpOp,
+    lhs: &[E],
+    rhs: &[E],
+    budget: DepthBudget,
+) -> Result<Value> {
+    let tz = ctx.resources().time_zone();
+    for (l, r) in lhs.iter().zip(rhs.iter()) {
+        let lv = eval_scalar_tree(ctx, l, budget)?;
+        let rv = eval_scalar_tree(ctx, r, budget)?;
+        if matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)) {
+            return Err(invalid("Json supports only = and <>"));
+        }
+        match lv.sql_cmp_mixed_in_tz(&rv, tz)? {
+            None => return Ok(Value::Null),
+            Some(Ordering::Equal) => continue,
+            Some(ord) => return Ok(Value::Bool(op.holds(ord))),
+        }
+    }
+    Ok(Value::Bool(op.holds(Ordering::Equal)))
+}
+
+/// Evaluates a SQL row-value `IN` / `NOT IN` list `(l1, ..., lk) [NOT] IN ((r11, ...), ...)` using
+/// PostgreSQL three-valued logic.
+///
+/// # Errors
+///
+/// Propagates element evaluation errors, type mismatches, or cancellation.
+#[inline(never)]
+pub fn eval_row_in_list_tree<E, V: ScalarExprView<E>>(
+    ctx: &V,
+    lhs: &[E],
+    rows: &[Vec<E>],
+    negated: bool,
+    budget: DepthBudget,
+) -> Result<Value> {
+    let rc = ctx.resources();
+    let mut lhs_vals = Vec::with_capacity(lhs.len());
+    for ex in lhs {
+        lhs_vals.push(eval_scalar_tree(ctx, ex, budget)?);
+    }
+    let tz = rc.time_zone();
+    let mut list_saw_null = false;
+    for rhs_row in rows {
+        rc.check_cancel()?;
+        let mut row_saw_null = false;
+        let mut unequal = false;
+        for (lv, r_expr) in lhs_vals.iter().zip(rhs_row.iter()) {
+            let rv = eval_scalar_tree(ctx, r_expr, budget)?;
+            match lv.sql_cmp_mixed_in_tz(&rv, tz)? {
+                Some(Ordering::Equal) => {}
+                Some(_) => {
+                    unequal = true;
+                    break;
+                }
+                None => row_saw_null = true,
+            }
+        }
+        if !unequal {
+            if !row_saw_null {
+                return Ok(Value::Bool(!negated));
+            }
+            list_saw_null = true;
+        }
+    }
+    if list_saw_null {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Bool(negated))
+    }
+}

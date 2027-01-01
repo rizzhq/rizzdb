@@ -225,13 +225,14 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
   uncommitted tables, and O(1) undo marks for `ROLLBACK`/`SAVEPOINT`. `Txn::lock_row` and
   `record_key_ref` short-circuit on staged tables so uncommitted objects never touch global
   `RowLockTable` or `ConflictTable` (enforced via `CommittedTableId`). At `commit_with_ddl` entry,
-  `Txn::remap_staged_ids_to_committed` remaps every staged `TableId`/`IndexId` across `StagedCatalog`
-  (including `ViewDef::deps`, `SequenceDef::owned_by_id`, `CommentTarget`, and
-  `validated_fk_parents`), `WriteOverlay`, `TxnIndexes`, `key_refs*`, and `StagedBlobs` to dense
-  `base_count + offset`, asserted staged-ID-free (`!cat_rec.change.has_staged_ids()`) before WAL
-  append. All synchronous autocommit DDL (`run_autocommit_ddl`, retrying on catalog
-  `WriteConflict`/`SnapshotTooOld`) and transactional `TRUNCATE` execute through this single engine;
-  only async online ordered-index creation stays separate.
+  `Txn::remap_staged_ids_to_committed` remaps every staged `TableId`/`IndexId`/`SequenceId` across
+  `StagedCatalog` (including `ViewDef::deps`, `SequenceDef::owned_by_id`, `CommentTarget`,
+  `TableConstraints::{checks, default_exprs}`, and `validated_fk_parents`), `WriteOverlay`,
+  `TxnIndexes`, `key_refs*`, and `StagedBlobs` to dense `base_count + offset`, asserted
+  staged-ID-free (`!cat_rec.change.has_staged_ids()`) before WAL append. All synchronous autocommit
+  DDL (`run_autocommit_ddl`, retrying on catalog `WriteConflict`/`SnapshotTooOld`) and transactional
+  `TRUNCATE` execute through this single engine; only async online ordered-index creation stays
+  separate.
 - **Commit atomicity & shared definitions:** Staged DDL checks `latest_catalog_version ==
   base_version` inside a drained `CommitSection` (else `40001`). Pure DDL writes one
   `Record::Catalog` (`CatalogChange::Batch` v7); mixed DDL+DML writes one `KIND_CATALOG_AND_COMMIT`
@@ -239,10 +240,13 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
   `CatalogEntry::def` stores `Arc<TableDef>`, shared zero-copy across catalog, txns, plans, and
   scans ([ADR-0062](../adr/0062-unified-sql-binder-slotid-ir-and-typecoercion.md),
   [ADR-0079](../adr/0079-one-logical-plan-algebra-staged-optimizer-and.md)). `DEFAULT`/`CHECK`
-  (`23514`) expressions persist as SQL text in `TableDef::constraints`;
-  `rizzdb_exec::check_row_foreign_keys` and `CompiledTableConstraints` / `InsertFkValidator` unify
-  `INSERT`, `UPDATE`, and `COPY FROM STDIN` enforcement.
-- **Additive catalog WAL versions (`CATALOG_KIND_VERSION_1..15`, [`crates/rizzdb-log/src/codec/mod.rs`](../../crates/rizzdb-log/src/codec/mod.rs)):**
+  (`23514`) expressions persist as OID- and `ColumnId`-bound `CatalogExpr` IR in
+  `TableDef::constraints` (constant-folding enum literals to `EnumVal`, binding sequences to
+  `SequenceId`, and deparsing on demand via `CatalogDeparseCtx` for `pg_catalog`/
+  `information_schema`); `rizzdb_funcs::catalog_eval`, `rizzdb_exec::check_row_foreign_keys`, and
+  `CompiledTableConstraints` / `InsertFkValidator` unify `INSERT`, `UPDATE`, `COPY FROM STDIN`, and
+  FK `SET DEFAULT` enforcement without per-statement SQL re-parsing.
+- **Additive catalog WAL versions (`CATALOG_KIND_VERSION_1..16`, [`crates/rizzdb-log/src/codec/mod.rs`](../../crates/rizzdb-log/src/codec/mod.rs)):**
   Records encode at the lowest version supporting their fields (fail-closed on downgrade):
   - **v1–v5:** Core tables/indexes (`v2` storage kind); `default_exprs`/`checks` (`v3`);
     `foreign_keys` (`Restrict` `23001`, `NoAction` `23503`, `Cascade`, `SetNull`, `v4`); keyless
@@ -264,6 +268,12 @@ via **chunked transactions** ([ADR-0081](../adr/0081-large-transactions-are-wal-
     normalized to `None`; remapped on `TRUNCATE`/table rewrites), and structured
     `ObjectName { schema, name }` encoding for tables, views, sequences, enums, view deps, and
     comments with exact-case catalog keys and bare schema-scoped `IndexDef::name`.
+  - **v16 (`FORMAT_VERSION = 10`):** First-class `SequenceId(u32)` (`SequenceDef::id`,
+    `ViewDep::Sequence { id }`, `DropSequence { id, name }`), and unified binary `CatalogExpr` IR
+    (tags `0..=16`, adding `RowCompare`, `RowInList`, `SequenceRef`) for `TableConstraints::checks`,
+    `TableConstraints::default_exprs`, and `SchemaChange::SetColumnDefault` with exact `EnumTypeId`,
+    `SequenceId`, and `ColumnId` dependency tracking on `DROP TYPE`/`DROP SEQUENCE`/`DROP COLUMN`
+    and `ALTER TYPE`/`ALTER TABLE` renames and rewrites.
 
 ## 9. Savepoints, Transactional `GucStack`, Sessions, and Engine Close
 

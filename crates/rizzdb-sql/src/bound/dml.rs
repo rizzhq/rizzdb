@@ -61,8 +61,6 @@ pub struct BoundUpdate {
     pub assignments: Vec<(rizzdb_core::ColumnId, BoundAssign)>,
     /// Multi-column sub-SELECT assignments (`SET (c1, c2) = (SELECT ...)`).
     pub multi_assignments: Vec<BoundMultiAssign>,
-    /// The table's `CHECK` constraints (name, expression over the new row).
-    pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
     /// The `RETURNING` list over each new row (and `FROM` columns when joined).
     pub returning: Option<crate::row_bind::BoundReturning>,
     /// The type of each parameter `$1..=$n`.
@@ -84,10 +82,6 @@ pub struct BoundInsert {
     pub overridden_slots: Vec<rizzdb_core::ColumnId>,
     /// The rows to insert.
     pub source: BoundInsertSource,
-    /// The default expression of each column that has one (SQL text, bound constant).
-    pub defaults: Vec<(rizzdb_core::ColumnId, String, crate::row_bind::BoundRowExpr)>,
-    /// The table's `CHECK` constraints (name, expression over the new row).
-    pub checks: Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
     /// `ON CONFLICT`: what a row that conflicts with an existing one does instead.
     pub on_conflict: Option<BoundOnConflict>,
     /// The `RETURNING` list over each new row.
@@ -135,9 +129,9 @@ pub enum BoundInsertSource {
 /// The new value of an assigned column.
 #[derive(Clone, Debug)]
 pub enum BoundAssign {
-    /// `DEFAULT`: the column's default expression (its SQL text and the bound constant), or
-    /// its storage default when it has none.
-    Default(Option<(String, crate::row_bind::BoundRowExpr)>),
+    /// `DEFAULT`: evaluates the column's compiled `TableDef.constraints.default_exprs` expression,
+    /// or falls back to its storage default when none is declared.
+    Default,
     /// A value fixed at binding: a decimal or text literal parsed for the column's type.
     Literal(Value),
     /// An expression over the old row (a constant in `VALUES`).
@@ -432,7 +426,6 @@ pub(super) fn bind_delete(
 type UpdateClauses = (
     Vec<(rizzdb_core::ColumnId, BoundAssign)>,
     Vec<BoundMultiAssign>,
-    Vec<(Option<String>, crate::row_bind::BoundRowExpr)>,
     Option<crate::row_bind::BoundReturning>,
 );
 
@@ -489,8 +482,7 @@ pub(super) fn bind_update(
         }
         bound = bind_all(&mut params)?;
     }
-    let (mut target, target_slot_base, (assignments, mut multi_assignments, checks, returning)) =
-        bound;
+    let (mut target, target_slot_base, (assignments, mut multi_assignments, returning)) = bound;
     finalize_select(&mut target);
     check_final_types(&target)?;
     for ma in &mut multi_assignments {
@@ -507,7 +499,6 @@ pub(super) fn bind_update(
         target_slot_base,
         assignments,
         multi_assignments,
-        checks,
         returning,
         params,
     })))
@@ -606,12 +597,7 @@ fn update_clauses_single(
      -> Result<BoundAssign> {
         let ty = def.columns[id.index()].data_type;
         Ok(match expr {
-            SqlUpdateExpr::Default => {
-                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
-                    None => None,
-                })
-            }
+            SqlUpdateExpr::Default => BoundAssign::Default,
             SqlUpdateExpr::DecimalLiteral(text) => {
                 let v = match ty.parse_decimal_literal(text)? {
                     Some(v) => v,
@@ -682,7 +668,6 @@ fn update_clauses_single(
             }
         }
     }
-    let checks = crate::row_bind::bind_checks_with_catalog(catalog, def)?;
     let returning = returning
         .map(|items| {
             let mut ret =
@@ -691,7 +676,7 @@ fn update_clauses_single(
             Ok::<_, Error>(ret)
         })
         .transpose()?;
-    Ok((out, multi_out, checks, returning))
+    Ok((out, multi_out, returning))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -723,12 +708,7 @@ fn update_clauses_joined(
      -> Result<BoundAssign> {
         let ty = def.columns[id.index()].data_type;
         Ok(match expr {
-            SqlUpdateExpr::Default => {
-                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
-                    None => None,
-                })
-            }
+            SqlUpdateExpr::Default => BoundAssign::Default,
             SqlUpdateExpr::DecimalLiteral(text) => {
                 let v = match ty.parse_decimal_literal(text)? {
                     Some(v) => v,
@@ -798,7 +778,6 @@ fn update_clauses_joined(
             }
         }
     }
-    let checks = crate::row_bind::bind_checks_with_catalog(catalog, def)?;
     let returning = returning
         .map(|items| {
             let mut ret = crate::row_bind::bind_joined_returning(
@@ -818,7 +797,7 @@ fn update_clauses_joined(
             Ok::<_, Error>(ret)
         })
         .transpose()?;
-    Ok((out, multi_out, checks, returning))
+    Ok((out, multi_out, returning))
 }
 
 const fn is_tz_sensitive_target(ty: DataType) -> bool {
@@ -916,19 +895,6 @@ fn hint_param(e: &crate::parser::SqlExpr, ty: DataType, params: &mut [Option<Dat
     }
 }
 
-/// The column default `sql`, bound as a constant.
-fn bind_default(catalog: &impl CatalogLookup, sql: &str) -> Result<crate::row_bind::BoundRowExpr> {
-    crate::row_bind::RowBinder::new(crate::row_bind::RowScope::Constant)?.bind_sql_with_catalog(
-        catalog,
-        sql,
-        crate::row_bind::RowClause {
-            place: "in DEFAULT expression",
-            params: false,
-            subqueries: false,
-        },
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn bind_insert(
     parsed: &Parsed,
@@ -998,7 +964,7 @@ pub(super) fn bind_insert(
                     for (v, id) in row.iter().zip(&slots) {
                         let ty = def.columns[id.index()].data_type;
                         vals.push(match v {
-                            InsertValue::Default => BoundAssign::Default(None),
+                            InsertValue::Default => BoundAssign::Default,
                             InsertValue::DecimalText(text) => {
                                 let v = match ty.parse_decimal_literal(text)? {
                                     Some(v) => v,
@@ -1096,22 +1062,13 @@ pub(super) fn bind_insert(
     if let BoundInsertSource::Select(sel) = &mut source {
         coerce_bound_query_to_target_columns(sel, &slots, &def, catalog)?;
     }
-    let defaults = def
-        .constraints
-        .default_exprs
-        .iter()
-        .filter(|(id, _)| !def.is_dropped(**id))
-        .map(|(id, sql)| Ok((*id, sql.clone(), bind_default(catalog, sql)?)))
-        .collect::<Result<_>>()?;
     Ok(BoundStatement::Insert(Box::new(BoundInsert {
         table: table_id,
-        checks: crate::row_bind::bind_checks_with_catalog(catalog, &def)?,
         def,
         slots,
         overriding,
         overridden_slots: Vec::new(),
         source,
-        defaults,
         on_conflict,
         returning,
         params: params
@@ -1204,12 +1161,7 @@ fn bind_on_conflict(
         }
         let ty = def.columns[id.index()].data_type;
         let assign = match expr {
-            SqlUpdateExpr::Default => {
-                BoundAssign::Default(match def.constraints.default_exprs.get(&id) {
-                    Some(sql) => Some((sql.clone(), bind_default(catalog, sql)?)),
-                    None => None,
-                })
-            }
+            SqlUpdateExpr::Default => BoundAssign::Default,
             SqlUpdateExpr::DecimalLiteral(text) => {
                 let v = match ty.parse_decimal_literal(text)? {
                     Some(v) => v,

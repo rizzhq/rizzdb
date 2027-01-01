@@ -1224,7 +1224,7 @@ mod tests {
             (
                 body(10, &[vec![crate::codec::FORMAT_VERSION + 1, 9]]),
                 1,
-                "record 0: unknown format version 10",
+                "record 0: unknown format version 11",
             ),
         ];
         for (i, (b, count, rule)) in cases.into_iter().enumerate() {

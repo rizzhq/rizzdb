@@ -345,7 +345,7 @@ impl DurableMeta {
             CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
                 self.sequences.insert(def.name.clone(), def.clone());
             }
-            CatalogChange::DropSequence { name } => {
+            CatalogChange::DropSequence { name, .. } => {
                 self.sequences.remove(name);
             }
             CatalogChange::RenameIndex { index, name } => {
@@ -838,7 +838,7 @@ pub(crate) fn validate_lifecycle(
             }
             def.validate().map_err(|e| E::Detail(e.to_string()))
         }
-        CatalogChange::DropSequence { name } => {
+        CatalogChange::DropSequence { name, .. } => {
             if name.is_empty() {
                 return Err(E::Static("sequence name must be non-empty"));
             }

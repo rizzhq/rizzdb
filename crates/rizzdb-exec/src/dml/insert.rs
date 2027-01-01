@@ -112,7 +112,7 @@ impl Insert {
             let mut upd_vals = old.clone();
             for (id, assign) in u.changed.iter().zip(&u.assigns) {
                 let v = match assign {
-                    Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
+                    Assign::Default => default_value(def, *id, &env)?,
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_with(&old, row.values(), &env, writer)?,
                     Assign::JoinedExpr { .. } => unreachable!("ON CONFLICT never binds JoinedExpr"),
@@ -265,9 +265,7 @@ impl Insert {
                         for (id, assign) in self.slots.iter().zip(row) {
                             let dt = def.columns[id.index()].data_type;
                             values[id.index()] = match assign {
-                                Assign::Default(_) => {
-                                    default_value(def, *id, self.defaults.get(id), &env)?
-                                }
+                                Assign::Default => default_value(def, *id, &env)?,
                                 Assign::Literal(v) => v.clone().coerce_for_assignment_with_enums(
                                     dt,
                                     env.rc.time_zone(),
@@ -304,9 +302,7 @@ impl Insert {
                         for (id, assign) in self.slots.iter().zip(row) {
                             let dt = def.columns[id.index()].data_type;
                             values[id.index()] = match assign {
-                                Assign::Default(_) => {
-                                    default_value(def, *id, self.defaults.get(id), &env)?
-                                }
+                                Assign::Default => default_value(def, *id, &env)?,
                                 Assign::Literal(v) => v.clone().coerce_for_assignment_with_enums(
                                     dt,
                                     env.rc.time_zone(),
@@ -465,7 +461,7 @@ impl Insert {
                 if def.is_dropped(id) || specified.contains(&id) {
                     Ok(Value::Null)
                 } else {
-                    default_value(def, id, self.defaults.get(&id), env)
+                    default_value(def, id, env)
                 }
             })
             .collect()
@@ -477,7 +473,7 @@ impl Insert {
         def.apply_type_bounds(&mut values)?;
         let row = Row::new(values);
         def.check_row(&row)?;
-        check_row(def, &self.checks, row.values(), env)?;
+        check_row(def, row.values(), env)?;
         Ok(row)
     }
 }

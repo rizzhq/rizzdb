@@ -521,7 +521,7 @@ pub(super) fn enforce_identity_rules(
                             if any_identity_cols.iter().any(|(cid, _)| *cid == slot) {
                                 for row in rows.iter_mut() {
                                     if let Some(cell) = row.get_mut(pos) {
-                                        *cell = rizzdb_sql::BoundAssign::Default(None);
+                                        *cell = rizzdb_sql::BoundAssign::Default;
                                     }
                                 }
                             }
@@ -544,9 +544,8 @@ pub(super) fn enforce_identity_rules(
                     if let Some((_, col_name)) = always_cols.iter().find(|(cid, _)| *cid == slot) {
                         let violates = match &ins.source {
                             rizzdb_sql::BoundInsertSource::Values(rows) => rows.iter().any(|r| {
-                                r.get(pos).is_some_and(|a| {
-                                    !matches!(a, rizzdb_sql::BoundAssign::Default(_))
-                                })
+                                r.get(pos)
+                                    .is_some_and(|a| !matches!(a, rizzdb_sql::BoundAssign::Default))
                             }),
                             rizzdb_sql::BoundInsertSource::Select(_) => true,
                         };
@@ -570,7 +569,7 @@ pub(super) fn enforce_identity_rules(
                 for (target_cid, assign) in assigns {
                     if let Some((_, col_name)) =
                         always_cols.iter().find(|(cid, _)| cid == target_cid)
-                        && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
+                        && !matches!(assign, rizzdb_sql::BoundAssign::Default)
                     {
                         return Err(Error::InvalidQuery {
                             kind: rizzdb_core::QueryErrorKind::GeneratedAlways,
@@ -593,8 +592,7 @@ pub(super) fn enforce_identity_rules(
                         .find(|(cid, c)| seq.is_owned_by(upd.def.id, *cid, &upd.def.name, &c.name))
                 {
                     for (target_cid, assign) in &upd.assignments {
-                        if *target_cid == cid
-                            && !matches!(assign, rizzdb_sql::BoundAssign::Default(_))
+                        if *target_cid == cid && !matches!(assign, rizzdb_sql::BoundAssign::Default)
                         {
                             return Err(Error::InvalidQuery {
                                 kind: rizzdb_core::QueryErrorKind::GeneratedAlways,

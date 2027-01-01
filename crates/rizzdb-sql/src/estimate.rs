@@ -511,7 +511,7 @@ pub(crate) fn estimate_stmt_bytes(stmt: &Statement) -> usize {
                         c.name
                             .as_deref()
                             .map_or(0, estimate_str_bytes)
-                            .saturating_add(estimate_str_bytes(&c.expr))
+                            .saturating_add(estimate_str_bytes(&c.expr_sql))
                             .saturating_add(64)
                     })
                     .fold(0usize, usize::saturating_add),

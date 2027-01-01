@@ -2010,23 +2010,39 @@ fn verification_round3_p0_regressions() {
 
     let engine = Engine::create(Arc::new(SimVfs::new(4276)), EngineConfig::default()).unwrap();
 
-    // 1. Schema evolution: CHECK rename expansion & ADD COLUMN default respect 16 KiB / 64 KiB caps.
-    let conds = vec!["x > 0"; 250].join(" AND ");
-    execute_sql(
-        &engine,
-        &format!("CREATE TABLE evo_cap (id BIGINT PRIMARY KEY, x BIGINT CHECK ({conds}))"),
-    )
-    .unwrap();
-    let long_name = "c".repeat(100);
+    // 1. Schema evolution: oversized CHECK hits CatalogExpr node cap; valid ColumnId-bound CHECK
+    // survives RENAME COLUMN to a 100-byte name without text expansion; huge DEFAULT hits 16 KiB.
+    let oversized_conds = vec!["x > 0"; 250].join(" AND ");
     assert!(
         matches!(
             execute_sql(
                 &engine,
-                &format!("ALTER TABLE evo_cap RENAME COLUMN x TO {long_name}")
+                &format!(
+                    "CREATE TABLE evo_cap_over (id BIGINT PRIMARY KEY, x BIGINT CHECK ({oversized_conds}))"
+                )
             ),
             Err(rizzdb_core::Error::InvalidSchema { .. })
         ),
-        "RENAME COLUMN expanding CHECK past 16 KiB must fail with InvalidSchema"
+        "CHECK exceeding MAX_CATALOG_EXPR_NODES must fail with InvalidSchema"
+    );
+    let valid_conds = vec!["x > 0"; 20].join(" AND ");
+    execute_sql(
+        &engine,
+        &format!("CREATE TABLE evo_cap (id BIGINT PRIMARY KEY, x BIGINT CHECK ({valid_conds}))"),
+    )
+    .unwrap();
+    let long_name = "c".repeat(100);
+    execute_sql(
+        &engine,
+        &format!("ALTER TABLE evo_cap RENAME COLUMN x TO {long_name}"),
+    )
+    .expect("ColumnId-bound CHECK must survive RENAME COLUMN without SQL text expansion");
+    assert!(
+        matches!(
+            execute_sql(&engine, "INSERT INTO evo_cap VALUES (1, -1)"),
+            Err(rizzdb_core::Error::CheckViolation { .. })
+        ),
+        "renamed column CHECK must still be enforced"
     );
     let huge_def = "z".repeat(20 * 1024);
     assert!(

@@ -469,8 +469,13 @@ impl<R: Reader> CatalogReader<'_, R> {
                         ]);
                     }
                     // CHECK constraints (`contype = 'c'`).
+                    let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
+                    let seq_lookup = |id: rizzdb_core::SequenceId| self.inner.sequence_by_id(id);
+                    let deparse_ctx =
+                        rizzdb_core::CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
                     for (k, chk) in def.constraints.checks.iter().enumerate() {
                         let cname = def.effective_check_name(k);
+                        let rendered = chk.expr.format_sql_with_ctx(Some(def), deparse_ctx);
                         rows.push(vec![
                             Value::Int64(check_con_oid(def.id, k)),
                             Value::text(&cname),
@@ -494,7 +499,7 @@ impl<R: Reader> CatalogReader<'_, R> {
                             Value::Bool(false),
                             Value::Null,
                             Value::Null,
-                            Value::text(&chk.expr),
+                            Value::text(&rendered),
                         ]);
                     }
                     // FOREIGN KEY constraints (`contype = 'f'`).
@@ -562,6 +567,9 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::PgAttrdef => {
+                let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
+                let seq_lookup = |id: rizzdb_core::SequenceId| self.inner.sequence_by_id(id);
+                let deparse_ctx = rizzdb_core::CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
@@ -575,8 +583,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                             continue;
                         }
                         let attnum = (pos as i64) + 1;
-                        let expr_sql = if let Some(sql) = def.constraints.default_exprs.get(&cid) {
-                            Some(sql.clone())
+                        let expr_sql = if let Some(expr) = def.constraints.default_exprs.get(&cid) {
+                            Some(expr.format_sql_with_ctx(None, deparse_ctx))
                         } else {
                             def.insert_default_fallback(cid)
                                 .try_format_text_with_enums(stmt.get().time_zone(), &|id| {
@@ -754,6 +762,9 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::InfoColumns => {
+                let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
+                let seq_lookup = |id: rizzdb_core::SequenceId| self.inner.sequence_by_id(id);
+                let deparse_ctx = rizzdb_core::CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
@@ -765,8 +776,8 @@ impl<R: Reader> CatalogReader<'_, R> {
                         });
                         let col_default = if is_identity {
                             Value::Null
-                        } else if let Some(sql) = def.constraints.default_exprs.get(&cid) {
-                            Value::text(sql)
+                        } else if let Some(expr) = def.constraints.default_exprs.get(&cid) {
+                            Value::text(&expr.format_sql_with_ctx(None, deparse_ctx))
                         } else {
                             def.insert_default_fallback(cid)
                                 .try_format_text_with_enums(stmt.get().time_zone(), &|id| {
@@ -1056,6 +1067,9 @@ impl<R: Reader> CatalogReader<'_, R> {
                 rows
             }
             CatalogView::InfoCheckConstraints => {
+                let enum_lookup = |id: rizzdb_core::EnumTypeId| self.inner.enum_def(id);
+                let seq_lookup = |id: rizzdb_core::SequenceId| self.inner.sequence_by_id(id);
+                let deparse_ctx = rizzdb_core::CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
                 let mut rows = Vec::new();
                 for def in &tables {
                     stmt.check_cancel()?;
@@ -1065,11 +1079,12 @@ impl<R: Reader> CatalogReader<'_, R> {
                             .name
                             .clone()
                             .unwrap_or_else(|| format!("{bare}_check_{}", k + 1));
+                        let rendered = chk.expr.format_sql_with_ctx(Some(def), deparse_ctx);
                         rows.push(vec![
                             Value::text("rizzdb"),
                             Value::text(sch),
                             Value::text(&cname),
-                            Value::text(&chk.expr),
+                            Value::text(&rendered),
                         ]);
                     }
                 }

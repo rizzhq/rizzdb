@@ -28,9 +28,7 @@ mod row_expr;
 use rizzdb_core::FxMap;
 use std::collections::BTreeMap;
 
-use rizzdb_core::{
-    CheckConstraint, ColumnId, DataType, Error, Result, TableDef, TableDefInput, Value,
-};
+use rizzdb_core::{ColumnId, DataType, Error, Result, TableDefInput, Value};
 pub(crate) use rizzdb_sql::describe;
 use rizzdb_txn::{Engine, Txn};
 

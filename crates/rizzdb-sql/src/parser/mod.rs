@@ -22,17 +22,15 @@ pub use prepare::{
 pub use row_set::{RowInValueSet, eval_tuple_eq};
 
 use rizzdb_core::ast::{AggFunc, CmpOp, Order};
-use rizzdb_core::{
-    CheckConstraint, ColumnTypeBound, DataType, Error, ForeignKeyAction, Json, Result, Value,
-};
+use rizzdb_core::{ColumnTypeBound, DataType, Error, ForeignKeyAction, Json, Result, Value};
 
 use crate::ir::{JoinKind, SetOp};
 use crate::lexer::{Token, tokenize_spanned};
 use crate::limits::Limit;
 pub(crate) use crate::utility::{
     AlterAddColumn, AlterSequence, AlterTableOp, AutoSequenceCol, CreateIndex, CreateSequence,
-    CreateTable, CreateTableAs, CreateView, ParsedColumnDef, ParsedForeignKey, SequenceOptions,
-    SqlTypeName, Utility,
+    CreateTable, CreateTableAs, CreateView, ParsedCheckConstraint, ParsedColumnDef,
+    ParsedForeignKey, SequenceOptions, SqlTypeName, Utility,
 };
 
 /// Parses a single SQL statement (trailing `;` optional) with the default [`Limit::Tokens`]

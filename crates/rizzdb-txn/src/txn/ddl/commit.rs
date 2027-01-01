@@ -606,17 +606,19 @@ impl<'e> Txn<'e> {
                         .add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
+                            id: def.id,
                             key: def.name.clone(),
                             def: Some(std::sync::Arc::new(def.clone())),
                             value_only: false,
                         });
                 }
-                CatalogChange::DropSequence { name } => {
+                CatalogChange::DropSequence { id, name } => {
                     next_snap
                         .catalog
                         .add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: cat_ts,
                             version: cat_version,
+                            id: *id,
                             key: name.clone(),
                             def: None,
                             value_only: false,
@@ -920,49 +922,4 @@ pub(super) fn max_written_seq(writes: &BTreeMap<(TableId, RowId), WriteOp>, tabl
         .take_while(|((wt, _), _)| *wt == table)
         .last()
         .map_or(0, |((_, id), _)| id.sequence.saturating_add(1))
-}
-
-/// Returns `true` when a column `DEFAULT` SQL expression invokes `nextval(...)` naming
-/// `canonical_seq_name` (either directly or as an unqualified bare name in `public`).
-pub(super) fn default_expr_references_sequence(
-    expr: &str,
-    canonical_seq_name: &rizzdb_core::ObjectName,
-) -> bool {
-    let lower = expr.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    let mut offset = 0usize;
-    while let Some(pos) = rest.find("nextval") {
-        let after_kw = offset + pos + "nextval".len();
-        let tail = expr[after_kw..].trim_start();
-        if let Some(after_paren) = tail.strip_prefix('(') {
-            let arg = after_paren.trim_start();
-            if let Some(after_quote) = arg.strip_prefix('\'') {
-                let mut lit = String::new();
-                let mut chars = after_quote.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\'' {
-                        if chars.peek() == Some(&'\'') {
-                            chars.next();
-                            lit.push('\'');
-                        } else {
-                            break;
-                        }
-                    } else {
-                        lit.push(c);
-                    }
-                }
-                let parsed = rizzdb_core::ParsedObjectName::parse_sql_ident(&lit);
-                let resolved = match parsed.schema {
-                    Some(sch) => rizzdb_core::ObjectName::new(sch, parsed.name),
-                    None => rizzdb_core::ObjectName::in_public(parsed.name),
-                };
-                if resolved == *canonical_seq_name {
-                    return true;
-                }
-            }
-        }
-        offset = after_kw;
-        rest = &lower[offset..];
-    }
-    false
 }

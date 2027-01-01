@@ -63,7 +63,7 @@ impl Record {
                     CatalogChange::DropSchema { name } => format!("drop schema {name:?}"),
                     CatalogChange::CreateSequence(s) => format!("create sequence {:?}", s.name),
                     CatalogChange::AlterSequence(s) => format!("alter sequence {:?}", s.name),
-                    CatalogChange::DropSequence { name } => format!("drop sequence {name:?}"),
+                    CatalogChange::DropSequence { name, .. } => format!("drop sequence {name:?}"),
                     CatalogChange::RenameIndex { index, name } => {
                         format!("rename index {index} to {name:?}")
                     }
@@ -258,9 +258,11 @@ pub enum CatalogChange {
     /// Replace/advance a persisted SQL sequence definition and state (change tag 19, catalog
     /// record version 10).
     AlterSequence(rizzdb_core::SequenceDef),
-    /// Drop a persisted SQL sequence by structured name (change tag 20, catalog record version 10).
+    /// Drop a persisted SQL sequence (change tag 20, catalog record version 10).
     DropSequence {
-        /// The structured sequence name.
+        /// The dropped sequence ID (never reused).
+        id: rizzdb_core::SequenceId,
+        /// The structured sequence name at drop time.
         name: rizzdb_core::ObjectName,
     },
     /// Rename an index (change tag 32, catalog record version 12; `ALTER TABLE ... RENAME CONSTRAINT`).
@@ -406,15 +408,20 @@ impl CatalogChange {
         out
     }
 
-    /// Remaps every staged [`TableId`] and [`rizzdb_core::IndexId`] inside `self` to its dense
-    /// committed ID (exhaustive — zero `_ =>` wildcards).
-    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+    /// Remaps every staged [`TableId`], [`rizzdb_core::IndexId`], and [`rizzdb_core::SequenceId`]
+    /// inside `self` to its dense committed ID (exhaustive — zero `_ =>` wildcards).
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_index_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
         match self {
             CatalogChange::CreateTable(def) => {
-                def.remap_staged_ids(base_table_count, base_index_count)?;
+                def.remap_staged_ids(base_table_count, base_index_count, base_sequence_count)?;
             }
             CatalogChange::CreateTableWithIndexes { table, indexes } => {
-                table.remap_staged_ids(base_table_count, base_index_count)?;
+                table.remap_staged_ids(base_table_count, base_index_count, base_sequence_count)?;
                 for idx in indexes {
                     idx.remap_staged_ids(base_table_count, base_index_count)?;
                 }
@@ -433,26 +440,28 @@ impl CatalogChange {
             }
             CatalogChange::AlterTable { table, change } => {
                 *table = table.remap_staged(base_table_count)?;
-                change.remap_staged_ids(base_table_count)?;
+                change.remap_staged_ids(base_table_count, base_sequence_count)?;
             }
             CatalogChange::SetComment { target, .. } => {
                 target.remap_staged_ids(base_table_count, base_index_count)?;
             }
             CatalogChange::Batch(ops) => {
                 for op in ops {
-                    op.remap_staged_ids(base_table_count, base_index_count)?;
+                    op.remap_staged_ids(base_table_count, base_index_count, base_sequence_count)?;
                 }
             }
             CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
-                def.remap_staged_ids(base_table_count)?;
+                def.remap_staged_ids(base_table_count, base_sequence_count)?;
+            }
+            CatalogChange::DropSequence { id, .. } => {
+                *id = id.remap_staged(base_sequence_count)?;
             }
             CatalogChange::CreateView(def) => {
-                def.remap_staged_ids(base_table_count)?;
+                def.remap_staged_ids(base_table_count, base_sequence_count)?;
             }
             CatalogChange::DropView { .. }
             | CatalogChange::CreateSchema { .. }
             | CatalogChange::DropSchema { .. }
-            | CatalogChange::DropSequence { .. }
             | CatalogChange::CreateEnum(_)
             | CatalogChange::AlterEnum(_)
             | CatalogChange::DropEnum { .. } => {}
@@ -460,10 +469,16 @@ impl CatalogChange {
         Some(())
     }
 
-    /// Returns `true` if any [`TableId`] or [`rizzdb_core::IndexId`] inside `self` still carries
-    /// `STAGED_ID_BIT` (used to enforce that zero staged IDs ever reach the WAL).
+    /// Returns `true` if any [`TableId`], [`rizzdb_core::IndexId`], or
+    /// [`rizzdb_core::SequenceId`] inside `self` still carries `STAGED_ID_BIT` (used to enforce
+    /// that zero staged IDs ever reach the WAL).
     #[must_use]
     pub fn has_staged_ids(&self) -> bool {
+        let expr_has_staged_seq = |expr: &rizzdb_core::CatalogExpr| {
+            let mut seqs = std::collections::BTreeSet::new();
+            expr.collect_sequences(&mut seqs);
+            seqs.into_iter().any(rizzdb_core::SequenceId::is_staged)
+        };
         let table_has = |def: &TableDef| {
             def.id.is_staged()
                 || def
@@ -474,6 +489,16 @@ impl CatalogChange {
                     .foreign_keys
                     .iter()
                     .any(|fk| fk.parent_table.is_staged())
+                || def
+                    .constraints
+                    .default_exprs
+                    .values()
+                    .any(expr_has_staged_seq)
+                || def
+                    .constraints
+                    .checks
+                    .iter()
+                    .any(|ck| expr_has_staged_seq(&ck.expr))
         };
         let index_has = |idx: &IndexDef| idx.id.is_staged() || idx.table.is_staged();
         match self {
@@ -496,14 +521,18 @@ impl CatalogChange {
                         rizzdb_core::SchemaChange::DropForeignKeysReferencing { parent_table } => {
                             parent_table.is_staged()
                         }
+                        rizzdb_core::SchemaChange::SetColumnDefault { expr, .. } => {
+                            expr_has_staged_seq(expr)
+                        }
+                        rizzdb_core::SchemaChange::AddCheck { check } => {
+                            expr_has_staged_seq(&check.expr)
+                        }
                         rizzdb_core::SchemaChange::AddColumn { .. }
                         | rizzdb_core::SchemaChange::AddColumnBounded { .. }
                         | rizzdb_core::SchemaChange::RenameColumn { .. }
                         | rizzdb_core::SchemaChange::DropColumn { .. }
-                        | rizzdb_core::SchemaChange::SetColumnDefault { .. }
                         | rizzdb_core::SchemaChange::DropColumnDefault { .. }
                         | rizzdb_core::SchemaChange::RenameTable { .. }
-                        | rizzdb_core::SchemaChange::AddCheck { .. }
                         | rizzdb_core::SchemaChange::DropCheck { .. }
                         | rizzdb_core::SchemaChange::DropForeignKey { .. }
                         | rizzdb_core::SchemaChange::RenameConstraint { .. }
@@ -511,13 +540,13 @@ impl CatalogChange {
                     }
             }
             CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
-                def.owned_by_id.is_some_and(|(t, _)| t.is_staged())
+                def.id.is_staged() || def.owned_by_id.is_some_and(|(t, _)| t.is_staged())
             }
-            CatalogChange::CreateView(def) => def.deps.iter().any(|dep| {
-                matches!(
-                    dep,
-                    rizzdb_core::ViewDep::Table { table_id, .. } if table_id.is_staged()
-                )
+            CatalogChange::DropSequence { id, .. } => id.is_staged(),
+            CatalogChange::CreateView(def) => def.deps.iter().any(|dep| match dep {
+                rizzdb_core::ViewDep::Table { table_id, .. } => table_id.is_staged(),
+                rizzdb_core::ViewDep::Sequence { id } => id.is_staged(),
+                rizzdb_core::ViewDep::View { .. } | rizzdb_core::ViewDep::Enum { .. } => false,
             }),
             CatalogChange::SetComment { target, .. } => match target {
                 rizzdb_core::CommentTarget::Table(t)
@@ -533,7 +562,6 @@ impl CatalogChange {
             CatalogChange::DropView { .. }
             | CatalogChange::CreateSchema { .. }
             | CatalogChange::DropSchema { .. }
-            | CatalogChange::DropSequence { .. }
             | CatalogChange::CreateEnum(_)
             | CatalogChange::AlterEnum(_)
             | CatalogChange::DropEnum { .. } => false,

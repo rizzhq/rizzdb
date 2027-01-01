@@ -10,6 +10,7 @@ use rizzdb_txn::Engine;
 mod aggregates;
 mod alter_table_ctas_ro;
 mod catalog_deps_and_binder_arity;
+mod catalog_expr_binding;
 mod correlated_bound;
 mod ddl_dml;
 mod ddl_fetch_comment;

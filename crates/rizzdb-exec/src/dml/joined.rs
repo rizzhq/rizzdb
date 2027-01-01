@@ -287,7 +287,7 @@ pub(super) fn run_joined_or_multi_update(
         for (cid, assign) in upd.changed.iter().zip(&upd.assigns) {
             let dt = def.columns[cid.index()].data_type;
             let v = match assign {
-                Assign::Default(d) => default_value(def, *cid, d.as_ref(), &env)?,
+                Assign::Default => default_value(def, *cid, &env)?,
                 Assign::Literal(v) => v.clone(),
                 Assign::Expr(e) => {
                     let input = e.build_input(&values, &[]);
@@ -347,7 +347,7 @@ pub(super) fn run_joined_or_multi_update(
         for (cid, v) in single_out.into_iter().chain(multi_out) {
             values[cid.index()] = v;
         }
-        check_row(def, &upd.checks, &values, &env)?;
+        check_row(def, &values, &env)?;
 
         if upd.returning.is_some() {
             let ret_row: Vec<Value> =

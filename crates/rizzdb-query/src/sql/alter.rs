@@ -8,35 +8,25 @@
 use std::collections::BTreeMap;
 
 use rizzdb_core::{
-    CastTarget, CheckConstraint, ColumnDef, ColumnId, ColumnTypeBound, DataType, Error,
-    ForeignKeyConstraint, FxMap, IndexKind, QueryErrorKind, Result, Row, SchemaChange,
-    SchemaErrorKind, TableConstraints, TableDef, TableId, Value,
+    CastTarget, CatalogDeparseCtx, CatalogExpr, CheckConstraint, ColumnDef, ColumnId,
+    ColumnTypeBound, DataType, Error, ForeignKeyConstraint, FxMap, IndexKind, QueryErrorKind,
+    Result, Row, SchemaChange, SchemaErrorKind, TableConstraints, TableDef, TableId, Value,
 };
 use rizzdb_exec::{check_row_foreign_keys, fk_display_name};
 use rizzdb_sql::utility::{AlterAddColumn, AlterTableOp, ParsedForeignKey};
-use rizzdb_sql::{ColumnBinding, ScopeId, SlotId, TypedExpr};
+use rizzdb_sql::{ColumnBinding, ParsedCheckConstraint, ScopeId, SlotId, TypedExpr};
 use rizzdb_txn::Txn;
 
 use super::catalog_funcs::snapshot_funcs;
 use super::constraints::{
-    CompiledTableConstraints, check_drop_column_fks, check_drop_index_fks, validate_default_expr,
-    validate_table_checks,
+    bind_and_validate_default_expr, catalog_expr_calls_catalog_func, check_drop_column_fks,
+    check_drop_index_fks, validate_bound_default_expr, validate_table_checks,
 };
-use super::ddl::{build_sequence_def, check_reads_column, resolve_table};
+use super::ddl::{build_sequence_def, resolve_table};
 use super::live_col_ci;
 use super::pg_catalog::{CatalogFnSnapshot, find_unique_constraint_index};
 use super::row_expr::{RowClause, RowEval, RowExpr, RowScope};
 
-const CHECK_CLAUSE: RowClause<'static> = RowClause {
-    place: "in CHECK constraint",
-    params: false,
-    subqueries: false,
-};
-const DEFAULT_CLAUSE: RowClause<'static> = RowClause {
-    place: "in DEFAULT expression",
-    params: false,
-    subqueries: false,
-};
 const USING_CLAUSE: RowClause<'static> = RowClause {
     place: "in ALTER COLUMN USING expression",
     params: false,
@@ -98,8 +88,7 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 rizzdb_core::Timestamp::new(1),
                 1,
             )?;
-            let cat = crate::reader::ReaderCatalog(&*txn);
-            validate_table_checks(&cat, &preview)?;
+            validate_table_checks(&preview)?;
             txn.rename_column(table_id, cid, new_name)?;
             Ok(table_id)
         }
@@ -115,13 +104,12 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 return Err(Error::UnknownColumnName { name: name.clone() });
             };
             let col_name = def.columns[cid.index()].name.clone();
-            let cat = crate::reader::ReaderCatalog(&*txn);
             let dep_checks: Vec<String> = def
                 .constraints
                 .checks
                 .iter()
                 .enumerate()
-                .filter(|(_, chk)| check_reads_column(&cat, &def, &chk.expr, cid))
+                .filter(|(_, chk)| chk.expr.references_column(cid))
                 .map(|(i, _)| def.effective_check_name(i))
                 .collect();
             if !dep_checks.is_empty() {
@@ -153,15 +141,17 @@ fn exec_alter_op(txn: &mut Txn<'_>, table_id: TableId, op: &AlterTableOp) -> Res
                 .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
             ensure_not_identity(txn, &def, cid, "SET DEFAULT")?;
             let stmt = txn.statement();
-            let cat = crate::reader::ReaderCatalog(&*txn);
-            validate_default_expr(
-                &cat,
-                &def.columns[cid.index()],
-                def.constraints.type_bounds.get(&cid).copied(),
-                expr,
-                stmt.get(),
-            )?;
-            txn.set_column_default(table_id, cid, expr.clone())?;
+            let bound_expr = {
+                let cat = crate::reader::ReaderCatalog(&*txn);
+                bind_and_validate_default_expr(
+                    &cat,
+                    &def.columns[cid.index()],
+                    def.constraints.type_bounds.get(&cid).copied(),
+                    expr,
+                    stmt.get(),
+                )?
+            };
+            txn.set_column_default(table_id, cid, bound_expr)?;
             Ok(table_id)
         }
         AlterTableOp::AlterColumnDropDefault { name } => {
@@ -315,10 +305,31 @@ fn compact_schema_for_rewrite(def: &TableDef) -> Result<CompactedSchema> {
         if let std::collections::btree_map::Entry::Vacant(e) = default_exprs.entry(new_cid) {
             let fallback = def.insert_default_fallback(old_cid);
             if *fallback != Value::Null {
-                e.insert(fallback.literal_text());
+                e.insert(CatalogExpr::Literal(fallback.clone()));
             }
         }
     }
+
+    let mut col_remap = vec![None; def.columns.len()];
+    for (&old_cid, &new_cid) in &slot_map {
+        if let Some(slot) = col_remap.get_mut(old_cid.index()) {
+            *slot = Some(new_cid);
+        }
+    }
+    let checks: Vec<CheckConstraint> = def
+        .constraints
+        .checks
+        .iter()
+        .filter_map(|chk| {
+            chk.expr
+                .remap_columns(&col_remap)
+                .map(|expr| CheckConstraint {
+                    name: chk.name.clone(),
+                    expr,
+                    validated: chk.validated,
+                })
+        })
+        .collect();
 
     let mut type_bounds = BTreeMap::new();
     for (&old_cid, &bound) in &def.constraints.type_bounds {
@@ -344,7 +355,7 @@ fn compact_schema_for_rewrite(def: &TableDef) -> Result<CompactedSchema> {
 
     let constraints = TableConstraints {
         default_exprs,
-        checks: def.constraints.checks.clone(),
+        checks,
         foreign_keys,
         type_bounds,
         dropped_defaults: Default::default(),
@@ -360,25 +371,19 @@ fn project_live_row(def: &TableDef, row: &Row, live_cids: &[ColumnId]) -> Row {
     Row::new(vals)
 }
 
-fn eval_expr_for_column(
-    expr_sql: &str,
-    bound: &RowExpr,
+fn eval_catalog_default_for_column(
+    expr: &CatalogExpr,
     dt: DataType,
     type_bound: Option<ColumnTypeBound>,
     res: &dyn rizzdb_core::ctx::Resources,
-    catalog_funcs: &rizzdb_exec::ctx::CatalogFuncs,
+    catalog_funcs: Option<&rizzdb_exec::ctx::CatalogFuncs>,
 ) -> Result<Value> {
-    let raw = if let Ok(Some(v)) = dt.parse_decimal_literal(expr_sql.trim()) {
-        v
-    } else if let TypedExpr::Literal(Value::Text(s), _) = &bound.expr
-        && dt != DataType::Text
-    {
-        super::enums::parse_text_for_assignment(dt, s, res)?
-    } else {
-        bound
-            .eval_constant_with_catalog(res, catalog_funcs)?
-            .coerce_for_assignment_with_enums(dt, res.time_zone(), &|id| res.enum_def(id))?
-    };
+    let hook = |name: &str, args: &[Value]| catalog_funcs.and_then(|f| f(name, args));
+    let ctx = rizzdb_exec::funcs::catalog_eval::CatalogEvalCtx::constant(res).with_catalog_funcs(
+        catalog_funcs.map(|_| &hook as rizzdb_exec::funcs::catalog_eval::CatalogFuncHook<'_>),
+    );
+    let raw = rizzdb_exec::funcs::catalog_eval::eval_catalog_expr(&ctx, expr)?
+        .coerce_for_assignment_with_enums(dt, res.time_zone(), &|id| res.enum_def(id))?;
     if let Some(tb) = type_bound {
         tb.enforce_assignment(raw)
     } else {
@@ -406,9 +411,10 @@ fn exec_add_column(
     }
     let resolved_col = super::enums::resolve_parsed_column(txn, &add.column)?;
 
-    // Create owned sequence for SERIAL / IDENTITY columns before backfilling.
+    // Create owned sequence for SERIAL / IDENTITY columns before backfilling so its SequenceId
+    // can be bound directly into the column DEFAULT CatalogExpr.
     let mut created_seq_name: Option<rizzdb_core::ObjectName> = None;
-    let mut effective_default_sql = add.default_expr.clone();
+    let mut effective_default_expr: Option<CatalogExpr> = None;
     if let Some(auto) = &add.auto_sequence {
         let (tbl_schema, tbl_bare) = (def.name.schema(), def.name.name());
         let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
@@ -431,33 +437,43 @@ fn exec_add_column(
             Some((def.name.clone(), auto.column.clone())),
             auto.identity,
         )?;
-        let _ = txn.create_sequence(seq_def, false)?;
-        let quoted_seq = rizzdb_core::quote_qualified_ident_if_needed(tbl_schema, &cand_bare);
-        effective_default_sql = Some(format!(
-            "nextval('{}'::regclass)",
-            quoted_seq.replace('\'', "''")
-        ));
+        let seq_id = txn
+            .create_sequence_returning_id(seq_def, false)?
+            .expect("fresh auto-sequence must be created");
+        let expr = rizzdb_sql::nextval_sequence_expr(seq_id);
+        let stmt = txn.statement();
+        validate_bound_default_expr(
+            &expr,
+            expr.static_data_type(&[]),
+            &resolved_col,
+            add.type_bound,
+            stmt.get(),
+        )?;
+        effective_default_expr = Some(expr);
         created_seq_name = Some(cand_key);
+    } else if let Some(expr_sql) = &add.default_expr {
+        let stmt = txn.statement();
+        let cat = crate::reader::ReaderCatalog(&*txn);
+        let expr = bind_and_validate_default_expr(
+            &cat,
+            &resolved_col,
+            add.type_bound,
+            expr_sql,
+            stmt.get(),
+        )?;
+        effective_default_expr = Some(expr);
     }
 
     let stmt = txn.statement();
     let res = stmt.get();
-    if let Some(expr_sql) = &effective_default_sql {
-        let cat = crate::reader::ReaderCatalog(&*txn);
-        validate_default_expr(&cat, &resolved_col, add.type_bound, expr_sql, res)?;
-    }
-
     let existing_rows = collect_live_rows(txn, table_id)?;
     let new_col_cid: ColumnId;
 
     if existing_rows.is_empty() {
         // Fast metadata-only path for empty tables: storage backfill value is never read for
-        // non-existent rows, while `default_exprs` stores the real SQL default for new inserts.
-        let storage_default = if let Some(expr_sql) = &add.default_expr {
-            let cat = crate::reader::ReaderCatalog(&*txn);
-            let bound =
-                RowExpr::bind_sql_with_catalog(&cat, expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
-            if rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS) {
+        // non-existent rows, while `default_exprs` stores the real compiled default for new inserts.
+        let storage_default = if let Some(expr) = &effective_default_expr {
+            if catalog_expr_calls_catalog_func(expr) {
                 if resolved_col.nullable {
                     Value::Null
                 } else {
@@ -466,13 +482,12 @@ fn exec_add_column(
             } else {
                 let snap = CatalogFnSnapshot::of(&*txn);
                 let cf = snapshot_funcs(snap);
-                eval_expr_for_column(
-                    expr_sql,
-                    &bound,
+                eval_catalog_default_for_column(
+                    expr,
                     resolved_col.data_type,
                     add.type_bound,
                     res,
-                    cf.as_ref(),
+                    Some(cf.as_ref()),
                 )?
             }
         } else if resolved_col.nullable {
@@ -489,8 +504,8 @@ fn exec_add_column(
             storage_default,
             add.type_bound,
         )?;
-        if let Some(expr_sql) = effective_default_sql {
-            txn.set_column_default(table_id, new_col_cid, expr_sql)?;
+        if let Some(expr) = effective_default_expr {
+            txn.set_column_default(table_id, new_col_cid, expr)?;
         } else if !resolved_col.nullable {
             // Clear the synthetic sample_value fallback from `INSERT` defaults so omitting this
             // NOT NULL column on INSERT fails with 23502 rather than inserting the sample value.
@@ -522,23 +537,14 @@ fn exec_add_column(
         if let Some(tb) = add.type_bound {
             new_constraints.type_bounds.insert(new_col_cid, tb);
         }
-        if let Some(expr_sql) = &effective_default_sql {
+        if let Some(expr) = &effective_default_expr {
             new_constraints
                 .default_exprs
-                .insert(new_col_cid, expr_sql.clone());
+                .insert(new_col_cid, expr.clone());
         }
 
         let snap = CatalogFnSnapshot::of(&*txn);
         let cf = snapshot_funcs(snap);
-        let bound_default = {
-            let cat = crate::reader::ReaderCatalog(&*txn);
-            effective_default_sql
-                .as_deref()
-                .map(|sql| {
-                    RowExpr::bind_sql_with_catalog(&cat, sql, RowScope::Constant, DEFAULT_CLAUSE)
-                })
-                .transpose()?
-        };
 
         let mut new_rows = Vec::with_capacity(existing_rows.len());
         for old_row in &existing_rows {
@@ -547,16 +553,13 @@ fn exec_add_column(
                 .iter()
                 .map(|&cid| old_row.slot(def, cid).clone())
                 .collect();
-            let col_val = if let (Some(sql), Some(bound)) =
-                (effective_default_sql.as_deref(), bound_default.as_ref())
-            {
-                eval_expr_for_column(
-                    sql,
-                    bound,
+            let col_val = if let Some(expr) = effective_default_expr.as_ref() {
+                eval_catalog_default_for_column(
+                    expr,
                     resolved_col.data_type,
                     add.type_bound,
                     res,
-                    cf.as_ref(),
+                    Some(cf.as_ref()),
                 )?
             } else {
                 Value::Null
@@ -818,12 +821,16 @@ fn exec_alter_column_type(
         new_constraints.type_bounds.remove(&new_cid);
     }
     let cat = crate::reader::ReaderCatalog(&*txn);
-    if let Some(default_sql) = new_constraints.default_exprs.get(&new_cid) {
-        validate_default_expr(
+    let enum_lookup = |id: rizzdb_core::EnumTypeId| txn.enum_def(id);
+    let seq_lookup = |id: rizzdb_core::SequenceId| txn.sequence_by_id(id);
+    let deparse_ctx = CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
+    if let Some(old_default) = new_constraints.default_exprs.get(&new_cid).cloned() {
+        let default_sql = old_default.format_sql_with_ctx(None, deparse_ctx);
+        let rebound = bind_and_validate_default_expr(
             &cat,
             &new_columns[new_cid.index()],
             target_bound,
-            default_sql,
+            &default_sql,
             res,
         )
         .map_err(|e| {
@@ -835,9 +842,10 @@ fn exec_alter_column_type(
                 ),
             )
         })?;
+        new_constraints.default_exprs.insert(new_cid, rebound);
     }
 
-    let preview_def = TableDef {
+    let mut preview_def = TableDef {
         id: table_id,
         name: def.name.clone(),
         columns: new_columns.clone(),
@@ -847,8 +855,18 @@ fn exec_alter_column_type(
         evolution: rizzdb_core::Evolution::default(),
         constraints: new_constraints.clone(),
     };
-    validate_table_checks(&cat, &preview_def)?;
-    let compiled_checks = CompiledTableConstraints::compile_with_catalog(&cat, &preview_def)?;
+    // Re-bind any CHECK constraint referencing the altered column so type mismatches are rejected
+    // and implicit coercions / literal types match the new column type.
+    for chk in &mut new_constraints.checks {
+        if chk.expr.references_column(new_cid) {
+            let chk_sql = chk
+                .expr
+                .format_sql_with_ctx(Some(&preview_def), deparse_ctx);
+            chk.expr = rizzdb_sql::bind_check_expr(&cat, RowScope::Table(&preview_def), &chk_sql)?;
+        }
+    }
+    preview_def.constraints.checks = new_constraints.checks.clone();
+    validate_table_checks(&preview_def)?;
 
     // Convert all live rows via USING expression or implicit cast.
     let existing_rows = collect_live_rows(txn, table_id)?;
@@ -920,7 +938,7 @@ fn exec_alter_column_type(
         // Validate all validated CHECK constraints against the converted row.
         for (i, chk) in preview_def.constraints.checks.iter().enumerate() {
             if chk.validated {
-                validate_single_check_row(&cat, &preview_def, &compiled_checks, i, &row, res)?;
+                validate_single_check_row(&preview_def, i, &row, res)?;
             }
         }
         new_rows.push(row);
@@ -947,22 +965,21 @@ fn exec_alter_column_type(
     )
 }
 
-fn validate_single_check_row<C: rizzdb_sql::CatalogLookup>(
-    catalog: &C,
+fn eval_single_catalog_check(
     def: &TableDef,
-    _compiled: &CompiledTableConstraints,
-    idx: usize,
+    expr: &CatalogExpr,
+    cname: &str,
     row: &Row,
     res: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<()> {
-    let chk = &def.constraints.checks[idx];
-    let expr =
-        RowExpr::bind_sql_with_catalog(catalog, &chk.expr, RowScope::Table(def), CHECK_CLAUSE)?;
-    match expr.eval_row(res, def, row, None)? {
+    let col_types: Vec<DataType> = def.columns.iter().map(|c| c.data_type).collect();
+    let ctx =
+        rizzdb_exec::funcs::catalog_eval::CatalogEvalCtx::for_row(row.values(), &col_types, res);
+    match rizzdb_exec::funcs::catalog_eval::eval_catalog_expr(&ctx, expr)? {
         Value::Bool(true) | Value::Null => Ok(()),
         Value::Bool(false) => Err(Error::check_violation(
             def.name.display_sql(),
-            def.effective_check_name(idx),
+            cname.to_owned(),
         )),
         other => Err(Error::query_error(
             QueryErrorKind::DatatypeMismatch,
@@ -971,11 +988,22 @@ fn validate_single_check_row<C: rizzdb_sql::CatalogLookup>(
     }
 }
 
+fn validate_single_check_row(
+    def: &TableDef,
+    idx: usize,
+    row: &Row,
+    res: &dyn rizzdb_core::ctx::Resources,
+) -> Result<()> {
+    let chk = &def.constraints.checks[idx];
+    let cname = def.effective_check_name(idx);
+    eval_single_catalog_check(def, &chk.expr, &cname, row, res)
+}
+
 fn exec_add_check(
     txn: &mut Txn<'_>,
     table_id: TableId,
     def: &TableDef,
-    check: &CheckConstraint,
+    check: &ParsedCheckConstraint,
 ) -> Result<()> {
     if let Some(name) = check.name.as_deref()
         && constraint_name_exists(txn, def, name)
@@ -990,7 +1018,7 @@ fn exec_add_check(
     }
     let expr = {
         let cat = crate::reader::ReaderCatalog(&*txn);
-        RowExpr::bind_sql_with_catalog(&cat, &check.expr, RowScope::Table(def), CHECK_CLAUSE)?
+        rizzdb_sql::bind_check_expr(&cat, RowScope::Table(def), &check.expr_sql)?
     };
     if check.validated {
         let stmt = txn.statement();
@@ -1005,26 +1033,19 @@ fn exec_add_check(
         txn.scan_chunks(table_id, |chunk| {
             for (_, row) in chunk {
                 res.check_cancel()?;
-                match expr.eval_row(res, def, &row, None)? {
-                    Value::Bool(true) | Value::Null => {}
-                    Value::Bool(false) => {
-                        return Err(Error::check_violation(
-                            def.name.display_sql(),
-                            cname.clone(),
-                        ));
-                    }
-                    other => {
-                        return Err(Error::query_error(
-                            QueryErrorKind::DatatypeMismatch,
-                            format!("CHECK constraint must evaluate to boolean, found {other:?}"),
-                        ));
-                    }
-                }
+                eval_single_catalog_check(def, &expr, &cname, &row, res)?;
             }
             Ok(true)
         })?;
     }
-    txn.add_check_constraint(table_id, check.clone())
+    txn.add_check_constraint(
+        table_id,
+        CheckConstraint {
+            name: check.name.clone(),
+            expr,
+            validated: check.validated,
+        },
+    )
 }
 
 fn exec_add_unique(
@@ -1332,32 +1353,12 @@ fn exec_validate_constraint(
             if chk.validated {
                 return Ok(());
             }
-            let expr = {
-                let cat = crate::reader::ReaderCatalog(&*txn);
-                RowExpr::bind_sql_with_catalog(&cat, &chk.expr, RowScope::Table(def), CHECK_CLAUSE)?
-            };
             let stmt = txn.statement();
             let res = stmt.get();
             txn.scan_chunks(table_id, |chunk| {
                 for (_, row) in chunk {
                     res.check_cancel()?;
-                    match expr.eval_row(res, def, &row, None)? {
-                        Value::Bool(true) | Value::Null => {}
-                        Value::Bool(false) => {
-                            return Err(Error::check_violation(
-                                def.name.display_sql(),
-                                name.to_owned(),
-                            ));
-                        }
-                        other => {
-                            return Err(Error::query_error(
-                                QueryErrorKind::DatatypeMismatch,
-                                format!(
-                                    "CHECK constraint must evaluate to boolean, found {other:?}"
-                                ),
-                            ));
-                        }
-                    }
+                    eval_single_catalog_check(def, &chk.expr, name, &row, res)?;
                 }
                 Ok(true)
             })?;

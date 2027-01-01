@@ -1404,7 +1404,7 @@ fn a_manifestless_directory_that_holds_data_is_refused() {
             });
         }),
     ));
-    for payload in [0u8, 1, 2, 3, 4, 5, 6, 7, 9, 255] {
+    for payload in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255] {
         cases.push((
             format!("a current segment of payload format {payload}"),
             wal_case(&|vfs| {
@@ -1635,7 +1635,7 @@ fn a_covered_segment_of_another_format_is_not_read() {
 fn a_record_payload_of_another_format_is_refused_under_a_manifest() {
     let segments = list_segments(&current_fixture()).unwrap();
     let last = segments.last().unwrap().1.clone();
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
+    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 255] {
         for (name, frame) in [(segment_name(Timestamp::new(5)), 0), (last.clone(), 1)] {
             let vfs = current_fixture();
             rewrite(&vfs, &name, |data| {

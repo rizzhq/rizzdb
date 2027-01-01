@@ -909,17 +909,17 @@ impl<'e> Txn<'e> {
             .collect()
     }
 
-    /// Direct live views depending on `seq_name` via [`rizzdb_core::ViewDep::Sequence`].
+    /// Direct live views depending on `seq_id` via [`rizzdb_core::ViewDep::Sequence`].
     pub fn dependent_views_for_sequence(
         &self,
-        seq_name: &rizzdb_core::ObjectName,
+        seq_id: rizzdb_core::SequenceId,
     ) -> Vec<rizzdb_core::ObjectName> {
         self.live_views()
             .into_iter()
             .filter(|v| {
-                v.deps.iter().any(
-                    |d| matches!(d, rizzdb_core::ViewDep::Sequence { name } if name == seq_name),
-                )
+                v.deps
+                    .iter()
+                    .any(|d| matches!(d, rizzdb_core::ViewDep::Sequence { id } if *id == seq_id))
             })
             .map(|v| v.name.clone())
             .collect()
@@ -1030,15 +1030,15 @@ impl<'e> Txn<'e> {
                 let live_indexes = store.catalog.live_indexes_of(ver, table);
                 (table_name, fk_children, live_indexes)
             };
-            let owned_sequences: Vec<rizzdb_core::ObjectName> = self
+            let owned_sequences: Vec<(rizzdb_core::SequenceId, rizzdb_core::ObjectName)> = self
                 .live_sequences()
                 .into_iter()
                 .filter(|seq| seq.is_owned_by_table(table, &table_name))
-                .map(|seq| seq.name.clone())
+                .map(|seq| (seq.id, seq.name.clone()))
                 .collect();
             let mut seed_views = self.dependent_views_for_table(table, None);
-            for sq in &owned_sequences {
-                seed_views.extend(self.dependent_views_for_sequence(sq));
+            for &(sq_id, _) in &owned_sequences {
+                seed_views.extend(self.dependent_views_for_sequence(sq_id));
             }
             let dep_views = self.transitive_dependent_views(seed_views);
             let mut seq_default_refs: Vec<(TableId, ColumnId, rizzdb_core::ObjectName, String)> =
@@ -1052,7 +1052,7 @@ impl<'e> Txn<'e> {
                         if let Some(expr) = other.constraints.default_exprs.get(&cid)
                             && owned_sequences
                                 .iter()
-                                .any(|sq| default_expr_references_sequence(expr, sq))
+                                .any(|&(sq_id, _)| expr.references_sequence(sq_id))
                         {
                             seq_default_refs.push((
                                 other.id,
@@ -1165,12 +1165,13 @@ impl<'e> Txn<'e> {
             });
             s.ops.push(CatalogChange::DropIndex { index: idx_id });
         }
-        for seq_name in owned_sequences {
+        for (seq_id, seq_name) in owned_sequences {
             s.overlay
                 .catalog
                 .add_sequence(crate::catalog::SequenceEntry {
                     commit_ts: read_ts,
                     version: next_ver,
+                    id: seq_id,
                     key: seq_name.clone(),
                     def: None,
                     value_only: false,
@@ -1181,7 +1182,10 @@ impl<'e> Txn<'e> {
             {
                 m.removed_seq_overrides.push((seq_name.clone(), prev));
             }
-            s.ops.push(CatalogChange::DropSequence { name: seq_name });
+            s.ops.push(CatalogChange::DropSequence {
+                id: seq_id,
+                name: seq_name,
+            });
         }
         s.overlay.catalog.add_lifecycle(LifecycleEntry {
             commit_ts: read_ts,

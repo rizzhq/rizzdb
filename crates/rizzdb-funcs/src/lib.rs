@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 mod array;
 mod bitwise;
+pub mod catalog_eval;
 mod core_str;
 mod datetime_fmt;
 mod enums;
@@ -29,7 +30,8 @@ pub use self::array::{
     infer_array_elem_type,
 };
 pub use self::expr_eval::{
-    ScalarExprView, ScalarNode, cast_value, eval_scalar_tree, expect_bool_condition,
+    ScalarExprView, ScalarNode, cast_value, eval_row_compare_tree, eval_row_in_list_tree,
+    eval_scalar_tree, expect_bool_condition,
 };
 pub use self::helpers::format_pg_array_element;
 #[doc(hidden)]

@@ -155,8 +155,11 @@ Columns carry permanent `ColumnId`s indexing an append-only slot list in `TableD
   `ADD COLUMN` or `DROP COLUMN` on a table it puts rows into fails at commit with
   `Error::SchemaChanged` (renames and deletes do not trip it). Primary-key columns cannot be dropped.
   Persisted ID-based `(TableId, ColumnId)` dependency edges for views (`ViewDep`), sequences
-  (`SequenceDef::owned_by_id`), `CHECK` constraints, and partial/expression indexes
-  (`IndexDef::referenced_columns()`) enforce `RESTRICT` (`2BP01`) or `CASCADE` on `DROP`/`ALTER`.
+  (`SequenceDef::id` / `owned_by_id`), `CHECK` constraints and `DEFAULT` expressions (compiled to
+  OID- and `ColumnId`-bound `CatalogExpr` IR in [`catalog_expr_bind.rs`](../../crates/rizzdb-sql/src/catalog_expr_bind.rs)),
+  and partial/expression indexes (`IndexDef::referenced_columns()` / `collect_enum_ids()`) enforce
+  `RESTRICT` (`2BP01`) or `CASCADE` on `DROP`/`ALTER` and survive `ALTER TYPE`/`ALTER TABLE`
+  renames without re-parsing SQL text.
 
 ## 5. Frontend Query Limits & Recursion Safety
 

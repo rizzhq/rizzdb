@@ -1299,7 +1299,7 @@ pub(super) fn expr_references_table(e: &SqlExpr, target: &str) -> bool {
 /// Extracts a literal sequence name from the first argument of `NEXTVAL`/`CURRVAL`/`SETVAL`
 /// (accepting both `'seq'` and `'seq'::regclass`).
 // recursion-bounded: bound TypedExpr height is bounded by parser Limit::TreeDepth / binder DepthBudget
-pub(super) fn extract_sequence_arg_name(arg: Option<&TypedExpr>) -> Option<String> {
+pub(crate) fn extract_sequence_arg_name(arg: Option<&TypedExpr>) -> Option<String> {
     match arg? {
         TypedExpr::Literal(Value::Text(s), _) => Some(s.to_string()),
         TypedExpr::Func { name, args, .. } if name == "PG_REGCLASS" => {

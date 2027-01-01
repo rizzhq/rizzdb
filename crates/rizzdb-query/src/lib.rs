@@ -49,7 +49,6 @@
 //! # }
 //! ```
 
-use rizzdb_core::ast;
 mod budget;
 pub use rizzdb_exec::cache::BindEnvKey;
 pub use rizzdb_exec::cost;

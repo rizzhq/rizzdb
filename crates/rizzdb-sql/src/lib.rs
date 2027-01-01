@@ -22,6 +22,7 @@ pub(crate) mod alloc_prelude {
 use crate::alloc_prelude::*;
 
 pub mod bound;
+pub mod catalog_expr_bind;
 pub mod coercion;
 pub mod describe;
 mod estimate;
@@ -44,6 +45,7 @@ pub use bound::{
     BoundMultiAssign, BoundOnConflict, BoundQuery, BoundStatement, BoundUpdate, Parsed,
     StatementKind, bind, bind_view_definition, check_final_types, parse, parse_with_token_limit,
 };
+pub use catalog_expr_bind::{bind_check_expr, bind_default_expr, nextval_sequence_expr};
 pub use coercion::TypeCoercer;
 pub use describe::{PreparedDescription, agg_output_type};
 pub use grouping::{AggregatePlan, PlanAgg};
@@ -67,7 +69,7 @@ pub use rizzdb_core::{
     ObjectName, ParsedObjectName, quote_qualified_ident, quote_qualified_ident_if_needed,
     quote_sql_ident, quote_sql_ident_if_needed,
 };
-pub use utility::{ParsedIndexKey, SqlTypeName};
+pub use utility::{ParsedCheckConstraint, ParsedIndexKey, SqlTypeName};
 
 /// Result of resolving a relation name in `search_path` order across both base tables and views.
 #[derive(Clone, Debug)]
@@ -129,9 +131,19 @@ pub trait CatalogLookup {
             Err(e) => Err(e),
         }
     }
-    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
-    /// [`ObjectName`] if it names a live sequence.
-    fn resolve_sequence(&self, _name: &ParsedObjectName) -> Option<ObjectName> {
+    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its live
+    /// [`rizzdb_core::SequenceDef`], if one exists.
+    fn resolve_sequence(
+        &self,
+        _name: &ParsedObjectName,
+    ) -> Option<alloc::sync::Arc<rizzdb_core::SequenceDef>> {
+        None
+    }
+    /// Looks up a live sequence definition by its stable [`rizzdb_core::SequenceId`].
+    fn sequence_def(
+        &self,
+        _id: rizzdb_core::SequenceId,
+    ) -> Option<alloc::sync::Arc<rizzdb_core::SequenceDef>> {
         None
     }
     /// Resolves `name` (unqualified via `search_path` or schema-qualified) to a live user-defined

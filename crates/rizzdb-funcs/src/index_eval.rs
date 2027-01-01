@@ -131,6 +131,11 @@ impl ScalarExprView<IndexExpr> for IndexEvalCtx<'_> {
                     first_arg_array_elem,
                 }
             }
+            IndexExpr::RowCompare { .. }
+            | IndexExpr::RowInList { .. }
+            | IndexExpr::SequenceRef(_) => {
+                return Err(invalid("expression form not supported in index expression"));
+            }
         })
     }
 }

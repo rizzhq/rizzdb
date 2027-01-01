@@ -5,9 +5,6 @@
 //! query execution and expression-index evaluation (`rizzdb-funcs::index_eval`) share one
 //! evaluator without code duplication.
 
-use std::cmp::Ordering;
-
-use rizzdb_core::ast::CmpOp;
 use rizzdb_core::ctx::Resources;
 use rizzdb_core::{CastTarget, DataType, DepthBudget, Error, Result, Value};
 use rizzdb_sql::TypedExpr;
@@ -304,12 +301,12 @@ impl ScalarExprView<TypedExpr> for RowEvalCtx<'_> {
                     "unmaterialized subquery in typed expression evaluation",
                 ));
             }
-            TypedExpr::RowCompare { op, lhs, rhs } => {
-                ScalarNode::Value(eval_row_compare(self, *op, lhs, rhs, budget)?)
-            }
-            TypedExpr::RowInList { lhs, rows, negated } => {
-                ScalarNode::Value(eval_row_in_list(self, lhs, rows, *negated, budget)?)
-            }
+            TypedExpr::RowCompare { op, lhs, rhs } => ScalarNode::Value(
+                crate::funcs::eval_row_compare_tree(self, *op, lhs, rhs, budget)?,
+            ),
+            TypedExpr::RowInList { lhs, rows, negated } => ScalarNode::Value(
+                crate::funcs::eval_row_in_list_tree(self, lhs, rows, *negated, budget)?,
+            ),
             TypedExpr::RowInSet {
                 exprs,
                 values,
@@ -374,70 +371,4 @@ pub fn eval_row_with_budget(
         env,
     };
     eval_scalar_tree(&ctx, expr, budget)
-}
-
-#[inline(never)]
-fn eval_row_compare(
-    ctx: &RowEvalCtx<'_>,
-    op: CmpOp,
-    lhs: &[TypedExpr],
-    rhs: &[TypedExpr],
-    budget: DepthBudget,
-) -> Result<Value> {
-    for (l, r) in lhs.iter().zip(rhs.iter()) {
-        let lv = eval_scalar_tree(ctx, l, budget)?;
-        let rv = eval_scalar_tree(ctx, r, budget)?;
-        if matches!(lv, Value::Json(_)) || matches!(rv, Value::Json(_)) {
-            return Err(invalid("Json supports only = and <>"));
-        }
-        match lv.sql_cmp_mixed_in_tz(&rv, ctx.env.rc.time_zone())? {
-            None => return Ok(Value::Null),
-            Some(Ordering::Equal) => continue,
-            Some(ord) => return Ok(Value::Bool(op.holds(ord))),
-        }
-    }
-    Ok(Value::Bool(op.holds(Ordering::Equal)))
-}
-
-#[inline(never)]
-fn eval_row_in_list(
-    ctx: &RowEvalCtx<'_>,
-    lhs: &[TypedExpr],
-    rows: &[Vec<TypedExpr>],
-    negated: bool,
-    budget: DepthBudget,
-) -> Result<Value> {
-    let mut lhs_vals = Vec::with_capacity(lhs.len());
-    for ex in lhs {
-        lhs_vals.push(eval_scalar_tree(ctx, ex, budget)?);
-    }
-    let tz = ctx.env.rc.time_zone();
-    let mut list_saw_null = false;
-    for rhs_row in rows {
-        ctx.env.rc.check_cancel()?;
-        let mut row_saw_null = false;
-        let mut unequal = false;
-        for (lv, r_expr) in lhs_vals.iter().zip(rhs_row.iter()) {
-            let rv = eval_scalar_tree(ctx, r_expr, budget)?;
-            match lv.sql_cmp_mixed_in_tz(&rv, tz)? {
-                Some(Ordering::Equal) => {}
-                Some(_) => {
-                    unequal = true;
-                    break;
-                }
-                None => row_saw_null = true,
-            }
-        }
-        if !unequal {
-            if !row_saw_null {
-                return Ok(Value::Bool(!negated));
-            }
-            list_saw_null = true;
-        }
-    }
-    if list_saw_null {
-        Ok(Value::Null)
-    } else {
-        Ok(Value::Bool(negated))
-    }
 }

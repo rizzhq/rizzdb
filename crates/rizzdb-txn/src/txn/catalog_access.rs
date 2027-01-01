@@ -208,6 +208,26 @@ impl<'e> Txn<'e> {
         Some(base)
     }
 
+    /// Resolves a live persisted SQL sequence by its stable [`rizzdb_core::SequenceId`] in the
+    /// transaction's effective catalog, reflecting any uncommitted advances in this transaction.
+    pub fn sequence_by_id(
+        &self,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        let base = self
+            .catalog_view()
+            .catalog
+            .sequence_by_id(self.effective_catalog_version(), id)
+            .cloned()?;
+        if let Some(s) = self.state.staged_ddl.as_deref()
+            && let Ok(guard) = s.staged_seq_overrides.lock()
+            && let Some(def) = guard.get(&base.name)
+        {
+            return Some(Arc::new(def.clone()));
+        }
+        Some(base)
+    }
+
     /// Resolves `bare` within a single `schema` across tables, views, and sequences (shared
     /// per-schema namespace).
     pub fn resolve_catalog_object_in_schema(
@@ -317,7 +337,7 @@ impl<'e> Txn<'e> {
             let staged_touched = s.ops.iter().any(|op| match op {
                 rizzdb_log::CatalogChange::CreateSequence(d)
                 | rizzdb_log::CatalogChange::AlterSequence(d) => d.name == *name,
-                rizzdb_log::CatalogChange::DropSequence { name: n } => n == name,
+                rizzdb_log::CatalogChange::DropSequence { name: n, .. } => n == name,
                 _ => false,
             });
             if staged_touched {
@@ -365,7 +385,7 @@ impl<'e> Txn<'e> {
                         staged_drops.remove(&d.name);
                         staged_defs.insert(d.name.clone(), d.clone());
                     }
-                    rizzdb_log::CatalogChange::DropSequence { name } => {
+                    rizzdb_log::CatalogChange::DropSequence { name, .. } => {
                         staged_defs.remove(name);
                         staged_drops.insert(name.clone());
                     }

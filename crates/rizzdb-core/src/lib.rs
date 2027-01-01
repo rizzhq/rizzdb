@@ -171,8 +171,8 @@ pub use hash::{
     sip_hash_13, sip_hash_one,
 };
 pub use ids::{
-    CatalogVersion, ColumnId, EnumTypeId, IndexId, RowId, Snapshot, SnapshotInterval, TableId,
-    Timestamp, TxnId,
+    CatalogVersion, ColumnId, EnumTypeId, IndexId, RowId, SequenceId, Snapshot, SnapshotInterval,
+    TableId, Timestamp, TxnId,
 };
 pub use json::{
     JsonIndexEvent, JsonPathFilter, JsonPathProj, JsonScalarRef, JsonTape, JsonbMcv,
@@ -212,11 +212,13 @@ pub use scalar_op::{
     is_immutable_index_cast, is_immutable_index_cmp, is_immutable_index_func, is_volatile_func,
 };
 pub use schema::{
-    BitmapColumn, CheckConstraint, ColumnDef, ColumnTypeBound, CommentTarget, ENUM_SORT_STEP,
-    EnumDef, EnumLabel, EnumPlacement, Evolution, ForeignKeyAction, ForeignKeyConstraint,
-    IdentityKind, IndexArithOp, IndexDef, IndexExpr, IndexKey, IndexKind, MAX_BITMAP_COLUMNS,
-    MAX_CHAR_LEN, MAX_COMMENT_BYTES, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS,
-    MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES, MAX_KEY_COLUMNS, MAX_VARCHAR_LEN, ObjectName,
+    BitmapColumn, CatalogDeparseCtx, CatalogExpr, CheckConstraint, ColumnDef, ColumnTypeBound,
+    CommentTarget, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, Evolution, ExprContext,
+    ForeignKeyAction, ForeignKeyConstraint, IdentityKind, IndexArithOp, IndexDef, IndexExpr,
+    IndexKey, IndexKind, MAX_BITMAP_COLUMNS, MAX_CATALOG_EXPR_DEPTH, MAX_CATALOG_EXPR_NODES,
+    MAX_CHAR_LEN, MAX_COMMENT_BYTES, MAX_CONSTRAINT_EXPR_BYTES, MAX_ENUM_LABEL_BYTES,
+    MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES,
+    MAX_KEY_COLUMNS, MAX_TABLE_CONSTRAINT_EXPR_BYTES, MAX_VARCHAR_LEN, ObjectName,
     ParsedObjectName, Row, SchemaChange, SchemaConflictContract, SequenceDef, TableConstraints,
     TableDef, TableDefInput, TableStorage, ViewDef, ViewDep, validate_comment_text,
 };

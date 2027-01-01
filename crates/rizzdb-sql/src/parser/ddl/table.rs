@@ -71,7 +71,7 @@ impl<'a> Parser<'a> {
         let mut primary_key_name = None;
         let mut pk_clauses = 0usize;
         let mut default_exprs: Vec<(String, String)> = Vec::new();
-        let mut checks: Vec<CheckConstraint> = Vec::new();
+        let mut checks: Vec<ParsedCheckConstraint> = Vec::new();
         let mut unique_constraints: Vec<(Option<String>, Vec<String>)> = Vec::new();
         let mut foreign_keys: Vec<ParsedForeignKey> = Vec::new();
         let mut type_bounds: Vec<(String, ColumnTypeBound)> = Vec::new();
@@ -144,7 +144,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_expr()?;
                 let end = self.pos;
                 self.expect(&Token::RParen)?;
-                checks.push(CheckConstraint::new(
+                checks.push(ParsedCheckConstraint::new(
                     constraint_name,
                     self.slice_tokens(start, end),
                 ));
@@ -273,7 +273,7 @@ impl<'a> Parser<'a> {
                         let _ = self.parse_expr()?;
                         let end = self.pos;
                         self.expect(&Token::RParen)?;
-                        checks.push(CheckConstraint::new(
+                        checks.push(ParsedCheckConstraint::new(
                             col_constraint_name,
                             self.slice_tokens(start, end),
                         ));

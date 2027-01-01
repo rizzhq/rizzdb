@@ -323,8 +323,12 @@ pub enum BuiltinScalarOp {
     PgCollationIsVisible,
     /// `PG_ENCODING_TO_CHAR`
     PgEncodingToChar,
+    /// `PG_GET_CONSTRAINTDEF`
+    PgGetConstraintdef,
     /// `PG_GET_EXPR`
     PgGetExpr,
+    /// `PG_GET_INDEXDEF`
+    PgGetIndexdef,
     /// `PG_GET_SERIAL_SEQUENCE`
     PgGetSerialSequence,
     /// `PG_GET_STATISTICSOBJDEF_COLUMNS`
@@ -333,6 +337,8 @@ pub enum BuiltinScalarOp {
     PgGetTriggerdef,
     /// `PG_GET_USERBYID`
     PgGetUserbyid,
+    /// `PG_GET_VIEWDEF`
+    PgGetViewdef,
     /// `PG_ILIKE_ESCAPE`
     PgIlikeEscape,
     /// `PG_IN_LIST`
@@ -351,12 +357,18 @@ pub enum BuiltinScalarOp {
     PgIsUnknown,
     /// `PG_LIKE_ESCAPE`
     PgLikeEscape,
+    /// `PG_PARTITION_ANCESTORS`
+    PgPartitionAncestors,
     /// `PG_PARTITION_ROOT`
     PgPartitionRoot,
+    /// `PG_REGCLASS`
+    PgRegclass,
     /// `PG_REGEX_IMATCH`
     PgRegexImatch,
     /// `PG_REGEX_MATCH`
     PgRegexMatch,
+    /// `PG_REGTYPE`
+    PgRegtype,
     /// `PG_RELATION_IS_PUBLISHABLE`
     PgRelationIsPublishable,
     /// `PG_TABLE_IS_VISIBLE`
@@ -421,6 +433,12 @@ pub enum BuiltinScalarOp {
     ToJson,
     /// `TO_JSONB`
     ToJsonb,
+    /// `TO_REGCLASS`
+    ToRegclass,
+    /// `TO_REGNAMESPACE`
+    ToRegnamespace,
+    /// `TO_REGTYPE`
+    ToRegtype,
     /// `TO_TIMESTAMP`
     ToTimestamp,
     /// `TRANSLATE`
@@ -577,11 +595,14 @@ impl BuiltinScalarOp {
         Self::PgCmpAnyList,
         Self::PgCollationIsVisible,
         Self::PgEncodingToChar,
+        Self::PgGetConstraintdef,
         Self::PgGetExpr,
+        Self::PgGetIndexdef,
         Self::PgGetSerialSequence,
         Self::PgGetStatisticsobjdefColumns,
         Self::PgGetTriggerdef,
         Self::PgGetUserbyid,
+        Self::PgGetViewdef,
         Self::PgIlikeEscape,
         Self::PgInList,
         Self::PgIsFalse,
@@ -591,9 +612,12 @@ impl BuiltinScalarOp {
         Self::PgIsTrue,
         Self::PgIsUnknown,
         Self::PgLikeEscape,
+        Self::PgPartitionAncestors,
         Self::PgPartitionRoot,
+        Self::PgRegclass,
         Self::PgRegexImatch,
         Self::PgRegexMatch,
+        Self::PgRegtype,
         Self::PgRelationIsPublishable,
         Self::PgTableIsVisible,
         Self::PgTypeof,
@@ -626,6 +650,9 @@ impl BuiltinScalarOp {
         Self::ToDate,
         Self::ToJson,
         Self::ToJsonb,
+        Self::ToRegclass,
+        Self::ToRegnamespace,
+        Self::ToRegtype,
         Self::ToTimestamp,
         Self::Translate,
         Self::Trim,
@@ -765,11 +792,14 @@ impl BuiltinScalarOp {
             Self::PgCmpAnyList => "PG_CMP_ANY_LIST",
             Self::PgCollationIsVisible => "PG_COLLATION_IS_VISIBLE",
             Self::PgEncodingToChar => "PG_ENCODING_TO_CHAR",
+            Self::PgGetConstraintdef => "PG_GET_CONSTRAINTDEF",
             Self::PgGetExpr => "PG_GET_EXPR",
+            Self::PgGetIndexdef => "PG_GET_INDEXDEF",
             Self::PgGetSerialSequence => "PG_GET_SERIAL_SEQUENCE",
             Self::PgGetStatisticsobjdefColumns => "PG_GET_STATISTICSOBJDEF_COLUMNS",
             Self::PgGetTriggerdef => "PG_GET_TRIGGERDEF",
             Self::PgGetUserbyid => "PG_GET_USERBYID",
+            Self::PgGetViewdef => "PG_GET_VIEWDEF",
             Self::PgIlikeEscape => "PG_ILIKE_ESCAPE",
             Self::PgInList => "PG_IN_LIST",
             Self::PgIsFalse => "PG_IS_FALSE",
@@ -779,9 +809,12 @@ impl BuiltinScalarOp {
             Self::PgIsTrue => "PG_IS_TRUE",
             Self::PgIsUnknown => "PG_IS_UNKNOWN",
             Self::PgLikeEscape => "PG_LIKE_ESCAPE",
+            Self::PgPartitionAncestors => "PG_PARTITION_ANCESTORS",
             Self::PgPartitionRoot => "PG_PARTITION_ROOT",
+            Self::PgRegclass => "PG_REGCLASS",
             Self::PgRegexImatch => "PG_REGEX_IMATCH",
             Self::PgRegexMatch => "PG_REGEX_MATCH",
+            Self::PgRegtype => "PG_REGTYPE",
             Self::PgRelationIsPublishable => "PG_RELATION_IS_PUBLISHABLE",
             Self::PgTableIsVisible => "PG_TABLE_IS_VISIBLE",
             Self::PgTypeof => "PG_TYPEOF",
@@ -814,6 +847,9 @@ impl BuiltinScalarOp {
             Self::ToDate => "TO_DATE",
             Self::ToJson => "TO_JSON",
             Self::ToJsonb => "TO_JSONB",
+            Self::ToRegclass => "TO_REGCLASS",
+            Self::ToRegnamespace => "TO_REGNAMESPACE",
+            Self::ToRegtype => "TO_REGTYPE",
             Self::ToTimestamp => "TO_TIMESTAMP",
             Self::Translate => "TRANSLATE",
             Self::Trim => "TRIM",
@@ -842,9 +878,37 @@ impl BuiltinScalarOp {
         Some(Self::ALL[idx])
     }
 
+    /// Whether this operation reads or mutates catalog/session metadata via the catalog function
+    /// hook (`CATALOG_FUNCTIONS`).
+    #[must_use]
+    pub const fn is_catalog_func(self) -> bool {
+        matches!(
+            self,
+            Self::ColDescription
+                | Self::CurrentSchema
+                | Self::CurrentSchemas
+                | Self::Currval
+                | Self::Lastval
+                | Self::Nextval
+                | Self::ObjDescription
+                | Self::PgGetConstraintdef
+                | Self::PgGetIndexdef
+                | Self::PgGetSerialSequence
+                | Self::PgGetViewdef
+                | Self::PgPartitionAncestors
+                | Self::PgRegclass
+                | Self::PgRegtype
+                | Self::PgTableIsVisible
+                | Self::Setval
+                | Self::ToRegclass
+                | Self::ToRegnamespace
+                | Self::ToRegtype
+        )
+    }
+
     /// Whether `rizzdb_funcs::eval_scalar` implements this operation directly (`COALESCE` is
-    /// evaluated lazily by the expression tree evaluator; sequence/clock functions are handled by
-    /// catalog/session hooks or reserved as volatile names).
+    /// evaluated lazily by the expression tree evaluator; sequence/clock/catalog functions are
+    /// handled by catalog/session hooks or reserved as volatile names).
     #[must_use]
     pub const fn is_eval_scalar(self) -> bool {
         !matches!(
@@ -854,9 +918,18 @@ impl BuiltinScalarOp {
                 | Self::Currval
                 | Self::Lastval
                 | Self::Nextval
+                | Self::PgGetConstraintdef
+                | Self::PgGetIndexdef
+                | Self::PgGetViewdef
+                | Self::PgPartitionAncestors
+                | Self::PgRegclass
+                | Self::PgRegtype
                 | Self::Random
                 | Self::Setval
                 | Self::Timeofday
+                | Self::ToRegclass
+                | Self::ToRegnamespace
+                | Self::ToRegtype
         )
     }
 
@@ -1023,17 +1096,23 @@ impl BuiltinScalarOp {
             | Self::PgCmpAnyList
             | Self::PgCollationIsVisible
             | Self::PgEncodingToChar
+            | Self::PgGetConstraintdef
             | Self::PgGetExpr
+            | Self::PgGetIndexdef
             | Self::PgGetSerialSequence
             | Self::PgGetStatisticsobjdefColumns
             | Self::PgGetTriggerdef
             | Self::PgGetUserbyid
+            | Self::PgGetViewdef
             | Self::PgIlikeEscape
             | Self::PgInList
             | Self::PgLikeEscape
+            | Self::PgPartitionAncestors
             | Self::PgPartitionRoot
+            | Self::PgRegclass
             | Self::PgRegexImatch
             | Self::PgRegexMatch
+            | Self::PgRegtype
             | Self::PgRelationIsPublishable
             | Self::PgTableIsVisible
             | Self::PgTypeof
@@ -1066,6 +1145,9 @@ impl BuiltinScalarOp {
             | Self::ToDate
             | Self::ToJson
             | Self::ToJsonb
+            | Self::ToRegclass
+            | Self::ToRegnamespace
+            | Self::ToRegtype
             | Self::ToTimestamp
             | Self::Translate
             | Self::Trim
@@ -1127,12 +1209,18 @@ impl BuiltinScalarOp {
             | Self::PgBackendPid
             | Self::PgCollationIsVisible
             | Self::PgEncodingToChar
+            | Self::PgGetConstraintdef
             | Self::PgGetExpr
+            | Self::PgGetIndexdef
             | Self::PgGetSerialSequence
             | Self::PgGetStatisticsobjdefColumns
             | Self::PgGetTriggerdef
             | Self::PgGetUserbyid
+            | Self::PgGetViewdef
+            | Self::PgPartitionAncestors
             | Self::PgPartitionRoot
+            | Self::PgRegclass
+            | Self::PgRegtype
             | Self::PgRelationIsPublishable
             | Self::PgTableIsVisible
             | Self::PgTypeof
@@ -1143,6 +1231,9 @@ impl BuiltinScalarOp {
             | Self::ToDate
             | Self::ToJson
             | Self::ToJsonb
+            | Self::ToRegclass
+            | Self::ToRegnamespace
+            | Self::ToRegtype
             | Self::Version => ScalarVolatility::Stable,
 
             // --- Conditionally IMMUTABLE temporal operations ---

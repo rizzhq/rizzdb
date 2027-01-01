@@ -266,9 +266,9 @@ impl<'a> Parser<'a> {
             self.expect(&Token::RParen)?;
             let validated = self.parse_optional_not_valid()?;
             return Ok(AlterTableOp::AddCheck {
-                check: CheckConstraint {
+                check: ParsedCheckConstraint {
                     name,
-                    expr: self.slice_tokens(start, end),
+                    expr_sql: self.slice_tokens(start, end),
                     validated,
                 },
             });
@@ -399,7 +399,7 @@ impl<'a> Parser<'a> {
                 let _ = self.parse_expr()?;
                 let end = self.pos;
                 self.expect(&Token::RParen)?;
-                inline_checks.push(CheckConstraint::new(
+                inline_checks.push(ParsedCheckConstraint::new(
                     col_constraint_name,
                     self.slice_tokens(start, end),
                 ));

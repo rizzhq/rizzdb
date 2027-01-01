@@ -41,8 +41,6 @@ mod enums;
 mod objects;
 mod table;
 
-use commit::default_expr_references_sequence;
-
 /// Maximum number of DDL operations buffered inside a single explicit transaction, bounding
 /// `StagedCatalog` overlay clones and ephemeral authorities before commit.
 pub(super) const MAX_STAGED_DDL_OPS: usize = 256;
@@ -63,10 +61,15 @@ pub(crate) struct StagedCatalog {
     /// Number of committed indexes at `base_version` (IDs `>= base_index_count` were created in
     /// this transaction).
     pub(crate) base_index_count: u32,
+    /// Number of committed sequences at `base_version` (IDs `>= base_sequence_count` were created
+    /// in this transaction).
+    pub(crate) base_sequence_count: u32,
     /// Next virtual `TableId` to allocate.
     pub(crate) next_table_id: u32,
     /// Next virtual `IndexId` to allocate.
     pub(crate) next_index_id: u32,
+    /// Next virtual `SequenceId` to allocate.
+    pub(crate) next_sequence_id: u32,
     /// Next virtual `EnumTypeId` to allocate (`docs/internals/sql-and-types.md`).
     pub(crate) next_enum_id: u32,
     /// Ordered sequence of staged atomic `CatalogChange` ops to commit in one WAL record.
@@ -139,6 +142,7 @@ pub(crate) struct DdlUndoMark {
     version: CatalogVersion,
     next_table_id: u32,
     next_index_id: u32,
+    next_sequence_id: u32,
     next_enum_id: u32,
     added_created_tables: Vec<TableId>,
     added_unique_table: Option<TableId>,
@@ -228,21 +232,25 @@ impl<'e> Txn<'e> {
             .expect("staged IndexId offset fits committed namespace")
     }
 
-    /// Remaps every transaction-local staged `TableId` and `IndexId` (`STAGED_ID_BIT | k`) to its
-    /// dense committed ID (`base_count + k`) across all transaction and overlay structures at the
-    /// start of `commit_with_ddl` (before `prepare_dml_payload()`).
+    /// Remaps every transaction-local staged `TableId`, `IndexId`, and `SequenceId`
+    /// (`STAGED_ID_BIT | k`) to its dense committed ID (`base_count + k`) across all transaction
+    /// and overlay structures at the start of `commit_with_ddl` (before `prepare_dml_payload()`).
     pub(super) fn remap_staged_ids_to_committed(&mut self) -> Result<()> {
-        let (base_t, base_i) = {
+        let (base_t, base_i, base_s) = {
             let staged = self
                 .state
                 .staged_ddl
                 .as_deref()
                 .expect("remap_staged_ids_to_committed requires staged_ddl");
-            (staged.base_table_count, staged.base_index_count)
+            (
+                staged.base_table_count,
+                staged.base_index_count,
+                staged.base_sequence_count,
+            )
         };
         let overflow = || Error::InvalidSchema {
             kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
-            message: "committed table or index identifier space exhausted".to_owned(),
+            message: "committed table, index, or sequence identifier space exhausted".to_owned(),
         };
 
         // 1. Remap `StagedCatalog` structures.
@@ -253,12 +261,13 @@ impl<'e> Txn<'e> {
                 .as_deref_mut()
                 .expect("staged_ddl checked above");
             for op in &mut staged.ops {
-                op.remap_staged_ids(base_t, base_i).ok_or_else(overflow)?;
+                op.remap_staged_ids(base_t, base_i, base_s)
+                    .ok_or_else(overflow)?;
             }
             staged
                 .overlay
                 .catalog
-                .remap_staged_ids(base_t, base_i)
+                .remap_staged_ids(base_t, base_i, base_s)
                 .ok_or_else(overflow)?;
 
             let mut new_tables = BTreeMap::new();
@@ -291,7 +300,7 @@ impl<'e> Txn<'e> {
             }
             if let Ok(mut overrides) = staged.staged_seq_overrides.lock() {
                 for def in overrides.values_mut() {
-                    def.remap_staged_ids(base_t).ok_or_else(overflow)?;
+                    def.remap_staged_ids(base_t, base_s).ok_or_else(overflow)?;
                 }
             }
             for t in &mut staged.validated_fk_parents {
@@ -505,6 +514,13 @@ impl<'e> Txn<'e> {
                 .map(|e| e.def.id.get().saturating_add(1))
                 .max()
                 .unwrap_or(0);
+            let base_sequence_count = overlay
+                .catalog
+                .sequences
+                .iter()
+                .map(|e| e.id.get().saturating_add(1))
+                .max()
+                .unwrap_or(0);
             let base_enum_count = overlay
                 .catalog
                 .enums
@@ -519,8 +535,10 @@ impl<'e> Txn<'e> {
                 base_version,
                 base_table_count,
                 base_index_count,
+                base_sequence_count,
                 next_table_id: TableId::STAGED_ID_BIT,
                 next_index_id: IndexId::STAGED_ID_BIT,
+                next_sequence_id: rizzdb_core::SequenceId::STAGED_ID_BIT,
                 next_enum_id: base_enum_count,
                 ops: Vec::new(),
                 created_tables: BTreeSet::new(),
@@ -574,6 +592,7 @@ impl<'e> Txn<'e> {
             version: s.version,
             next_table_id: s.next_table_id,
             next_index_id: s.next_index_id,
+            next_sequence_id: s.next_sequence_id,
             next_enum_id: s.next_enum_id,
             added_created_tables: Vec::new(),
             added_unique_table: None,
@@ -620,6 +639,7 @@ impl<'e> Txn<'e> {
         let prev_next_index = mark.next_index_id;
         s.next_table_id = prev_next_table;
         s.next_index_id = prev_next_index;
+        s.next_sequence_id = mark.next_sequence_id;
         s.next_enum_id = mark.next_enum_id;
         s.overlay.tables.retain(|id, _| id.get() < prev_next_table);
         for t in mark.added_created_tables {

@@ -261,6 +261,13 @@ impl CatalogFnSnapshot {
             snap.seq_state = std::sync::Arc::clone(stmt.seq_state());
         }
         let enum_lookup = |id: rizzdb_core::EnumTypeId| reader.enum_def(id);
+        let seq_by_id: FxMap<rizzdb_core::SequenceId, std::sync::Arc<rizzdb_core::SequenceDef>> =
+            sequences
+                .iter()
+                .map(|s| (s.id, std::sync::Arc::clone(s)))
+                .collect();
+        let seq_lookup = |id: rizzdb_core::SequenceId| seq_by_id.get(&id).cloned();
+        let deparse_ctx = rizzdb_core::CatalogDeparseCtx::new(&enum_lookup, &seq_lookup);
         for def in &tables {
             let oid = table_oid(def.id);
             snap.rel_schemas.insert(oid, def.name.clone());
@@ -301,10 +308,16 @@ impl CatalogFnSnapshot {
                 }
             }
             for (k, chk) in def.constraints.checks.iter().enumerate() {
-                let def_str = if chk.validated {
-                    format!("CHECK ({})", chk.expr)
+                let rendered = chk.expr.format_sql_with_ctx(Some(def), deparse_ctx);
+                let body = if chk.expr.has_outer_parens() {
+                    rendered
                 } else {
-                    format!("CHECK ({}) NOT VALID", chk.expr)
+                    format!("({rendered})")
+                };
+                let def_str = if chk.validated {
+                    format!("CHECK {body}")
+                } else {
+                    format!("CHECK {body} NOT VALID")
                 };
                 snap.constraint_defs
                     .insert(check_con_oid(def.id, k), def_str);

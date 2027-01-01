@@ -4,9 +4,8 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
-mod check_sql;
+pub mod catalog_expr;
 mod comment;
-pub mod index_expr;
 mod object_name;
 mod objects;
 #[cfg(test)]
@@ -21,20 +20,16 @@ use crate::key::Key;
 use crate::value::Value;
 
 pub use crate::types::DataType;
-pub use comment::{CommentTarget, MAX_COMMENT_BYTES, validate_comment_text};
-pub use index_expr::{
-    IndexArithOp, IndexExpr, IndexKey, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES,
+pub use catalog_expr::{
+    CatalogDeparseCtx, CatalogExpr, ExprContext, IndexArithOp, IndexExpr, IndexKey,
+    MAX_CATALOG_EXPR_DEPTH, MAX_CATALOG_EXPR_NODES, MAX_INDEX_EXPR_DEPTH, MAX_INDEX_EXPR_NODES,
 };
+pub use comment::{CommentTarget, MAX_COMMENT_BYTES, validate_comment_text};
 pub use object_name::{ObjectName, ParsedObjectName};
 pub use objects::{
     BitmapColumn, ENUM_SORT_STEP, EnumDef, EnumLabel, EnumPlacement, IdentityKind, IndexDef,
     IndexKind, MAX_BITMAP_COLUMNS, MAX_ENUM_LABEL_BYTES, MAX_ENUM_LABELS, MAX_INDEX_COLUMNS, Row,
     SequenceDef, ViewDef, ViewDep,
-};
-
-use check_sql::{
-    check_evolved_default_len, check_expr_references_column, check_total_constraint_expr_bytes,
-    evolved_default_bytes, rewrite_check_column_ident,
 };
 
 /// The most columns a primary key can have (docs/internals/storage-and-wal.md).
@@ -45,6 +40,47 @@ pub const MAX_CONSTRAINT_EXPR_BYTES: usize = 16 * 1024;
 
 /// Maximum combined byte length of all persisted constraint and default payloads on one table.
 pub const MAX_TABLE_CONSTRAINT_EXPR_BYTES: usize = 64 * 1024;
+
+fn total_constraint_expr_bytes(def: &TableDef) -> usize {
+    let mut total = 0usize;
+    for expr in def.constraints.default_exprs.values() {
+        total = total.saturating_add(expr.estimated_bytes());
+    }
+    for default in def.evolution.defaults.values() {
+        total = total.saturating_add(default.evolved_default_bytes());
+    }
+    for ck in &def.constraints.checks {
+        total = total.saturating_add(ck.expr.estimated_bytes());
+    }
+    total
+}
+
+fn check_total_constraint_expr_bytes(def: &TableDef) -> Result<()> {
+    if total_constraint_expr_bytes(def) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
+            message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_evolved_default_len(def: &TableDef, default: &Value) -> Result<()> {
+    let len = default.evolved_default_bytes();
+    if len > MAX_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
+            message: "column default value exceeds maximum length (16 KiB)".to_owned(),
+        });
+    }
+    if total_constraint_expr_bytes(def).saturating_add(len) > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
+        return Err(Error::InvalidSchema {
+            kind: crate::SchemaErrorKind::InvalidDefinition,
+            message: "table constraint expressions exceed maximum total length (64 KiB)".to_owned(),
+        });
+    }
+    Ok(())
+}
 
 /// A column definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,13 +93,13 @@ pub struct ColumnDef {
     pub nullable: bool,
 }
 
-/// A persisted SQL `CHECK` constraint on a table (docs/internals/mvcc-and-transactions.md).
+/// A persisted ID-bound SQL `CHECK` constraint on a table (`docs/internals/mvcc-and-transactions.md`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckConstraint {
     /// Optional explicit constraint name (`CONSTRAINT name CHECK (...)`).
     pub name: Option<String>,
-    /// SQL boolean expression text evaluated on every inserted or updated row.
-    pub expr: String,
+    /// ID-bound boolean expression IR evaluated on every inserted or updated row.
+    pub expr: CatalogExpr,
     /// Whether existing rows have been validated against this constraint (`pg_constraint.convalidated`).
     /// `false` when added with `NOT VALID` until `VALIDATE CONSTRAINT` succeeds.
     pub validated: bool,
@@ -72,7 +108,7 @@ pub struct CheckConstraint {
 impl CheckConstraint {
     /// Creates a validated `CHECK` constraint.
     #[must_use]
-    pub fn new(name: Option<String>, expr: String) -> Self {
+    pub fn new(name: Option<String>, expr: CatalogExpr) -> Self {
         Self {
             name,
             expr,
@@ -350,8 +386,8 @@ impl ColumnTypeBound {
 /// Persisted SQL table defaults, type bounds, and constraints (docs/internals/mvcc-and-transactions.md).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableConstraints {
-    /// Per-column SQL `DEFAULT <expr>` text keyed by [`ColumnId`].
-    pub default_exprs: BTreeMap<ColumnId, String>,
+    /// Per-column ID-bound SQL `DEFAULT <expr>` IR keyed by [`ColumnId`].
+    pub default_exprs: BTreeMap<ColumnId, CatalogExpr>,
     /// Table-level and column-level `CHECK (...)` constraints.
     pub checks: Vec<CheckConstraint>,
     /// Table-level and column-level `FOREIGN KEY (...) REFERENCES ...` constraints.
@@ -471,8 +507,8 @@ pub enum SchemaChange {
     SetColumnDefault {
         /// Target column slot.
         column: ColumnId,
-        /// Persisted SQL default expression text.
-        expr: String,
+        /// Persisted ID-bound default expression IR.
+        expr: CatalogExpr,
     },
     /// `ALTER TABLE ... ADD [CONSTRAINT name] CHECK (...) [NOT VALID]` (docs/internals/mvcc-and-transactions.md amendment).
     AddCheck {
@@ -593,8 +629,13 @@ impl SchemaChange {
         self.conflict_contract(TableId::ZERO).changes_physical_shape
     }
 
-    /// Remaps any staged [`TableId`] embedded in `self` to its dense committed ID.
-    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+    /// Remaps any staged [`TableId`] or [`crate::SequenceId`] embedded in `self` to its dense
+    /// committed ID.
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
         match self {
             SchemaChange::DropForeignKeysReferencing { parent_table } => {
                 *parent_table = parent_table.remap_staged(base_table_count)?;
@@ -602,14 +643,18 @@ impl SchemaChange {
             SchemaChange::AddForeignKey { fk } => {
                 fk.parent_table = fk.parent_table.remap_staged(base_table_count)?;
             }
+            SchemaChange::SetColumnDefault { expr, .. } => {
+                expr.remap_staged_ids(base_sequence_count)?;
+            }
+            SchemaChange::AddCheck { check } => {
+                check.expr.remap_staged_ids(base_sequence_count)?;
+            }
             SchemaChange::AddColumn { .. }
             | SchemaChange::AddColumnBounded { .. }
             | SchemaChange::RenameColumn { .. }
             | SchemaChange::DropColumn { .. }
             | SchemaChange::DropColumnDefault { .. }
             | SchemaChange::RenameTable { .. }
-            | SchemaChange::SetColumnDefault { .. }
-            | SchemaChange::AddCheck { .. }
             | SchemaChange::DropCheck { .. }
             | SchemaChange::DropForeignKey { .. }
             | SchemaChange::RenameConstraint { .. }
@@ -642,15 +687,27 @@ impl TableStorage {
 }
 
 impl TableDef {
-    /// Remaps any staged [`TableId`] or [`IndexId`] inside `self` (its own ID,
-    /// `primary_key_index`, and foreign-key `parent_table` references) to dense committed IDs.
-    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+    /// Remaps any staged [`TableId`], [`IndexId`], or [`crate::SequenceId`] inside `self` (its
+    /// own ID, `primary_key_index`, foreign-key `parent_table` references, and `SequenceRef`s
+    /// inside `default_exprs` and `checks`) to dense committed IDs.
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_index_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
         self.id = self.id.remap_staged(base_table_count)?;
         if let Some(pk) = &mut self.primary_key_index {
             *pk = pk.remap_staged(base_index_count)?;
         }
         for fk in &mut self.constraints.foreign_keys {
             fk.parent_table = fk.parent_table.remap_staged(base_table_count)?;
+        }
+        for expr in self.constraints.default_exprs.values_mut() {
+            expr.remap_staged_ids(base_sequence_count)?;
+        }
+        for ck in &mut self.constraints.checks {
+            ck.expr.remap_staged_ids(base_sequence_count)?;
         }
         Some(())
     }
@@ -865,22 +922,9 @@ impl TableDef {
                 if !name_free(name, Some(*column)) {
                     return dup_col(format!("column name {name:?} empty or taken"));
                 }
-                let old_name = next.columns[column.index()].name.clone();
-                let live_cols: Vec<(&str, DataType)> = self
-                    .live_columns()
-                    .map(|(_, c)| (c.name.as_str(), c.data_type))
-                    .collect();
+                // `CheckConstraint.expr` binds columns by durable `ColumnId`, so renaming a
+                // column requires zero constraint expression rewriting.
                 next.columns[column.index()].name.clone_from(name);
-                for ck in &mut next.constraints.checks {
-                    ck.expr = rewrite_check_column_ident(
-                        &ck.expr,
-                        self.name.name(),
-                        &live_cols,
-                        &old_name,
-                        name,
-                    )?;
-                }
-                check_total_constraint_expr_bytes(&next)?;
             }
             SchemaChange::DropColumn { column } => {
                 if !live(*column) {
@@ -890,13 +934,12 @@ impl TableDef {
                     return invalid("a primary key column cannot be dropped".into());
                 }
                 let col_name = &self.columns[column.index()].name;
-                let live_cols: Vec<(&str, DataType)> = self
-                    .live_columns()
-                    .map(|(_, c)| (c.name.as_str(), c.data_type))
-                    .collect();
-                if self.constraints.checks.iter().any(|ck| {
-                    check_expr_references_column(&ck.expr, self.name.name(), &live_cols, col_name)
-                }) {
+                if self
+                    .constraints
+                    .checks
+                    .iter()
+                    .any(|ck| ck.expr.references_column(*column))
+                {
                     return Err(Error::DependentObjectsStillExist {
                         message: format!(
                             "cannot drop column {col_name:?} because a CHECK constraint depends on it"
@@ -930,6 +973,12 @@ impl TableDef {
                 if !live(*column) {
                     return invalid(format!("no live column {column}"));
                 }
+                expr.validate_in_context(ExprContext::Default, None)?;
+                if expr.estimated_bytes() > MAX_CONSTRAINT_EXPR_BYTES {
+                    return invalid(
+                        "column default expression exceeds maximum length (16 KiB)".into(),
+                    );
+                }
                 next.constraints.dropped_defaults.remove(column);
                 next.constraints.default_exprs.insert(*column, expr.clone());
                 check_total_constraint_expr_bytes(&next)?;
@@ -959,6 +1008,14 @@ impl TableDef {
                             ),
                         ));
                     }
+                }
+                check
+                    .expr
+                    .validate_in_context(ExprContext::Check, Some(self))?;
+                if check.expr.estimated_bytes() > MAX_CONSTRAINT_EXPR_BYTES {
+                    return invalid(
+                        "CHECK constraint expression exceeds maximum length (16 KiB)".into(),
+                    );
                 }
                 next.constraints.checks.push(check.clone());
                 check_total_constraint_expr_bytes(&next)?;
@@ -1181,32 +1238,31 @@ impl TableDef {
             if col.index() >= self.columns.len() || self.is_dropped(col) {
                 return invalid("default expression references invalid or dropped column");
             }
-            if expr.trim().is_empty() {
-                return invalid("empty column default expression");
-            }
-            if expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
+            expr.validate_in_context(ExprContext::Default, None)?;
+            let len = expr.estimated_bytes();
+            if len > MAX_CONSTRAINT_EXPR_BYTES {
                 return invalid("column default expression exceeds maximum length (16 KiB)");
             }
-            total_expr_bytes = total_expr_bytes.saturating_add(expr.len());
+            total_expr_bytes = total_expr_bytes.saturating_add(len);
         }
         for (&col, default) in &self.evolution.defaults {
             if col.index() >= self.columns.len() {
                 return invalid("evolved default references invalid column");
             }
-            let len = evolved_default_bytes(default);
+            let len = default.evolved_default_bytes();
             if len > MAX_CONSTRAINT_EXPR_BYTES {
                 return invalid("column default value exceeds maximum length (16 KiB)");
             }
             total_expr_bytes = total_expr_bytes.saturating_add(len);
         }
         for ck in &self.constraints.checks {
-            if ck.expr.trim().is_empty() {
-                return invalid("empty CHECK constraint expression");
-            }
-            if ck.expr.len() > MAX_CONSTRAINT_EXPR_BYTES {
+            ck.expr
+                .validate_in_context(ExprContext::Check, Some(self))?;
+            let len = ck.expr.estimated_bytes();
+            if len > MAX_CONSTRAINT_EXPR_BYTES {
                 return invalid("CHECK constraint expression exceeds maximum length (16 KiB)");
             }
-            total_expr_bytes = total_expr_bytes.saturating_add(ck.expr.len());
+            total_expr_bytes = total_expr_bytes.saturating_add(len);
         }
         if total_expr_bytes > MAX_TABLE_CONSTRAINT_EXPR_BYTES {
             return invalid("table constraint expressions exceed maximum total length (64 KiB)");

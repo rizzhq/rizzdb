@@ -56,9 +56,9 @@ are optional (`0..=16` columns) and consolidated onto the ordered unique index m
   `multi_prefix_probe` in `rizzdb-lsm` without a `MergeCursor`. Direct-run `bulk_load` builds `Tree::Index(pk_id)`
   runs directly when no secondary indexes exist. Encoded PKs cap at `MAX_ENCODED_KEY_BYTES - ROW_SUFFIX = 16,376`
   bytes (`16 KiB - 8`). `MANIFEST_V10_MAGIC` (`RZMAN\0\0\x0a`), WAL `SEGMENT_FORMAT = 9`, and payload
-  `FORMAT_VERSION = 9` persist `primary_key_index` and structured `(schema, name)` catalog names
-  (with bare `IndexDef::name` scoped by parent table schema); older directories fail with
-  `Error::UnsupportedFormat`.
+  `FORMAT_VERSION = 10` persist `primary_key_index`, structured `(schema, name)` catalog names
+  (with bare `IndexDef::name` scoped by parent table schema), first-class `SequenceId`, and unified
+  `CatalogExpr` IR; older directories fail with `Error::UnsupportedFormat`.
 
 ## 3. Ordered Secondary Indexes
 
@@ -109,14 +109,16 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
 ### Partial & Expression Ordered Indexes
 
 `IndexKind::Ordered` carries `keys: Vec<IndexKey>`, `desc: Vec<bool>`, `unique: bool`, and
-`predicate: Option<IndexExpr>`, where `IndexKey` is `Column(ColumnId)` or
-`Expr { expr: IndexExpr, data_type: DataType }` ([`crates/rizzdb-core/src/schema/index_expr.rs`](../../crates/rizzdb-core/src/schema/index_expr.rs)):
+`predicate: Option<IndexExpr>`, where `IndexExpr` is an alias for unified `CatalogExpr` and `IndexKey` is
+`Column(ColumnId)` or `Expr { expr: IndexExpr, data_type: DataType }`
+([`crates/rizzdb-core/src/schema/catalog_expr/mod.rs`](../../crates/rizzdb-core/src/schema/catalog_expr/mod.rs)):
 
-- **Typed `#![no_std]` IR & `IMMUTABLE` purity (`42P17`):** `IndexExpr` binds stable `ColumnId`s (never SQL
-  text) and typed `BuiltinScalarOp` variants ([`crates/rizzdb-core/src/scalar_op.rs`](../../crates/rizzdb-core/src/scalar_op.rs)), preserving
-  `RENAME`/`DROP COLUMN`, `TRUNCATE`, and `ALTER TABLE` slot remapping while encoding identically on the
-  wire as canonical uppercase names (`CATALOG_KIND_VERSION_14`;
-  [ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
+- **Typed `#![no_std]` IR & `IMMUTABLE` purity (`42P17`):** `CatalogExpr` binds stable `ColumnId`s,
+  `EnumVal` (`EnumTypeId` + `sort_order`), `SequenceId` (for `CHECK`/`DEFAULT`), and typed `BuiltinScalarOp`
+  variants ([`crates/rizzdb-core/src/scalar_op.rs`](../../crates/rizzdb-core/src/scalar_op.rs)), preserving
+  `RENAME`/`DROP COLUMN`, `ALTER TYPE RENAME`, `TRUNCATE`, and `ALTER TABLE` slot remapping while encoding
+  identically on the wire as canonical uppercase names (`ExprContext::Index` forbids tags `14..=16` and
+  volatile/catalog ops; [ADR-0020](../adr/0020-stable-column-ids-and-schema-evolution.md),
   [ADR-0058](../adr/0058-layered-sql-dialect-postgresql-compatibility.md)). Bounds:
   `MAX_INDEX_EXPR_DEPTH = 64`, `MAX_INDEX_EXPR_NODES = 256`; bare `(col)` normalizes to `IndexKey::Column`;
   expression keys encode as nullable `IndexColumn`s. One exhaustive `#![no_std]` volatility classifier
@@ -125,10 +127,10 @@ at every snapshot `ts` — **no row recheck is needed**. Corrupt index runs fail
   `STABLE`/`VOLATILE` functions, session-timezone casts/comparisons/array coercions, and `EnumDef`-label
   casts (including implicit text formatting inside `QUOTE_IDENT` and `||`) with
   `SchemaErrorKind::InvalidObjectDefinition`
-  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb_funcs::index_eval` and
-  `rizzdb_exec::expr` share one generic tree evaluator (`rizzdb_funcs::expr_eval::eval_scalar_tree`)
-  over `&dyn Resources` (fixed-UTC catalog-free `PURE_RC` for indexes, carrying static table column
-  types for `ARRAY[null_array_col]` `2202E` parity).
+  ([ADR-0125](../adr/0125-typed-queryerrorkind-cancelkind-and-single.md)). `rizzdb_funcs::index_eval`,
+  `rizzdb_funcs::catalog_eval`, and `rizzdb_exec::expr` share one generic tree evaluator
+  (`rizzdb_funcs::expr_eval::eval_scalar_tree`) over `&dyn Resources` (fixed-UTC catalog-free `PURE_RC` for
+  indexes, carrying static table column types for `ARRAY[null_array_col]` `2202E` parity).
 - **Predicate-first maintenance & WAL codec:** `predicate` runs before key expressions; `FALSE`/`NULL` skips
   key evaluation, length checks, and uniqueness claims (releasing claims on `TRUE -> FALSE/NULL`).
   `IndexDef::referenced_columns()` drives `Patch` tracking, blob resolution

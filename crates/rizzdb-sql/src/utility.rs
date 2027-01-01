@@ -5,9 +5,30 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
-use rizzdb_core::{
-    CheckConstraint, ColumnTypeBound, ForeignKeyAction, ParsedObjectName, TableStorage, Value,
-};
+use rizzdb_core::{ColumnTypeBound, ForeignKeyAction, ParsedObjectName, TableStorage, Value};
+
+/// A parsed `CHECK (...)` constraint before catalog/column binding into [`rizzdb_core::CheckConstraint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCheckConstraint {
+    /// Optional explicit constraint name (`CONSTRAINT name CHECK (...)`).
+    pub name: Option<String>,
+    /// Verbatim SQL boolean expression inside `CHECK (...)`.
+    pub expr_sql: String,
+    /// `true` when validated (default); `false` for `NOT VALID`.
+    pub validated: bool,
+}
+
+impl ParsedCheckConstraint {
+    /// Creates a validated parsed `CHECK` constraint.
+    #[must_use]
+    pub fn new(name: Option<String>, expr_sql: String) -> Self {
+        Self {
+            name,
+            expr_sql,
+            validated: true,
+        }
+    }
+}
 
 /// A statement that changes or maintains the catalog rather than reading or writing rows.
 #[derive(Clone, Debug, PartialEq)]
@@ -291,7 +312,7 @@ pub struct CreateTable {
     /// Each column's `DEFAULT` expression, as SQL text.
     pub default_exprs: Vec<(String, String)>,
     /// The `CHECK` constraints.
-    pub checks: Vec<CheckConstraint>,
+    pub checks: Vec<ParsedCheckConstraint>,
     /// The `UNIQUE` constraints: an optional name and the column names.
     pub unique_constraints: Vec<(Option<String>, Vec<String>)>,
     /// The `FOREIGN KEY` constraints.
@@ -394,7 +415,7 @@ pub struct AlterAddColumn {
     /// Inline `UNIQUE` constraints on the added column (optional constraint name).
     pub inline_uniques: Vec<Option<String>>,
     /// Inline `CHECK` constraints on the added column.
-    pub inline_checks: Vec<CheckConstraint>,
+    pub inline_checks: Vec<ParsedCheckConstraint>,
     /// Inline `REFERENCES` foreign key constraints on the added column.
     pub inline_foreign_keys: Vec<ParsedForeignKey>,
 }
@@ -468,7 +489,7 @@ pub enum AlterTableOp {
     /// `ADD [CONSTRAINT name] CHECK (expr) [NOT VALID]`.
     AddCheck {
         /// The check constraint (carries `validated`).
-        check: CheckConstraint,
+        check: ParsedCheckConstraint,
     },
     /// `ADD [CONSTRAINT name] UNIQUE (cols...)`.
     AddUnique {

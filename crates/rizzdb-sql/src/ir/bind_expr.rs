@@ -448,21 +448,19 @@ impl<'a, C: CatalogLookup> SqlBinder<'a, C> {
             let parsed_seq = rizzdb_core::ParsedObjectName::parse_sql_ident(&seq_name);
             // Qualify unqualified sequence-name string literals at bind time so later
             // `search_path` changes cannot redirect view evaluation to a different schema.
-            let resolved_obj = self.catalog.resolve_sequence(&parsed_seq);
+            let resolved_seq = self.catalog.resolve_sequence(&parsed_seq);
             if parsed_seq.schema.is_none()
-                && let Some(ref obj) = resolved_obj
+                && let Some(ref seq) = resolved_seq
             {
                 let qualified_ident =
-                    crate::quote_qualified_ident_if_needed(obj.schema(), obj.name());
+                    crate::quote_qualified_ident_if_needed(seq.name.schema(), seq.name.name());
                 let qualified = format!("'{}'", qualified_ident.replace('\'', "''"));
                 let span = arg0_str_span.map(|(s, e)| (s as usize, e as usize));
                 self.record_star_expansion(span, qualified);
             }
-            let dep_name = resolved_obj.unwrap_or_else(|| match parsed_seq.schema {
-                Some(sch) => rizzdb_core::ObjectName::new(sch, parsed_seq.name),
-                None => rizzdb_core::ObjectName::in_public(parsed_seq.name),
-            });
-            self.record_dep(ViewDep::Sequence { name: dep_name });
+            if let Some(seq) = resolved_seq {
+                self.record_dep(ViewDep::Sequence { id: seq.id });
+            }
         }
         if matches!(name, "COALESCE" | "GREATEST" | "LEAST") {
             check_branch_types(name, &bound_args)?;

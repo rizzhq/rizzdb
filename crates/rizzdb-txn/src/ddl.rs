@@ -81,6 +81,7 @@ impl EngineInner {
             change: CatalogChange::AlterSequence(updated.clone()),
         });
         self.ddl_append(&mut section, &record, "sequence advance")?;
+        let seq_id = updated.id;
         let key = updated.name.clone();
         let def = std::sync::Arc::new(updated);
         let prev = {
@@ -92,6 +93,7 @@ impl EngineInner {
                     next.catalog.add_sequence(crate::catalog::SequenceEntry {
                         commit_ts,
                         version: cat_version,
+                        id: seq_id,
                         key,
                         def: Some(def),
                         value_only: true,

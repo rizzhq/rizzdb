@@ -2694,6 +2694,17 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
             seed.commit().unwrap();
         }
 
+        let gt_zero = || rizzdb_core::CatalogExpr::Cmp {
+            op: rizzdb_core::ast::CmpOp::Gt,
+            lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::new(1))),
+            rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+        };
+        let lt_hundred = || rizzdb_core::CatalogExpr::Cmp {
+            op: rizzdb_core::ast::CmpOp::Lt,
+            lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::new(1))),
+            rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(100))),
+        };
+
         // 1A: DML begins before validated ADD CHECK; DDL commits first -> DML must abort with SchemaChanged.
         {
             let mut dml = engine.begin();
@@ -2705,7 +2716,7 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
                 t,
                 CheckConstraint {
                     name: Some("x_pos".to_owned()),
-                    expr: "x > 0".to_owned(),
+                    expr: gt_zero(),
                     validated: true,
                 },
             )
@@ -2727,7 +2738,7 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
                 t,
                 CheckConstraint {
                     name: Some("x_small".to_owned()),
-                    expr: "x < 100".to_owned(),
+                    expr: lt_hundred(),
                     validated: true,
                 },
             )
@@ -2754,7 +2765,7 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
                 t,
                 CheckConstraint {
                     name: Some("x_not_valid".to_owned()),
-                    expr: "x > 0".to_owned(),
+                    expr: gt_zero(),
                     validated: false,
                 },
             )
@@ -2790,7 +2801,7 @@ fn concurrent_add_check_and_validate_constraint_fence_dml_both_directions() {
                 t,
                 CheckConstraint {
                     name: Some("x_nv2".to_owned()),
-                    expr: "x > 0".to_owned(),
+                    expr: gt_zero(),
                     validated: false,
                 },
             )
@@ -3090,7 +3101,11 @@ fn concurrent_add_fk_validate_fk_and_parent_truncate_fence_dml_both_directions()
                 child,
                 CheckConstraint {
                     name: Some("child_id_pos".to_owned()),
-                    expr: "id > 0".to_owned(),
+                    expr: rizzdb_core::CatalogExpr::Cmp {
+                        op: rizzdb_core::ast::CmpOp::Gt,
+                        lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)),
+                        rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+                    },
                     validated: true,
                 },
             )

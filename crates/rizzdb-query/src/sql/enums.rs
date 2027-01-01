@@ -117,15 +117,12 @@ pub(super) fn exec_drop_types_in_txn(
                 }
                 for (tid, cid) in dep_cols {
                     let tdef = txn.table_def(tid)?;
-                    let cat = crate::reader::ReaderCatalog(&*txn);
                     let dep_checks: Vec<String> = tdef
                         .constraints
                         .checks
                         .iter()
                         .enumerate()
-                        .filter(|(_, chk)| {
-                            super::ddl::check_reads_column(&cat, &tdef, &chk.expr, cid)
-                        })
+                        .filter(|(_, chk)| chk.expr.references_column(cid))
                         .map(|(i, _)| tdef.effective_check_name(i))
                         .collect();
                     for cname in dep_checks.into_iter().rev() {

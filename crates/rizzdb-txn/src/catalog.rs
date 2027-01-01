@@ -99,6 +99,8 @@ pub(crate) struct SchemaEntry {
 pub(crate) struct SequenceEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
+    /// Stable monotonic sequence identifier (`SequenceId`).
+    pub id: rizzdb_core::SequenceId,
     /// Structured sequence name `(schema, name)`.
     pub key: rizzdb_core::ObjectName,
     /// `Some(def)` on create/alter/advance; `None` on drop.
@@ -450,6 +452,20 @@ impl Catalog {
             .and_then(|e| e.def.as_ref())
     }
 
+    /// Returns the live sequence with stable [`rizzdb_core::SequenceId`] `id` at `version`, if any.
+    pub fn sequence_by_id(
+        &self,
+        version: CatalogVersion,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<&Arc<rizzdb_core::SequenceDef>> {
+        let n = self.sequences.partition_point(|e| e.version <= version);
+        self.sequences[..n]
+            .iter()
+            .rev()
+            .find(|e| e.id == id)
+            .and_then(|e| e.def.as_ref())
+    }
+
     /// Returns all live sequences at `version`, ordered by structured sequence name.
     pub fn live_sequences(&self, version: CatalogVersion) -> Vec<Arc<rizzdb_core::SequenceDef>> {
         let mut live: BTreeMap<&rizzdb_core::ObjectName, &Arc<rizzdb_core::SequenceDef>> =
@@ -488,10 +504,24 @@ impl Catalog {
             .map_or(CatalogVersion::ZERO, |e| e.version)
     }
 
-    /// Remaps every staged [`TableId`] and [`IndexId`] stored inside `self` to its dense committed
-    /// ID at the start of `commit_with_ddl` (`ADR-0060`).
-    pub fn remap_staged_ids(&mut self, base_table_count: u32, base_index_count: u32) -> Option<()> {
+    /// Remaps every staged [`TableId`], [`IndexId`], and [`rizzdb_core::SequenceId`] stored inside
+    /// `self` to its dense committed ID at the start of `commit_with_ddl` (`ADR-0060`).
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_index_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
         for entry in &mut self.tables {
+            let needs_seq_remap = entry.def.constraints.default_exprs.values().any(|e| {
+                let mut seqs = std::collections::BTreeSet::new();
+                e.collect_sequences(&mut seqs);
+                seqs.iter().any(|s| s.is_staged())
+            }) || entry.def.constraints.checks.iter().any(|ck| {
+                let mut seqs = std::collections::BTreeSet::new();
+                ck.expr.collect_sequences(&mut seqs);
+                seqs.iter().any(|s| s.is_staged())
+            });
             if entry.def.id.is_staged()
                 || entry.def.primary_key_index.is_some_and(IndexId::is_staged)
                 || entry
@@ -500,9 +530,10 @@ impl Catalog {
                     .foreign_keys
                     .iter()
                     .any(|fk| fk.parent_table.is_staged())
+                || needs_seq_remap
             {
                 let mut def = (*entry.def).clone();
-                def.remap_staged_ids(base_table_count, base_index_count)?;
+                def.remap_staged_ids(base_table_count, base_index_count, base_sequence_count)?;
                 entry.def = Arc::new(def);
             }
         }
@@ -517,20 +548,24 @@ impl Catalog {
                     matches!(
                         dep,
                         rizzdb_core::ViewDep::Table { table_id, .. } if table_id.is_staged()
+                    ) || matches!(
+                        dep,
+                        rizzdb_core::ViewDep::Sequence { id } if id.is_staged()
                     )
                 })
             {
                 let mut cloned = (**def).clone();
-                cloned.remap_staged_ids(base_table_count)?;
+                cloned.remap_staged_ids(base_table_count, base_sequence_count)?;
                 *def = Arc::new(cloned);
             }
         }
         for entry in &mut self.sequences {
+            entry.id = entry.id.remap_staged(base_sequence_count)?;
             if let Some(def) = &mut entry.def
-                && def.owned_by_id.is_some_and(|(t, _)| t.is_staged())
+                && (def.id.is_staged() || def.owned_by_id.is_some_and(|(t, _)| t.is_staged()))
             {
                 let mut cloned = (**def).clone();
-                cloned.remap_staged_ids(base_table_count)?;
+                cloned.remap_staged_ids(base_table_count, base_sequence_count)?;
                 *def = Arc::new(cloned);
             }
         }
@@ -1613,8 +1648,10 @@ mod schema_stability_tests {
         cat.sequences.push(SequenceEntry {
             commit_ts: Timestamp::new(5),
             version: v5,
+            id: rizzdb_core::SequenceId::ZERO,
             key: rizzdb_core::ObjectName::in_public("seq"),
             def: Some(Arc::new(SequenceDef {
+                id: rizzdb_core::SequenceId::ZERO,
                 name: rizzdb_core::ObjectName::in_public("seq"),
                 data_type: DataType::Int64,
                 increment: 1,

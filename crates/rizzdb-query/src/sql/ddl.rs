@@ -203,6 +203,7 @@ pub(super) fn build_sequence_def(
         resolve_owned_by(txn, &opts.owned_by)?
     };
     let def = rizzdb_core::SequenceDef {
+        id: rizzdb_core::SequenceId::new(0),
         name: canonical_name,
         data_type,
         increment,
@@ -282,8 +283,18 @@ fn exec_create_table_as_in_txn(
             nullable: true,
         })
         .collect();
-    let (input, constraints, resolved_uniques) =
-        prepare_create_table_ddl(txn, &canonical_name, &columns, &[], &[], &[], &[], &[], &[])?;
+    let (input, constraints, resolved_uniques) = prepare_create_table_ddl(
+        txn,
+        &canonical_name,
+        &columns,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+    )?;
     let Some(table_id) = txn.create_table_with_unique_indexes(
         input,
         ctas.storage,
@@ -327,18 +338,18 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         });
     }
     let mut default_exprs = ct.default_exprs.clone();
-    let mut auto_seqs: Vec<(String, rizzdb_core::SequenceDef)> =
+    let mut prebound_defaults: Vec<(String, rizzdb_core::CatalogExpr)> =
+        Vec::with_capacity(ct.auto_sequences.len());
+    let mut created_auto_seqs: Vec<(String, rizzdb_core::ObjectName)> =
         Vec::with_capacity(ct.auto_sequences.len());
     if !ct.auto_sequences.is_empty() {
         let (tbl_schema, tbl_bare) = (canonical_name.schema(), canonical_name.name());
-        let mut used_keys: rizzdb_core::FxSet<rizzdb_core::ObjectName> = rizzdb_core::FxSet::new();
         for auto in &ct.auto_sequences {
             let base_bare = format!("{tbl_bare}_{}_seq", auto.column);
             let mut cand_bare = base_bare.clone();
             let mut cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
             let mut suffix = 1usize;
-            while used_keys.contains(&cand_key)
-                || txn.sequence_def(&cand_key).is_some()
+            while txn.sequence_def(&cand_key).is_some()
                 || txn.table(&cand_key).is_ok()
                 || txn.view(&cand_key).is_some()
             {
@@ -346,7 +357,6 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
                 cand_key = rizzdb_core::ObjectName::new(tbl_schema, &cand_bare);
                 suffix += 1;
             }
-            used_keys.insert(cand_key.clone());
             let seq_def = build_sequence_def(
                 txn,
                 cand_key.clone(),
@@ -355,14 +365,15 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
                 Some((canonical_name.clone(), auto.column.clone())),
                 auto.identity,
             )?;
-            let quoted_seq = rizzdb_core::quote_qualified_ident_if_needed(tbl_schema, &cand_bare);
-            let nextval_sql = format!("nextval('{}'::regclass)", quoted_seq.replace('\'', "''"));
-            if let Some(existing) = default_exprs.iter_mut().find(|(c, _)| c == &auto.column) {
-                existing.1 = nextval_sql;
-            } else {
-                default_exprs.push((auto.column.clone(), nextval_sql));
-            }
-            auto_seqs.push((auto.column.clone(), seq_def));
+            let seq_id = txn
+                .create_sequence_returning_id(seq_def, false)?
+                .expect("fresh auto-sequence must be created");
+            default_exprs.retain(|(c, _)| c != &auto.column);
+            prebound_defaults.push((
+                auto.column.clone(),
+                rizzdb_sql::nextval_sequence_expr(seq_id),
+            ));
+            created_auto_seqs.push((auto.column.clone(), cand_key));
         }
     }
     let resolved_columns: Vec<rizzdb_core::ColumnDef> = ct
@@ -376,6 +387,7 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
         &resolved_columns,
         &ct.primary_key,
         &default_exprs,
+        &prebound_defaults,
         &ct.checks,
         &ct.unique_constraints,
         &ct.foreign_keys,
@@ -392,11 +404,14 @@ fn exec_create_table_in_txn(txn: &mut Txn<'_>, ct: &CreateTable) -> Result<()> {
     )?;
     if let Some(table_id) = created {
         let def = txn.table_def(table_id)?;
-        for (col_name, mut seq) in auto_seqs {
-            if let Some(cid) = live_col_ci(&def, &col_name) {
+        for (col_name, seq_key) in created_auto_seqs {
+            if let Some(cid) = live_col_ci(&def, &col_name)
+                && let Some(cur) = txn.sequence_def(&seq_key)
+            {
+                let mut seq = (*cur).clone();
                 seq.owned_by_id = Some((table_id, cid));
+                txn.alter_sequence(seq)?;
             }
-            let _ = txn.create_sequence(seq, false)?;
         }
     }
     Ok(())
@@ -836,7 +851,8 @@ fn prepare_create_table_ddl(
     columns: &[rizzdb_core::ColumnDef],
     primary_key: &[String],
     default_exprs: &[(String, String)],
-    checks: &[CheckConstraint],
+    prebound_defaults: &[(String, rizzdb_core::CatalogExpr)],
+    checks: &[rizzdb_sql::ParsedCheckConstraint],
     unique_constraints: &[(Option<String>, Vec<String>)],
     foreign_keys: &[ParsedForeignKey],
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
@@ -926,6 +942,7 @@ fn prepare_create_table_ddl(
         name,
         columns,
         default_exprs,
+        prebound_defaults,
         checks,
         resolved_fks,
         type_bounds,
@@ -1456,41 +1473,6 @@ fn exec_drop_views_in_txn(
         let _ = txn.drop_view(&vname, true)?;
     }
     Ok(())
-}
-
-/// Whether the stored `CHECK` expression `sql` of `def` reads column `cid`, by the binder's
-/// name rule.
-pub(super) fn check_reads_column<C: rizzdb_sql::CatalogLookup>(
-    cat: &C,
-    def: &TableDef,
-    sql: &str,
-    cid: ColumnId,
-) -> bool {
-    if let Ok(b) = rizzdb_sql::row_bind::BoundRowExpr::bind_sql_with_catalog(
-        cat,
-        sql,
-        rizzdb_sql::row_bind::RowScope::Table(def),
-        rizzdb_sql::row_bind::RowClause::ANY,
-    ) {
-        return b.reads(cid);
-    }
-    let Some(col) = def.columns.get(cid.index()) else {
-        return false;
-    };
-    // Fallback when a CHECK references a type that has since been renamed: check if the SQL text
-    // mentions the column identifier as a whole word.
-    let target = col.name.as_bytes();
-    let bytes = sql.as_bytes();
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    for i in 0..=bytes.len().saturating_sub(target.len()) {
-        if bytes[i..i + target.len()].eq_ignore_ascii_case(target)
-            && (i == 0 || !is_ident(bytes[i - 1]))
-            && (i + target.len() == bytes.len() || !is_ident(bytes[i + target.len()]))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

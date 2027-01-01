@@ -193,7 +193,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
     fn resolve_sequence(
         &self,
         name: &rizzdb_core::ParsedObjectName,
-    ) -> Option<rizzdb_core::ObjectName> {
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         let txn = self.inner.as_txn()?;
         let shared = self.inner.statement();
         let search_path = crate::Statement::of(&shared)
@@ -203,7 +203,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
                 txn.resolve_catalog_object(name, &[])
             {
-                return Some(seq_name);
+                return txn.sequence_def(&seq_name);
             }
             return None;
         }
@@ -219,7 +219,7 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
             if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
                 txn.resolve_catalog_object_in_schema(sch, &name.name)
             {
-                return Some(seq_name);
+                return txn.sequence_def(&seq_name);
             }
         }
         None
@@ -270,6 +270,13 @@ impl<R: Reader> Reader for CatalogReader<'_, R> {
         name: &rizzdb_core::ObjectName,
     ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         self.inner.sequence_def(name)
+    }
+
+    fn sequence_by_id(
+        &self,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        self.inner.sequence_by_id(id)
     }
 
     fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {

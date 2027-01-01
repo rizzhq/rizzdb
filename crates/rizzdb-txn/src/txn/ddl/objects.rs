@@ -198,11 +198,11 @@ impl<'e> Txn<'e> {
             .filter(|v| v.name.schema() == name)
             .map(|v| v.name.clone())
             .collect();
-        let seqs_in_schema: Vec<rizzdb_core::ObjectName> = self
+        let seqs_in_schema: Vec<(rizzdb_core::SequenceId, rizzdb_core::ObjectName)> = self
             .live_sequences()
             .into_iter()
             .filter(|sq| sq.name.schema() == name)
-            .map(|sq| sq.name.clone())
+            .map(|sq| (sq.id, sq.name.clone()))
             .collect();
         let enums_in_schema: Vec<(rizzdb_core::EnumTypeId, rizzdb_core::ObjectName)> = self
             .live_enums()
@@ -230,8 +230,8 @@ impl<'e> Txn<'e> {
             for &tid in &tables_in_schema {
                 seed_views.extend(self.dependent_views_for_table(tid, None));
             }
-            for sq in &seqs_in_schema {
-                seed_views.extend(self.dependent_views_for_sequence(sq));
+            for &(sq_id, _) in &seqs_in_schema {
+                seed_views.extend(self.dependent_views_for_sequence(sq_id));
             }
             for &(eid, _) in &enums_in_schema {
                 seed_views.extend(self.dependent_views_for_enum(eid));
@@ -245,7 +245,7 @@ impl<'e> Txn<'e> {
             for tid in tables_in_schema {
                 self.drop_table_with_options(tid, true)?;
             }
-            for sq in seqs_in_schema {
+            for (_, sq) in seqs_in_schema {
                 let _ = self.drop_sequence_with_options(&sq, true, true)?;
             }
             for (_, ename) in enums_in_schema {
@@ -296,6 +296,18 @@ impl<'e> Txn<'e> {
         def: rizzdb_core::SequenceDef,
         if_not_exists: bool,
     ) -> Result<bool> {
+        Ok(self
+            .create_sequence_returning_id(def, if_not_exists)?
+            .is_some())
+    }
+
+    /// Stages `CREATE SEQUENCE [IF NOT EXISTS]` inside this transaction, returning the allocated
+    /// staged [`rizzdb_core::SequenceId`] when created (`None` if `if_not_exists` skipped it).
+    pub fn create_sequence_returning_id(
+        &mut self,
+        mut def: rizzdb_core::SequenceDef,
+        if_not_exists: bool,
+    ) -> Result<Option<rizzdb_core::SequenceId>> {
         self.writable()?;
         self.enter()?;
         def.validate()?;
@@ -311,7 +323,7 @@ impl<'e> Txn<'e> {
             || self.view(&def.name).is_some()
         {
             if if_not_exists {
-                return Ok(false);
+                return Ok(None);
             }
             return Err(Error::TableExists {
                 name: def.name.display_sql(),
@@ -327,13 +339,30 @@ impl<'e> Txn<'e> {
             .staged_ddl
             .as_deref_mut()
             .expect("staged initialized");
+        let seq_id = rizzdb_core::SequenceId::new(s.next_sequence_id);
+        if !seq_id.is_staged() {
+            return Err(Error::InvalidSchema {
+                kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                message: "too many staged sequences".to_owned(),
+            });
+        }
+        let next_seq_id =
+            s.next_sequence_id
+                .checked_add(1)
+                .ok_or_else(|| Error::InvalidSchema {
+                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                    message: "sequence id space exhausted".to_owned(),
+                })?;
+        def.id = seq_id;
         let next_ver = s.version.next();
         s.version = next_ver;
+        s.next_sequence_id = next_seq_id;
         s.overlay
             .catalog
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
+                id: seq_id,
                 key: def.name.clone(),
                 def: Some(Arc::new(def.clone())),
                 value_only: false,
@@ -342,19 +371,20 @@ impl<'e> Txn<'e> {
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
-        Ok(true)
+        Ok(Some(seq_id))
     }
 
     /// Stages `ALTER SEQUENCE` inside this transaction.
-    pub fn alter_sequence(&mut self, def: rizzdb_core::SequenceDef) -> Result<()> {
+    pub fn alter_sequence(&mut self, mut def: rizzdb_core::SequenceDef) -> Result<()> {
         self.writable()?;
         self.enter()?;
         def.validate()?;
-        if self.sequence_def(&def.name).is_none() {
+        let Some(existing) = self.sequence_def(&def.name) else {
             return Err(Error::UnknownTableName {
                 name: def.name.display_sql(),
             });
-        }
+        };
+        def.id = existing.id;
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -378,6 +408,7 @@ impl<'e> Txn<'e> {
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
+                id: def.id,
                 key: def.name.clone(),
                 def: Some(Arc::new(def.clone())),
                 value_only: false,
@@ -428,6 +459,7 @@ impl<'e> Txn<'e> {
                 name: name.display_sql(),
             });
         };
+        let seq_id = seq_def.id;
         let canonical = seq_def.name.clone();
         // Read-only check: identity ownership, SERIAL ownership, column DEFAULT refs, and views.
         let live_tables = self.live_tables();
@@ -448,14 +480,13 @@ impl<'e> Txn<'e> {
                     owned_live_col = Some((t.name.clone(), col.name.clone()));
                 }
                 if let Some(expr) = t.constraints.default_exprs.get(&cid)
-                    && default_expr_references_sequence(expr, &canonical)
+                    && expr.references_sequence(seq_id)
                 {
                     default_refs.push((t.id, cid, t.name.clone(), col.name.clone()));
                 }
             }
         }
-        let dep_views =
-            self.transitive_dependent_views(self.dependent_views_for_sequence(&canonical));
+        let dep_views = self.transitive_dependent_views(self.dependent_views_for_sequence(seq_id));
         if !cascade {
             if let Some((tname, cname)) = &owned_live_col {
                 return Err(Error::DependentObjectsStillExist {
@@ -490,7 +521,7 @@ impl<'e> Txn<'e> {
                         .stage_alter_table(tid, SchemaChange::DropColumnDefault { column: cid })?;
                 }
             }
-            self.drop_sequence_raw(&canonical)?;
+            self.drop_sequence_raw(seq_id, &canonical)?;
             Ok(true)
         })();
         match res {
@@ -507,7 +538,11 @@ impl<'e> Txn<'e> {
 
     /// Unconditionally stages dropping an existing sequence (used by `drop_sequence_with_options`
     /// after dependency handling and by `drop_column` when dropping an owning column).
-    pub(super) fn drop_sequence_raw(&mut self, name: &rizzdb_core::ObjectName) -> Result<()> {
+    pub(super) fn drop_sequence_raw(
+        &mut self,
+        id: rizzdb_core::SequenceId,
+        name: &rizzdb_core::ObjectName,
+    ) -> Result<()> {
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -531,12 +566,15 @@ impl<'e> Txn<'e> {
             .add_sequence(crate::catalog::SequenceEntry {
                 commit_ts: read_ts,
                 version: next_ver,
+                id,
                 key: name.clone(),
                 def: None,
                 value_only: false,
             });
-        s.ops
-            .push(CatalogChange::DropSequence { name: name.clone() });
+        s.ops.push(CatalogChange::DropSequence {
+            id,
+            name: name.clone(),
+        });
         if let Some(m) = mark {
             self.state.undo.push(UndoEntry::Ddl(m));
         }
@@ -770,10 +808,16 @@ impl<'e> Txn<'e> {
                     })
                     .collect();
                 let new_pk: Vec<ColumnId> = old_def.primary_key.iter().map(|&c| remap(c)).collect();
+                let mut col_remap: Vec<Option<ColumnId>> = vec![None; old_def.columns.len()];
+                for (&old_c, &new_c) in slot_map {
+                    if let Some(slot) = col_remap.get_mut(old_c.index()) {
+                        *slot = Some(new_c);
+                    }
+                }
                 let mut new_default_exprs = std::collections::BTreeMap::new();
-                for (&old_cid, expr_sql) in &old_def.constraints.default_exprs {
+                for (&old_cid, expr) in &old_def.constraints.default_exprs {
                     if let Some(&new_cid) = slot_map.get(&old_cid) {
-                        new_default_exprs.insert(new_cid, expr_sql.clone());
+                        new_default_exprs.insert(new_cid, expr.clone());
                     }
                 }
                 for (&old_cid, default_val) in &old_def.evolution.defaults {
@@ -782,14 +826,28 @@ impl<'e> Txn<'e> {
                         && let Some(&new_cid) = slot_map.get(&old_cid)
                     {
                         new_default_exprs.entry(new_cid).or_insert_with(|| {
-                            let mut lit = String::new();
-                            default_val.write_sql_literal_with_enums(&mut lit, &|id| {
-                                store.catalog.enum_def(ver, id).cloned()
-                            });
-                            lit
+                            rizzdb_core::CatalogExpr::Literal(default_val.clone())
                         });
                     }
                 }
+                let new_checks = old_def
+                    .constraints
+                    .checks
+                    .iter()
+                    .map(|ck| {
+                        Ok(rizzdb_core::CheckConstraint {
+                            name: ck.name.clone(),
+                            expr: ck.expr.remap_columns(&col_remap).ok_or_else(|| {
+                                Error::InvalidSchema {
+                                    kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+                                    message: "CHECK constraint references dropped column"
+                                        .to_owned(),
+                                }
+                            })?,
+                            validated: ck.validated,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 let new_foreign_keys = old_def
                     .constraints
                     .foreign_keys
@@ -831,7 +889,7 @@ impl<'e> Txn<'e> {
                 }
                 let new_constraints = TableConstraints {
                     default_exprs: new_default_exprs,
-                    checks: old_def.constraints.checks.clone(),
+                    checks: new_checks,
                     foreign_keys: new_foreign_keys,
                     type_bounds: new_type_bounds,
                     dropped_defaults: std::collections::BTreeSet::new(),
@@ -874,13 +932,6 @@ impl<'e> Txn<'e> {
                     constraints: new_constraints,
                 };
                 new_def.validate()?;
-
-                let mut col_remap: Vec<Option<ColumnId>> = vec![None; old_def.columns.len()];
-                for (&old_c, &new_c) in slot_map {
-                    if let Some(slot) = col_remap.get_mut(old_c.index()) {
-                        *slot = Some(new_c);
-                    }
-                }
                 let mut new_idx_defs: Vec<IndexDef> = Vec::with_capacity(ordered_old_idxs.len());
                 for old_idx in ordered_old_idxs {
                     let offset = new_idx_defs.len();

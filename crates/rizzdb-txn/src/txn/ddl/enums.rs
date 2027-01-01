@@ -185,17 +185,73 @@ impl<'e> Txn<'e> {
 
         let dep_views = self.dependent_views_for_enum(id);
         let mut dep_cols: Vec<(TableId, ObjectName, ColumnId, String)> = Vec::new();
-        for t in self.live_tables() {
+        let mut dep_col_set: rizzdb_core::FxSet<(TableId, ColumnId)> = rizzdb_core::FxSet::new();
+        let mut dep_checks: Vec<(TableId, ObjectName, usize, String)> = Vec::new();
+        let mut dep_defaults: Vec<(TableId, ObjectName, ColumnId, String)> = Vec::new();
+        let mut dep_enum_indexes: Vec<(TableId, ObjectName, rizzdb_core::IndexId, String)> =
+            Vec::new();
+        let live_tables = self.live_tables();
+        for t in &live_tables {
             for (idx, col) in t.columns.iter().enumerate() {
                 let cid = ColumnId::new(idx as u16);
                 if !t.is_dropped(cid) && col.data_type.enum_type_id() == Some(id) {
                     dep_cols.push((t.id, t.name.clone(), cid, col.name.clone()));
+                    dep_col_set.insert((t.id, cid));
+                }
+            }
+            for (chk_idx, chk) in t.constraints.checks.iter().enumerate() {
+                let mut eids = std::collections::BTreeSet::new();
+                chk.expr.collect_enum_ids(&mut eids);
+                if eids.contains(&id) {
+                    let cname = t.effective_check_name(chk_idx);
+                    dep_checks.push((t.id, t.name.clone(), chk_idx, cname));
+                }
+            }
+            for (&cid, expr) in &t.constraints.default_exprs {
+                if !t.is_dropped(cid) && !dep_col_set.contains(&(t.id, cid)) {
+                    let mut eids = std::collections::BTreeSet::new();
+                    expr.collect_enum_ids(&mut eids);
+                    if eids.contains(&id) {
+                        let cname = t
+                            .columns
+                            .get(cid.index())
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default();
+                        dep_defaults.push((t.id, t.name.clone(), cid, cname));
+                    }
+                }
+            }
+            let pk_idx = t.primary_key_index;
+            for ix in self.indexes_of(t.id) {
+                if pk_idx == Some(ix.id) {
+                    continue;
+                }
+                let mut eids = std::collections::BTreeSet::new();
+                ix.collect_enum_ids(&mut eids);
+                if eids.contains(&id) {
+                    dep_enum_indexes.push((t.id, t.name.clone(), ix.id, ix.name.clone()));
                 }
             }
         }
-        if !cascade && (!dep_views.is_empty() || !dep_cols.is_empty()) {
+        if !cascade
+            && (!dep_views.is_empty()
+                || !dep_cols.is_empty()
+                || !dep_checks.is_empty()
+                || !dep_defaults.is_empty()
+                || !dep_enum_indexes.is_empty())
+        {
             let detail = if let Some((_, tname, _, cname)) = dep_cols.first() {
                 format!("column \"{cname}\" of table \"{tname}\" depends on type \"{canonical}\"")
+            } else if let Some((_, tname, _, cname)) = dep_checks.first() {
+                format!(
+                    "constraint \"{cname}\" on table \"{tname}\" depends on type \"{canonical}\""
+                )
+            } else if let Some((_, tname, _, cname)) = dep_defaults.first() {
+                format!(
+                    "default for column \"{cname}\" of table \"{tname}\" depends on type \"{canonical}\""
+                )
+            } else if let Some((_, tname, _, ixname)) = dep_enum_indexes.first() {
+                format!("index \"{ixname}\" on table \"{tname}\" depends on type \"{canonical}\"")
             } else {
                 format!("view \"{}\" depends on type \"{canonical}\"", dep_views[0])
             };
@@ -216,6 +272,13 @@ impl<'e> Txn<'e> {
             for v in all_dep_views.into_iter().rev() {
                 let _ = self.drop_view(&v, true)?;
             }
+            let mut dropped_ixs: rizzdb_core::FxSet<rizzdb_core::IndexId> =
+                rizzdb_core::FxSet::new();
+            for &(_, _, ix_id, _) in &dep_enum_indexes {
+                if dropped_ixs.insert(ix_id) {
+                    self.drop_index(ix_id)?;
+                }
+            }
             for &(tid, _, cid, _) in &dep_cols {
                 let pk_idx = self.table_def_unguarded(tid)?.primary_key_index;
                 let dep_ixs: Vec<rizzdb_core::IndexId> = self
@@ -225,8 +288,52 @@ impl<'e> Txn<'e> {
                     .map(|ix| ix.id)
                     .collect();
                 for ix_id in dep_ixs {
-                    self.drop_index(ix_id)?;
+                    if dropped_ixs.insert(ix_id) {
+                        self.drop_index(ix_id)?;
+                    }
                 }
+            }
+            // Also drop any CHECK constraints referencing a dependent column (or directly
+            // referencing this enum) in reverse index order per table so unnamed check indices
+            // never shift before removal.
+            let mut checks_to_drop_by_table: std::collections::BTreeMap<TableId, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for &(tid, _, chk_idx, _) in &dep_checks {
+                checks_to_drop_by_table
+                    .entry(tid)
+                    .or_default()
+                    .push(chk_idx);
+            }
+            for t in &live_tables {
+                let has_dep_col = dep_cols.iter().any(|&(tid, _, _, _)| tid == t.id);
+                if !has_dep_col {
+                    continue;
+                }
+                for (chk_idx, chk) in t.constraints.checks.iter().enumerate() {
+                    if dep_cols
+                        .iter()
+                        .any(|&(tid, _, cid, _)| tid == t.id && chk.expr.references_column(cid))
+                    {
+                        checks_to_drop_by_table
+                            .entry(t.id)
+                            .or_default()
+                            .push(chk_idx);
+                    }
+                }
+            }
+            for (tid, mut idxs) in checks_to_drop_by_table {
+                idxs.sort_unstable();
+                idxs.dedup();
+                for chk_idx in idxs.into_iter().rev() {
+                    let cur_def = self.table_def_unguarded(tid)?;
+                    if cur_def.constraints.checks.get(chk_idx).is_some() {
+                        let cname = cur_def.effective_check_name(chk_idx);
+                        self.drop_check_constraint(tid, &cname)?;
+                    }
+                }
+            }
+            for (tid, _, cid, _) in dep_defaults {
+                self.drop_column_default(tid, cid)?;
             }
             for (tid, _, cid, _) in dep_cols {
                 self.drop_column_with_options(tid, cid, true)?;

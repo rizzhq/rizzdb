@@ -28,10 +28,11 @@ pub use records::*;
 /// ADR-0029/docs/internals/indexes-and-segments.md; format 5: docs/internals/indexes-and-segments.md, bitmap `CreateIndex` with positions and bands;
 /// format 6: ADR-0035, catalog change tags 1 and 7 for removed column projections are invalid;
 /// format 7: ADR-0081, chunked multi-record transactions `KIND_TXN_CHUNK`/`KIND_TXN_COMMIT`/
-/// `KIND_TXN_ABORT`; format 9: structured `(schema, name)` `ObjectName` catalog identity encoding).
+/// `KIND_TXN_ABORT`; format 9: structured `(schema, name)` `ObjectName` catalog identity encoding;
+/// format 10: ID-bound binary `CatalogExpr` for `CHECK`/`DEFAULT` and `SequenceId` encoding).
 /// The WAL reader refuses a frame of any other payload format with `Error::UnsupportedFormat`
 /// before decoding it.
-pub const FORMAT_VERSION: u8 = 9;
+pub const FORMAT_VERSION: u8 = 10;
 /// Version of the record kinds' field layout, after the kind byte.
 pub const KIND_VERSION: u8 = 1;
 /// Version 2 of the catalog record kind: a `CreateTable` is followed by its storage kind

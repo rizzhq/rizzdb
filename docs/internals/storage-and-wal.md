@@ -44,7 +44,7 @@ referenced in the manifest by `FileRef { id: FileId, len: u64, footer_crc: u32 }
 | --- | --- | --- | --- |
 | Directory lock | `LOCK` | n/a | Exclusive `flock` + `(dev, ino)` set; never deleted |
 | Manifest edit log | `MANIFEST-<n:020>` | `RZMAN\0\0\x0a` (v10) | Snapshot frame + salted CRC-32C edit frames |
-| WAL segment | `wal-<ts:020>.log` | `RZWAL\0\0\x09` (v9) | 28 B salted header + 16 B frame headers (`FORMAT_VERSION = 9`) |
+| WAL segment | `wal-<ts:020>.log` | `RZWAL\0\0\x09` (v9) | 28 B salted header + 16 B frame headers (payload `FORMAT_VERSION = 10`) |
 | WAL spare | `wal-spare-<n>.spare` | Preallocated zeros | Renamed atomically on segment rollover |
 | System catalog | `<id:020>.sys` | `RZSYS\0\0\x01` | 16 B header + 32 B `SmallFooter` (`RZFT`) |
 | Table full-state | `<id:020>.tbl` | `RZTBL\0\0\x01` | 16 B header + 32 B `SmallFooter` (`RZFT`, `testing` only) |
@@ -81,8 +81,8 @@ RizzDB logs only logical post-validation commits and DDL ([ADR-0002](../adr/0002
     LE | payload`, with `crc = crc32c(salt_le || len_le || synced_through_le || payload)` so user
     payloads cannot forge valid frames inside torn tails. Limits: `MAX_RECORD = 16 MiB`,
     `MAX_CHUNK = 4 MiB`.
-- **Record kinds (`FORMAT_VERSION = 9`):** `KIND_COMMIT = 1` (single-frame commit),
-  `KIND_CATALOG = 2` (additive `CATALOG_KIND_VERSION_1..15`; see
+- **Record kinds (`FORMAT_VERSION = 10`):** `KIND_COMMIT = 1` (single-frame commit),
+  `KIND_CATALOG = 2` (additive `CATALOG_KIND_VERSION_1..16`; see
   [mvcc-and-transactions.md](mvcc-and-transactions.md#8-transactional-ddl-and-catalog-durability)),
   `KIND_CATALOG_AND_COMMIT = 3` (`MIXED_KIND_VERSION_1 = 1`: atomic transactional DDL at `T` + DML
   at `T + 1`; [ADR-0060](../adr/0060-transactional-ddl-via-staged-catalog-overlay-and.md)),

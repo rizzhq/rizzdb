@@ -270,15 +270,17 @@ impl EngineInner {
                         store.catalog.add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
+                            id: def.id,
                             key: def.name.clone(),
                             def: Some(std::sync::Arc::new(def.clone())),
                             value_only: false,
                         });
                     }
-                    CatalogChange::DropSequence { name } => {
+                    CatalogChange::DropSequence { id, name } => {
                         store.catalog.add_sequence(crate::catalog::SequenceEntry {
                             commit_ts: r.commit_ts,
                             version: r.catalog_version,
+                            id: *id,
                             key: name.clone(),
                             def: None,
                             value_only: false,

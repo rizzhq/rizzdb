@@ -67,12 +67,12 @@ pub trait Reader {
             Err(e) => Err(e),
         }
     }
-    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its canonical
-    /// [`rizzdb_core::ObjectName`] if it names a live sequence.
+    /// Resolves `name` (unqualified via `search_path` or schema-qualified) to its live
+    /// [`rizzdb_core::SequenceDef`].
     fn resolve_sequence(
         &self,
         _name: &rizzdb_core::ParsedObjectName,
-    ) -> Option<rizzdb_core::ObjectName> {
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         None
     }
     /// All live (not dropped) user views in the snapshot, ordered by structured view name.
@@ -94,6 +94,13 @@ pub trait Reader {
     ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         let _ = name;
         None
+    }
+    /// Returns the live persisted sequence with stable `id`, if one exists.
+    fn sequence_by_id(
+        &self,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        self.as_txn().and_then(|t| t.sequence_by_id(id))
     }
     /// All live (not dropped) user sequences in the snapshot, ordered by structured name.
     fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
@@ -977,6 +984,45 @@ impl Reader for Txn<'_> {
     ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         Txn::sequence_def(self, name)
     }
+    fn sequence_by_id(
+        &self,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        Txn::sequence_by_id(self, id)
+    }
+    fn resolve_sequence(
+        &self,
+        name: &rizzdb_core::ParsedObjectName,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        if name.schema.is_some() {
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
+                self.resolve_catalog_object(name, &[])
+            {
+                return Txn::sequence_def(self, &seq_name);
+            }
+            return None;
+        }
+        let shared = self.statement();
+        let search_path = crate::Statement::of(&shared)
+            .map(|s| s.search_path().to_vec())
+            .unwrap_or_else(|| vec!["public".to_owned()]);
+        for entry in &search_path {
+            let sch = if entry == "$user" {
+                "rizzdb"
+            } else {
+                entry.as_str()
+            };
+            if !Txn::schema_exists(self, sch) {
+                continue;
+            }
+            if let Some(rizzdb_txn::ResolvedCatalogObject::Sequence { name: seq_name, .. }) =
+                self.resolve_catalog_object_in_schema(sch, &name.name)
+            {
+                return Txn::sequence_def(self, &seq_name);
+            }
+        }
+        None
+    }
     fn live_sequences(&self) -> Vec<std::sync::Arc<rizzdb_core::SequenceDef>> {
         Txn::live_sequences(self)
     }
@@ -1494,8 +1540,15 @@ impl<R: Reader + ?Sized> rizzdb_sql::CatalogLookup for ReaderCatalog<'_, R> {
     fn resolve_sequence(
         &self,
         name: &rizzdb_core::ParsedObjectName,
-    ) -> Option<rizzdb_core::ObjectName> {
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
         self.0.resolve_sequence(name)
+    }
+
+    fn sequence_def(
+        &self,
+        id: rizzdb_core::SequenceId,
+    ) -> Option<std::sync::Arc<rizzdb_core::SequenceDef>> {
+        self.0.sequence_by_id(id)
     }
 
     fn resolve_enum(

@@ -206,6 +206,10 @@ impl Resources for QueryCtxBudget {
         self.statement.get().enum_def(id)
     }
 
+    fn sequence_def(&self, id: rizzdb_core::SequenceId) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        self.statement.get().sequence_def(id)
+    }
+
     fn is_read_only(&self) -> bool {
         self.statement.get().is_read_only()
     }
@@ -388,6 +392,10 @@ impl Resources for QueryCtx {
         self.budget.enum_def(id)
     }
 
+    fn sequence_def(&self, id: rizzdb_core::SequenceId) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        self.budget.sequence_def(id)
+    }
+
     fn is_read_only(&self) -> bool {
         self.budget.is_read_only()
     }
@@ -501,6 +509,10 @@ impl Resources for SoftResources<'_> {
 
     fn enum_def(&self, id: rizzdb_core::EnumTypeId) -> Option<Arc<rizzdb_core::EnumDef>> {
         self.0.enum_def(id)
+    }
+
+    fn sequence_def(&self, id: rizzdb_core::SequenceId) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        self.0.sequence_def(id)
     }
 
     fn is_read_only(&self) -> bool {

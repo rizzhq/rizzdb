@@ -10,8 +10,6 @@ use rizzdb_core::{
 };
 use rizzdb_txn::Txn;
 
-use crate::expr::Env;
-
 /// The deepest chain of cascades a statement may start: a cyclic graph fails rather than
 /// recurse without bound.
 const MAX_CASCADE_DEPTH: usize = 64;
@@ -187,56 +185,6 @@ fn all_values(def: &TableDef, row: &Row) -> Vec<Value> {
         .collect()
 }
 
-/// Minimal catalog lookup for binding child column `DEFAULT` expressions inside FK actions
-/// (resolving user-defined enum casts in the child table's schema, `public`, or any live schema).
-struct TxnEnumCatalog<'a, 'e> {
-    txn: &'a Txn<'e>,
-    child_schema: &'a str,
-}
-
-impl rizzdb_sql::CatalogLookup for TxnEnumCatalog<'_, '_> {
-    fn table_id(&self, name: &rizzdb_core::ParsedObjectName) -> Result<TableId> {
-        Err(Error::UnknownTableName {
-            name: name.display_sql(),
-        })
-    }
-
-    fn table_def(&self, table: TableId) -> Result<std::sync::Arc<TableDef>> {
-        self.txn.table_def(table)
-    }
-
-    fn resolve_enum(
-        &self,
-        name: &rizzdb_core::ParsedObjectName,
-    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
-        let sp = [self.child_schema.to_owned(), "public".to_owned()];
-        if let Some(def) = self.txn.resolve_enum(name, &sp) {
-            return Some(def);
-        }
-        if name.schema.is_none() {
-            return self
-                .txn
-                .live_enums()
-                .into_iter()
-                .find(|e| e.name.name() == name.name);
-        }
-        None
-    }
-
-    fn enum_def(
-        &self,
-        id: rizzdb_core::EnumTypeId,
-    ) -> Option<std::sync::Arc<rizzdb_core::EnumDef>> {
-        self.txn.enum_def(id)
-    }
-}
-
-const DEFAULT_CLAUSE: rizzdb_sql::row_bind::RowClause<'static> = rizzdb_sql::row_bind::RowClause {
-    place: "in DEFAULT expression",
-    params: false,
-    subqueries: false,
-};
-
 /// Evaluates the default value of `cid` on `child` for one row undergoing `ON DELETE/UPDATE SET
 /// DEFAULT` (`docs/internals/mvcc-and-transactions.md`).
 fn eval_fk_default_value(
@@ -246,42 +194,21 @@ fn eval_fk_default_value(
     catalog_funcs: Option<&crate::expr::CatalogFuncs>,
     rc: &dyn Resources,
 ) -> Result<Value> {
-    if child.is_dropped(cid) {
-        return Ok(Value::Null);
-    }
-    if let Some(raw_sql) = child.constraints.default_exprs.get(&cid) {
-        let dt = child.columns[cid.index()].data_type;
-        let child_schema = child.name.schema();
-        let cat = TxnEnumCatalog { txn, child_schema };
-        let bound = rizzdb_sql::row_bind::RowBinder::new(rizzdb_sql::row_bind::RowScope::Constant)?
-            .bind_sql_with_catalog(&cat, raw_sql, DEFAULT_CLAUSE)?;
-        let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
-            v
-        } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
-            && dt != rizzdb_core::DataType::Text
+    let seq_ref = |id: rizzdb_core::SequenceId| -> Result<Value> {
+        let seq = txn
+            .sequence_by_id(id)
+            .ok_or_else(|| Error::UnknownTableName {
+                name: format!("sequence#{id}"),
+            })?;
+        let qualified = seq.name.qualified_sql();
+        if let Some(cf) = catalog_funcs
+            && let Some(res) = cf("PG_REGCLASS", &[Value::text(&qualified)])
         {
-            match dt {
-                rizzdb_core::DataType::Enum(_)
-                | rizzdb_core::DataType::Array(rizzdb_core::ArrayElemType::Enum(_)) => {
-                    dt.parse_pg_text_param_with_enums(s, rc.time_zone(), &|id| txn.enum_def(id))?
-                }
-                _ => dt.parse_assignment_value_in_tz(s, rc.time_zone())?,
-            }
-        } else {
-            let env = Env {
-                params: crate::expr::EnvRef::Borrowed(&[]),
-                rc,
-                catalog_funcs,
-                scans: &[],
-                cte_tables: None,
-                init_plans: None,
-            };
-            let raw = crate::expr::eval_row(&bound.expr, &[], &[], &env)?;
-            raw.coerce_for_assignment_with_enums(dt, rc.time_zone(), &|id| txn.enum_def(id))?
-        };
-        return Ok(raw_val);
-    }
-    Ok(child.insert_default_fallback(cid).clone())
+            return res;
+        }
+        Ok(Value::text(&qualified))
+    };
+    crate::funcs::catalog_eval::eval_table_default(child, cid, rc, catalog_funcs, Some(&seq_ref))
 }
 
 /// `values` bounded to the child's column types and checked against its `CHECK`s.
@@ -293,38 +220,21 @@ fn checked_child(
     rc: &dyn Resources,
 ) -> Result<Row> {
     def.apply_type_bounds(&mut values)?;
-    let env = Env {
-        params: crate::expr::EnvRef::Borrowed(&[]),
-        rc,
-        catalog_funcs,
-        scans: &[],
-        cte_tables: None,
-        init_plans: None,
-    };
-    let child_schema = def.name.schema();
-    let cat = TxnEnumCatalog { txn, child_schema };
-    for (name, check) in rizzdb_sql::row_bind::bind_checks_with_catalog(&cat, def)? {
-        let input: Vec<Value> = check
-            .inputs
-            .iter()
-            .map(|&(_, id)| values[id.index()].clone())
-            .collect();
-        match crate::expr::eval_row(&check.expr, &input, &[], &env)? {
-            Value::Bool(true) | Value::Null => {}
-            Value::Bool(false) => {
-                return Err(Error::check_violation(
-                    def.name.display_sql(),
-                    name.unwrap_or_else(|| format!("{}_check", def.name.name())),
-                ));
-            }
-            other => {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                    message: format!("CHECK constraint must evaluate to boolean, found {other:?}"),
-                });
-            }
+    let seq_ref = |id: rizzdb_core::SequenceId| -> Result<Value> {
+        let seq = txn
+            .sequence_by_id(id)
+            .ok_or_else(|| Error::UnknownTableName {
+                name: format!("sequence#{id}"),
+            })?;
+        let qualified = seq.name.qualified_sql();
+        if let Some(cf) = catalog_funcs
+            && let Some(res) = cf("PG_REGCLASS", &[Value::text(&qualified)])
+        {
+            return res;
         }
-    }
+        Ok(Value::text(&qualified))
+    };
+    crate::funcs::catalog_eval::eval_table_checks(def, &values, rc, catalog_funcs, Some(&seq_ref))?;
     Ok(Row::new(values))
 }
 

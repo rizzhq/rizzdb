@@ -2647,7 +2647,7 @@ fn pg_catalog_and_information_schema_introspection() {
         &engine,
         "SELECT check_clause FROM information_schema.check_constraints",
     );
-    assert_eq!(info_chk, vec![vec![Value::text("age >= 0")]]);
+    assert_eq!(info_chk, vec![vec![Value::text("(age >= 0)")]]);
 
     // Session info functions & PG 19 pg_catalog reflection columns.
     let sess = query_rows(

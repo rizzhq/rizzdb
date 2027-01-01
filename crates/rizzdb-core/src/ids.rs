@@ -72,6 +72,11 @@ id_newtype! {
 }
 
 id_newtype! {
+    /// Sequence identifier, assigned sequentially from 0 and never reused after `DROP SEQUENCE`.
+    SequenceId(u32)
+}
+
+id_newtype! {
     /// Column identifier: a permanent index into the table's append-only column slot list
     /// (ADR-0020). Slots are never removed or reordered (a dropped column keeps its slot), so
     /// a `ColumnId` is never reused.
@@ -308,6 +313,59 @@ impl IndexId {
     pub const fn remap_staged(self, base_index_count: u32) -> Option<Self> {
         match self.staged_offset() {
             Some(k) => match base_index_count.checked_add(k) {
+                Some(committed) if committed < Self::STAGED_ID_BIT => Some(Self(committed)),
+                _ => None,
+            },
+            None => Some(self),
+        }
+    }
+}
+
+impl SequenceId {
+    /// High-bit tag partitioning uncommitted transaction-local staged `SequenceId`s from committed
+    /// dense `0..N` `SequenceId`s (`ADR-0060`).
+    pub const STAGED_ID_BIT: u32 = 1 << 31;
+
+    /// Largest local offset permitted in a staged `SequenceId`.
+    pub const MAX_STAGED_OFFSET: u32 = 0x7FFE_FFFF;
+
+    /// Whether this `SequenceId` belongs to the uncommitted staged-DDL namespace.
+    #[inline]
+    #[must_use]
+    pub const fn is_staged(self) -> bool {
+        (self.0 & Self::STAGED_ID_BIT) != 0 && self.0 != u32::MAX
+    }
+
+    /// Returns the 0-based transaction-local offset if `self` is a staged `SequenceId`.
+    #[inline]
+    #[must_use]
+    pub const fn staged_offset(self) -> Option<u32> {
+        if self.is_staged() {
+            Some(self.0 & !Self::STAGED_ID_BIT)
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a staged `SequenceId` from a 0-based transaction-local offset.
+    #[inline]
+    #[must_use]
+    pub const fn from_staged_offset(offset: u32) -> Option<Self> {
+        if offset <= Self::MAX_STAGED_OFFSET {
+            Some(Self(Self::STAGED_ID_BIT | offset))
+        } else {
+            None
+        }
+    }
+
+    /// Remaps a staged `SequenceId` (`STAGED_ID_BIT | k`) to its dense committed `SequenceId`
+    /// (`base_sequence_count + k`), returning `self` unchanged for committed IDs or `None` on
+    /// committed-namespace overflow.
+    #[inline]
+    #[must_use]
+    pub const fn remap_staged(self, base_sequence_count: u32) -> Option<Self> {
+        match self.staged_offset() {
+            Some(k) => match base_sequence_count.checked_add(k) {
                 Some(committed) if committed < Self::STAGED_ID_BIT => Some(Self(committed)),
                 _ => None,
             },

@@ -8,11 +8,12 @@ mod joined;
 use rizzdb_core::result::ResultSet;
 use std::sync::Arc;
 
-use rizzdb_core::{ColumnId, DataType, Error, Result, Row, RowId, TableDef, TableId, Value};
+use rizzdb_core::{
+    CatalogExpr, ColumnId, DataType, Error, Result, Row, RowId, TableDef, TableId, Value,
+};
 use rizzdb_sql::row_bind::{BoundReturning, BoundRowExpr, ReturningItem};
 use rizzdb_sql::{
     BoundAssign, BoundDelete, BoundInsert, BoundInsertSource, BoundMultiAssign, BoundUpdate,
-    TypedExpr,
 };
 
 use crate::expr::Env;
@@ -38,9 +39,6 @@ pub(crate) struct Insert {
     /// (`OVERRIDING USER VALUE`).
     overridden_slots: Vec<ColumnId>,
     source: InsertSource,
-    /// The default expression of each column that has one.
-    defaults: rizzdb_core::FxMap<ColumnId, (String, TypedExpr)>,
-    checks: Vec<(Option<String>, RowSlots)>,
     conflict: Option<Conflict>,
     returning: Option<Returning>,
 }
@@ -101,7 +99,6 @@ pub(crate) struct Update {
     assigns: Vec<Assign>,
     /// Multi-column sub-SELECT assignments (`SET (c1, c2) = (SELECT ...)`).
     multi_assigns: Vec<MultiAssign>,
-    checks: Vec<(Option<String>, RowSlots)>,
     /// Whether an assigned column is in a foreign key of the table (its new rows are
     /// checked) or one referencing it (its actions apply).
     child_keys: bool,
@@ -112,8 +109,9 @@ pub(crate) struct Update {
 /// The new value of an assigned column.
 #[derive(Clone, Debug)]
 enum Assign {
-    /// The column default: its SQL text and constant expression, or the storage default.
-    Default(Option<(String, TypedExpr)>),
+    /// The column default: evaluates `TableDef.constraints.default_exprs` or falls back to its
+    /// storage default.
+    Default,
     Literal(Value),
     Expr(RowSlots),
     /// An expression over a joined `UPDATE ... FROM` row, reading `inputs` slots.
@@ -348,11 +346,6 @@ pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Wr
         .iter()
         .map(plan_multi_assign)
         .collect::<Option<Vec<_>>>()?;
-    let checks = u
-        .checks
-        .iter()
-        .map(|(name, e)| Some((name.clone(), RowSlots::of(e)?)))
-        .collect::<Option<Vec<_>>>()?;
     let returning = match &u.returning {
         Some(r) => Some(Returning::of(r, def)?),
         None => None,
@@ -368,7 +361,6 @@ pub(crate) fn plan_update(u: &mut BoundUpdate, writer: &dyn Writer) -> Option<Wr
         changed,
         assigns,
         multi_assigns,
-        checks,
         child_keys,
         parent_keys,
         returning,
@@ -515,18 +507,6 @@ fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write
             &sel.output_schema,
         )?),
     };
-    let defaults = i
-        .defaults
-        .iter()
-        .map(|(id, sql, e)| {
-            crate::select::covered(&e.expr).then(|| (*id, (sql.clone(), e.expr.clone())))
-        })
-        .collect::<Option<_>>()?;
-    let checks = i
-        .checks
-        .iter()
-        .map(|(name, e)| Some((name.clone(), RowSlots::of(e)?)))
-        .collect::<Option<Vec<_>>>()?;
     let returning = match &i.returning {
         Some(r) => Some(Returning::of(r, def)?),
         None => None,
@@ -537,8 +517,6 @@ fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write
         slots: i.slots.clone(),
         overridden_slots: i.overridden_slots.clone(),
         source,
-        defaults,
-        checks,
         conflict,
         returning,
     })))
@@ -546,13 +524,7 @@ fn plan_insert_rows(i: &BoundInsert, conflict: Option<Conflict>) -> Option<Write
 
 fn assign_of(a: &BoundAssign) -> Option<Assign> {
     Some(match a {
-        BoundAssign::Default(None) => Assign::Default(None),
-        BoundAssign::Default(Some((sql, e))) => {
-            if !crate::select::covered(&e.expr) {
-                return None;
-            }
-            Assign::Default(Some((sql.clone(), e.expr.clone())))
-        }
+        BoundAssign::Default => Assign::Default,
         BoundAssign::Literal(v) => Assign::Literal(v.clone()),
         BoundAssign::Expr(e) => Assign::Expr(RowSlots::of(e)?),
         BoundAssign::JoinedExpr { expr, inputs } => Assign::JoinedExpr {
@@ -719,12 +691,15 @@ impl Write {
             Self::Update(u) => {
                 u.target.calls(names)
                     || u.returning.as_ref().is_some_and(|r| r.calls(names))
-                    || checks_call(&u.checks, names)
+                    || checks_call(&u.def, names)
                     || u.multi_assigns.iter().any(|ma| ma.plan.calls(names))
-                    || u.assigns.iter().any(|a| match a {
-                        Assign::Default(d) => d
-                            .as_ref()
-                            .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
+                    || u.changed.iter().zip(&u.assigns).any(|(cid, a)| match a {
+                        Assign::Default => u
+                            .def
+                            .constraints
+                            .default_exprs
+                            .get(cid)
+                            .is_some_and(|e| catalog_expr_calls_any(e, names)),
                         Assign::Literal(_) => false,
                         Assign::Expr(e) => e.plan.calls(names),
                         Assign::JoinedExpr { plan, .. } => plan.calls(names),
@@ -732,24 +707,29 @@ impl Write {
             }
             Self::Insert(i) => {
                 i.returning.as_ref().is_some_and(|r| r.calls(names))
-                    || checks_call(&i.checks, names)
+                    || checks_call(&i.def, names)
                     || i.conflict
                         .as_ref()
                         .and_then(|c| c.update.as_ref())
                         .is_some_and(|u| {
                             u.filter.as_ref().is_some_and(|f| f.plan.calls(names))
-                                || u.assigns.iter().any(|a| match a {
-                                    Assign::Default(d) => d
-                                        .as_ref()
-                                        .is_some_and(|(_, e)| crate::select::calls_expr(e, names)),
+                                || u.changed.iter().zip(&u.assigns).any(|(cid, a)| match a {
+                                    Assign::Default => i
+                                        .def
+                                        .constraints
+                                        .default_exprs
+                                        .get(cid)
+                                        .is_some_and(|e| catalog_expr_calls_any(e, names)),
                                     Assign::Literal(_) => false,
                                     Assign::Expr(e) => e.plan.calls(names),
                                     Assign::JoinedExpr { plan, .. } => plan.calls(names),
                                 })
                         })
-                    || i.defaults
+                    || i.def
+                        .constraints
+                        .default_exprs
                         .values()
-                        .any(|(_, e)| crate::select::calls_expr(e, names))
+                        .any(|e| catalog_expr_calls_any(e, names))
                     || match &i.source {
                         InsertSource::Select(s) => s.calls(names),
                         InsertSource::Values(rows) => rows.iter().flatten().any(|a| match a {
@@ -999,7 +979,7 @@ impl Update {
                 for (pos, (cid, assign)) in self.changed.iter().zip(&self.assigns).enumerate() {
                     let dt = def.columns[cid.index()].data_type;
                     let v = match assign {
-                        Assign::Default(d) => default_value(def, *cid, d.as_ref(), &env)?,
+                        Assign::Default => default_value(def, *cid, &env)?,
                         Assign::Literal(v) => v.clone(),
                         Assign::Expr(e) => {
                             let input = e.build_input(&values, &[]);
@@ -1023,7 +1003,7 @@ impl Update {
                 for (cid, v) in self.changed.iter().zip(&out) {
                     values[cid.index()] = v.clone();
                 }
-                check_row(def, &self.checks, &values, &env)?;
+                check_row(def, &values, &env)?;
                 if self.returning.is_some() {
                     let live: Vec<Value> = def
                         .live_columns()
@@ -1099,7 +1079,7 @@ impl Update {
             for (pos, (id, assign)) in self.changed.iter().zip(&self.assigns).enumerate() {
                 let dt = def.columns[id.index()].data_type;
                 let v = match assign {
-                    Assign::Default(d) => default_value(def, *id, d.as_ref(), &env)?,
+                    Assign::Default => default_value(def, *id, &env)?,
                     Assign::Literal(v) => v.clone(),
                     Assign::Expr(e) => e.eval_pure(&values, &env)?,
                     Assign::JoinedExpr { .. } => {
@@ -1114,13 +1094,13 @@ impl Update {
                     None => v,
                 };
             }
-            if self.checks.is_empty() && self.returning.is_none() {
+            if def.constraints.checks.is_empty() && self.returning.is_none() {
                 return Ok(());
             }
             for (id, v) in self.changed.iter().zip(out.iter()) {
                 values[id.index()] = v.clone();
             }
-            check_row(def, &self.checks, &values, &env)?;
+            check_row(def, &values, &env)?;
             if self.returning.is_some() {
                 let live: Vec<Value> = def
                     .live_columns()
@@ -1250,75 +1230,87 @@ fn dml_row_bytes(row: &Row) -> usize {
     )
 }
 
-fn checks_call(checks: &[(Option<String>, RowSlots)], names: &[&str]) -> bool {
-    checks.iter().any(|(_, c)| c.plan.calls(names))
+fn catalog_expr_calls_any(expr: &CatalogExpr, names: &[&str]) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            CatalogExpr::Column(_) | CatalogExpr::Literal(_) => {}
+            CatalogExpr::SequenceRef(_) => {
+                if names.contains(&"PG_REGCLASS") || names.contains(&"NEXTVAL") {
+                    return true;
+                }
+            }
+            CatalogExpr::Neg(inner)
+            | CatalogExpr::Not(inner)
+            | CatalogExpr::IsNull(inner)
+            | CatalogExpr::Cast { expr: inner, .. }
+            | CatalogExpr::InList { expr: inner, .. } => stack.push(inner),
+            CatalogExpr::BinOp { lhs, rhs, .. }
+            | CatalogExpr::Cmp { lhs, rhs, .. }
+            | CatalogExpr::And(lhs, rhs)
+            | CatalogExpr::Or(lhs, rhs)
+            | CatalogExpr::Like {
+                expr: lhs,
+                pattern: rhs,
+                ..
+            } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            CatalogExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(op_expr) = operand {
+                    stack.push(op_expr);
+                }
+                for (c, t) in branches {
+                    stack.push(c);
+                    stack.push(t);
+                }
+                if let Some(el) = else_expr {
+                    stack.push(el);
+                }
+            }
+            CatalogExpr::Func { op, args, .. } => {
+                if names.contains(&op.as_str()) {
+                    return true;
+                }
+                stack.extend(args.iter());
+            }
+            CatalogExpr::RowCompare { lhs, rhs, .. } => {
+                stack.extend(lhs.iter());
+                stack.extend(rhs.iter());
+            }
+            CatalogExpr::RowInList { lhs, rows, .. } => {
+                stack.extend(lhs.iter());
+                for row in rows {
+                    stack.extend(row.iter());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn checks_call(def: &TableDef, names: &[&str]) -> bool {
+    def.constraints
+        .checks
+        .iter()
+        .any(|c| catalog_expr_calls_any(&c.expr, names))
 }
 
 /// Checks the table's `CHECK` constraints over `values` (indexed by column id): `TRUE` and
 /// `NULL` pass.
-fn check_row(
-    def: &TableDef,
-    checks: &[(Option<String>, RowSlots)],
-    values: &[Value],
-    env: &Env<'_>,
-) -> Result<()> {
-    for (name, check) in checks {
-        match check.eval_pure(values, env)? {
-            Value::Bool(true) | Value::Null => {}
-            Value::Bool(false) => {
-                return Err(Error::check_violation(
-                    def.name.display_sql(),
-                    name.clone()
-                        .unwrap_or_else(|| format!("{}_check", def.name.name())),
-                ));
-            }
-            other => {
-                return Err(Error::InvalidQuery {
-                    kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                    message: format!("CHECK constraint must evaluate to boolean, found {other:?}"),
-                });
-            }
-        }
-    }
-    Ok(())
+fn check_row(def: &TableDef, values: &[Value], env: &Env<'_>) -> Result<()> {
+    crate::funcs::catalog_eval::eval_table_checks(def, values, env.rc, env.catalog_funcs, None)
 }
 
-/// The value of `DEFAULT` for column `id`: its default expression (`expr`) for the column's
+/// The value of `DEFAULT` for column `id`: its compiled default expression for the column's
 /// type and bounds, or its storage default.
-fn default_value(
-    def: &TableDef,
-    id: ColumnId,
-    expr: Option<&(String, TypedExpr)>,
-    env: &Env<'_>,
-) -> Result<Value> {
-    let dt = def.columns[id.index()].data_type;
-    let v = match expr {
-        None => def.insert_default_fallback(id).clone(),
-        Some((sql, e)) => {
-            if let Ok(Some(v)) = dt.parse_decimal_literal(sql.trim()) {
-                v
-            } else if let TypedExpr::Literal(Value::Text(s), _) = e
-                && dt != DataType::Text
-            {
-                match dt {
-                    DataType::Enum(_) | DataType::Array(rizzdb_core::ArrayElemType::Enum(_)) => dt
-                        .parse_pg_text_param_with_enums(s, env.rc.time_zone(), &|id| {
-                            env.rc.enum_def(id)
-                        })?,
-                    _ => dt.parse_assignment_value_in_tz(s, env.rc.time_zone())?,
-                }
-            } else {
-                let val = crate::expr::eval_row(e, &[], &[], env)?;
-                val.coerce_for_assignment_with_enums(dt, env.rc.time_zone(), &|id| {
-                    env.rc.enum_def(id)
-                })?
-            }
-        }
-    };
-    match def.constraints.type_bounds.get(&id) {
-        Some(&bound) => bound.enforce_assignment(v),
-        None => Ok(v),
-    }
+fn default_value(def: &TableDef, id: ColumnId, env: &Env<'_>) -> Result<Value> {
+    crate::funcs::catalog_eval::eval_table_default(def, id, env.rc, env.catalog_funcs, None)
 }
 
 /// The row id of each of `rows` (the live columns of `def`): found by its primary key (at

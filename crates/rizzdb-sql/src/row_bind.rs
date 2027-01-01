@@ -904,45 +904,6 @@ fn remap_from_slots(from: &mut crate::ir::BoundFrom, target_depth: u16, used: &[
     }
 }
 
-/// The `CHECK` constraints of `def` (name, expression over its row).
-///
-/// # Errors
-///
-/// A constraint that no longer parses or binds against the table.
-pub fn bind_checks(def: &TableDef) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
-    bind_checks_with_catalog(&EmptyCatalog, def)
-}
-
-/// The `CHECK` constraints of `def`, bound with `catalog` available for user-defined enum types.
-///
-/// # Errors
-///
-/// A constraint that no longer parses or binds against the table.
-pub fn bind_checks_with_catalog<C: crate::CatalogLookup>(
-    catalog: &C,
-    def: &TableDef,
-) -> Result<Vec<(Option<String>, BoundRowExpr)>> {
-    if def.constraints.checks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let binder = RowBinder::new(RowScope::Table(def))?;
-    let check = RowClause {
-        place: "in CHECK constraint",
-        params: false,
-        subqueries: false,
-    };
-    def.constraints
-        .checks
-        .iter()
-        .map(|c| {
-            Ok((
-                c.name.clone(),
-                binder.bind_sql_with_catalog(catalog, &c.expr, check)?,
-            ))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

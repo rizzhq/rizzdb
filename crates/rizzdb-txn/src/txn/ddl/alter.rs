@@ -336,15 +336,15 @@ impl<'e> Txn<'e> {
                 .unwrap_or_default();
             (def.name.clone(), cname)
         };
-        let owned_seqs: Vec<rizzdb_core::ObjectName> = self
+        let owned_seqs: Vec<(rizzdb_core::SequenceId, rizzdb_core::ObjectName)> = self
             .live_sequences()
             .into_iter()
             .filter(|seq| seq.is_owned_by(table, column, &table_name, &col_name))
-            .map(|seq| seq.name.clone())
+            .map(|seq| (seq.id, seq.name.clone()))
             .collect();
         let mut seed_views = self.dependent_views_for_table(table, Some(column));
-        for sq in &owned_seqs {
-            seed_views.extend(self.dependent_views_for_sequence(sq));
+        for &(sq_id, _) in &owned_seqs {
+            seed_views.extend(self.dependent_views_for_sequence(sq_id));
         }
         let dep_views = self.transitive_dependent_views(seed_views);
         let mut seq_default_refs: Vec<(TableId, ColumnId, rizzdb_core::ObjectName, String)> =
@@ -358,7 +358,7 @@ impl<'e> Txn<'e> {
                     if let Some(expr) = t.constraints.default_exprs.get(&cid)
                         && owned_seqs
                             .iter()
-                            .any(|sq| default_expr_references_sequence(expr, sq))
+                            .any(|&(sq_id, _)| expr.references_sequence(sq_id))
                     {
                         seq_default_refs.push((t.id, cid, t.name.clone(), col.name.clone()));
                     }
@@ -395,8 +395,8 @@ impl<'e> Txn<'e> {
         }
         // Drop sequences owned by the dropped column (PostgreSQL always drops owned sequences
         // when their owning column is dropped).
-        for sq in owned_seqs {
-            self.drop_sequence_raw(&sq)?;
+        for (sq_id, sq_name) in owned_seqs {
+            self.drop_sequence_raw(sq_id, &sq_name)?;
         }
         let table_def = self.table_def_unguarded(table)?;
         let ordered_ixs = self.ordered_of(table)?;
@@ -744,7 +744,7 @@ impl<'e> Txn<'e> {
         &mut self,
         table: TableId,
         column: ColumnId,
-        expr: String,
+        expr: rizzdb_core::CatalogExpr,
     ) -> Result<()> {
         let _ = self.stage_alter_table(table, SchemaChange::SetColumnDefault { column, expr })?;
         Ok(())

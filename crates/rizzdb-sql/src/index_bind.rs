@@ -162,16 +162,18 @@ fn is_immutable_inset_expr(subj: &TypedExpr, values: &[Value]) -> bool {
 
 /// Lowers a bound, coerced [`BoundRowExpr`] to a `ColumnId`-bound [`IndexExpr`], enforcing the
 /// single-authority PostgreSQL 19 `IMMUTABLE` contract (`42P17`; `docs/internals/indexes-and-segments.md`).
-fn lower_bound_row_expr(
+fn lower_bound_row_expr<C: CatalogLookup>(
+    catalog: &C,
     bound: &BoundRowExpr,
     place: &str,
     tz: &rizzdb_core::TimeZone,
 ) -> Result<IndexExpr> {
-    lower_typed_inner(&bound.expr, &bound.inputs, place, tz)
+    lower_typed_inner(catalog, &bound.expr, &bound.inputs, place, tz)
 }
 
 // recursion-bounded: TypedExpr depth is capped at MAX_EXPR_DEPTH (64) at parse time.
-fn lower_typed_inner(
+fn lower_typed_inner<C: CatalogLookup>(
+    catalog: &C,
     expr: &TypedExpr,
     inputs: &[(bool, ColumnId)],
     place: &str,
@@ -226,12 +228,12 @@ fn lower_typed_inner(
             expr: inner,
             target,
         } => {
-            // Constant-fold direct untyped string-literal temporal and array casts
-            // (`TIMESTAMPTZ '...'`, `'...'::timestamptz`, `'...'::date`, `'{1,2}'::int[]`,
-            // `'{abcd}'::varchar(2)[]`, etc.) via `CastRegistry::cast` in the active session
-            // `TimeZone` so element length/padding/precision/scale bounds match runtime SQL,
-            // while keeping column/expression casts (and chained `'...'::text::timestamptz` /
-            // `'...'::text::int[]`) rejected with `42P17`.
+            // Constant-fold direct untyped string-literal temporal, enum, and array casts
+            // (`TIMESTAMPTZ '...'`, `'...'::timestamptz`, `'...'::date`, `'happy'::mood`,
+            // `'{1,2}'::int[]`, `'{abcd}'::varchar(2)[]`, etc.) via `CastRegistry::cast` in the
+            // active session `TimeZone` so element length/padding/precision/scale bounds and
+            // enum sort orders match runtime SQL, while keeping column/expression casts rejected
+            // with `42P17`.
             if let TypedExpr::Literal(Value::Text(s), _) = inner.as_ref() {
                 let dt = target.output_data_type();
                 let fold_scalar_text = matches!(
@@ -241,15 +243,13 @@ fn lower_typed_inner(
                         bound: None,
                     } if data_type.is_temporal_literal_cast_target()
                         || data_type.is_tz_invariant_text_literal_cast_target()
+                        || matches!(data_type, DataType::Enum(_))
                 );
-                if fold_scalar_text
-                    || matches!(
-                        dt,
-                        DataType::Array(elem)
-                            if !matches!(elem, rizzdb_core::ArrayElemType::Enum(_))
-                    )
-                {
-                    let mut ctx = rizzdb_core::CastContext::unbounded().with_time_zone(tz);
+                if fold_scalar_text || matches!(dt, DataType::Array(_)) {
+                    let enum_lookup = |id| catalog.enum_def(id);
+                    let mut ctx = rizzdb_core::CastContext::unbounded()
+                        .with_time_zone(tz)
+                        .with_enum_lookup(&enum_lookup);
                     return rizzdb_core::CastRegistry::cast(
                         Value::Text(s.clone()),
                         target,
@@ -258,19 +258,10 @@ fn lower_typed_inner(
                     .map(IndexExpr::Literal);
                 }
             }
-            if let TypedExpr::Literal(val, _) = inner.as_ref()
-                && val.is_decimal_or_float()
-                && matches!(
-                    target,
-                    rizzdb_core::CastTarget::Scalar {
-                        data_type: DataType::Float32 | DataType::Float64,
-                        bound: None,
-                    }
-                )
+            if let Some(folded) =
+                crate::catalog_expr_bind::try_fold_float_literal_cast(inner, target)
             {
-                let mut ctx = rizzdb_core::CastContext::unbounded();
-                return rizzdb_core::CastRegistry::cast(val.clone(), target, &mut ctx)
-                    .map(IndexExpr::Literal);
+                return folded.map(IndexExpr::Literal);
             }
             if !is_immutable_index_cast(arg_type_of(inner), target) {
                 return Err(invalid_obj(format!(
@@ -279,12 +270,12 @@ fn lower_typed_inner(
                 )));
             }
             Ok(IndexExpr::Cast {
-                expr: Box::new(lower_typed_inner(inner, inputs, place, tz)?),
+                expr: Box::new(lower_typed_inner(catalog, inner, inputs, place, tz)?),
                 target: target.clone(),
             })
         }
         TypedExpr::Neg { expr: inner, .. } => Ok(IndexExpr::Neg(Box::new(lower_typed_inner(
-            inner, inputs, place, tz,
+            catalog, inner, inputs, place, tz,
         )?))),
         TypedExpr::BinOp { op, lhs, rhs, ty } => {
             if !is_immutable_index_arith(arg_type_of(lhs), arg_type_of(rhs)) {
@@ -294,8 +285,8 @@ fn lower_typed_inner(
             }
             Ok(IndexExpr::BinOp {
                 op: arith_to_index_op(*op),
-                lhs: Box::new(lower_typed_inner(lhs, inputs, place, tz)?),
-                rhs: Box::new(lower_typed_inner(rhs, inputs, place, tz)?),
+                lhs: Box::new(lower_typed_inner(catalog, lhs, inputs, place, tz)?),
+                rhs: Box::new(lower_typed_inner(catalog, rhs, inputs, place, tz)?),
                 result_type: ty.as_data_type(),
             })
         }
@@ -307,20 +298,20 @@ fn lower_typed_inner(
             }
             Ok(IndexExpr::Cmp {
                 op: *op,
-                lhs: Box::new(lower_typed_inner(lhs, inputs, place, tz)?),
-                rhs: Box::new(lower_typed_inner(rhs, inputs, place, tz)?),
+                lhs: Box::new(lower_typed_inner(catalog, lhs, inputs, place, tz)?),
+                rhs: Box::new(lower_typed_inner(catalog, rhs, inputs, place, tz)?),
             })
         }
         TypedExpr::And(a, b) => Ok(IndexExpr::And(
-            Box::new(lower_typed_inner(a, inputs, place, tz)?),
-            Box::new(lower_typed_inner(b, inputs, place, tz)?),
+            Box::new(lower_typed_inner(catalog, a, inputs, place, tz)?),
+            Box::new(lower_typed_inner(catalog, b, inputs, place, tz)?),
         )),
         TypedExpr::Or(a, b) => Ok(IndexExpr::Or(
-            Box::new(lower_typed_inner(a, inputs, place, tz)?),
-            Box::new(lower_typed_inner(b, inputs, place, tz)?),
+            Box::new(lower_typed_inner(catalog, a, inputs, place, tz)?),
+            Box::new(lower_typed_inner(catalog, b, inputs, place, tz)?),
         )),
         TypedExpr::Not(inner) => {
-            let mut lowered = lower_typed_inner(inner, inputs, place, tz)?;
+            let mut lowered = lower_typed_inner(catalog, inner, inputs, place, tz)?;
             if let IndexExpr::InList { negated, .. } = &mut lowered
                 && !*negated
             {
@@ -330,15 +321,15 @@ fn lower_typed_inner(
             Ok(IndexExpr::Not(Box::new(lowered)))
         }
         TypedExpr::IsNull(inner) => Ok(IndexExpr::IsNull(Box::new(lower_typed_inner(
-            inner, inputs, place, tz,
+            catalog, inner, inputs, place, tz,
         )?))),
         TypedExpr::Like {
             expr: subj,
             pattern,
             negated,
         } => Ok(IndexExpr::Like {
-            expr: Box::new(lower_typed_inner(subj, inputs, place, tz)?),
-            pattern: Box::new(lower_typed_inner(pattern, inputs, place, tz)?),
+            expr: Box::new(lower_typed_inner(catalog, subj, inputs, place, tz)?),
+            pattern: Box::new(lower_typed_inner(catalog, pattern, inputs, place, tz)?),
             negated: *negated,
         }),
         TypedExpr::InSet {
@@ -353,7 +344,7 @@ fn lower_typed_inner(
                 )));
             }
             Ok(IndexExpr::InList {
-                expr: Box::new(lower_typed_inner(subj, inputs, place, tz)?),
+                expr: Box::new(lower_typed_inner(catalog, subj, inputs, place, tz)?),
                 values: raw,
                 negated: *negated,
             })
@@ -370,18 +361,18 @@ fn lower_typed_inner(
                 )));
             }
             let op_lowered = match operand {
-                Some(op) => Some(Box::new(lower_typed_inner(op, inputs, place, tz)?)),
+                Some(op) => Some(Box::new(lower_typed_inner(catalog, op, inputs, place, tz)?)),
                 None => None,
             };
             let mut br_lowered = Vec::with_capacity(branches.len());
             for (w, t) in branches {
                 br_lowered.push((
-                    lower_typed_inner(w, inputs, place, tz)?,
-                    lower_typed_inner(t, inputs, place, tz)?,
+                    lower_typed_inner(catalog, w, inputs, place, tz)?,
+                    lower_typed_inner(catalog, t, inputs, place, tz)?,
                 ));
             }
             let el_lowered = match else_expr {
-                Some(el) => Some(Box::new(lower_typed_inner(el, inputs, place, tz)?)),
+                Some(el) => Some(Box::new(lower_typed_inner(catalog, el, inputs, place, tz)?)),
                 None => None,
             };
             Ok(IndexExpr::Case {
@@ -407,7 +398,7 @@ fn lower_typed_inner(
             }
             let mut lowered_args = Vec::with_capacity(args.len());
             for a in args {
-                lowered_args.push(lower_typed_inner(a, inputs, place, tz)?);
+                lowered_args.push(lower_typed_inner(catalog, a, inputs, place, tz)?);
             }
             // Canonicalize constant-list `PG_IN_LIST(subj, lit1, lit2, ...)` into `IndexExpr::InList`.
             if op == BuiltinScalarOp::PgInList && lowered_args.len() >= 2 {
@@ -484,7 +475,7 @@ pub(crate) fn bind_sql_index_key<C: CatalogLookup>(
     };
     let bound = binder.bind_inferring_with_catalog(catalog, expr, clause, &mut [])?;
     let tz = catalog.time_zone();
-    let lowered = lower_bound_row_expr(&bound, place, &tz)?;
+    let lowered = lower_bound_row_expr(catalog, &bound, place, &tz)?;
     if let IndexExpr::Column(cid) = lowered {
         return Ok(IndexKey::Column(cid));
     }
@@ -551,7 +542,7 @@ pub(crate) fn bind_sql_index_predicate<C: CatalogLookup>(
         ));
     }
     let tz = catalog.time_zone();
-    let lowered = lower_bound_row_expr(&bound, place, &tz)?;
+    let lowered = lower_bound_row_expr(catalog, &bound, place, &tz)?;
     lowered.validate(table)?;
     Ok(lowered)
 }

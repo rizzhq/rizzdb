@@ -2,17 +2,15 @@
 //! `CASE [operand] WHEN ... THEN ... [ELSE ...] END`, scalar functions (`COALESCE`, `NULLIF`,
 //! `ABS`, `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTR`).
 
-use rizzdb_core::{DataType, Error, Result, Value};
+#[cfg(test)]
+use rizzdb_core::DataType;
+use rizzdb_core::{Error, Result, Value};
 
 pub(crate) fn invalid(msg: impl Into<String>) -> Error {
     Error::InvalidQuery {
         kind: rizzdb_core::QueryErrorKind::Syntax,
         message: msg.into(),
     }
-}
-
-pub(super) fn value_data_type(v: &Value) -> Option<DataType> {
-    crate::ast::BoundExpr::Literal(v.clone()).data_type()
 }
 
 /// Evaluates a bound and type-coerced [`rizzdb_sql::TypedExpr`] against a row tuple and optional

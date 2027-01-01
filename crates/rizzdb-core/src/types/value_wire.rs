@@ -821,7 +821,15 @@ impl Value {
             Value::Float32(f) => {
                 let x = f.get();
                 if x.is_finite() {
-                    let _ = write!(out, "CAST({x:?} AS REAL)");
+                    let as_i32 = x as i32;
+                    if (-16_777_216.0..=16_777_216.0).contains(&x)
+                        && (as_i32 as f32) == x
+                        && (as_i32 != 0 || !x.is_sign_negative())
+                    {
+                        let _ = write!(out, "({as_i32})::real");
+                    } else {
+                        let _ = write!(out, "({x:?})::real");
+                    }
                 } else {
                     push_quoted(&format!("{x}"), out);
                     out.push_str("::real");
@@ -830,7 +838,15 @@ impl Value {
             Value::Float64(f) => {
                 let x = f.get();
                 if x.is_finite() {
-                    let _ = write!(out, "CAST({x:?} AS DOUBLE PRECISION)");
+                    let as_i64 = x as i64;
+                    if (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&x)
+                        && (as_i64 as f64) == x
+                        && (as_i64 != 0 || !x.is_sign_negative())
+                    {
+                        let _ = write!(out, "({as_i64})::double precision");
+                    } else {
+                        let _ = write!(out, "({x:?})::double precision");
+                    }
                 } else {
                     push_quoted(&format!("{x}"), out);
                     out.push_str("::double precision");

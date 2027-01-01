@@ -13,7 +13,7 @@ use rizzdb_exec::{check_row_foreign_keys, fk_display_name};
 use rizzdb_sql::utility::ParsedForeignKey;
 use rizzdb_txn::Txn;
 
-use super::row_expr::{LazyRowBinder, RowClause, RowEval, RowExpr, RowScope};
+use super::row_expr::RowScope;
 use super::*;
 
 fn sorted_cols(cols: &[ColumnId]) -> Vec<ColumnId> {
@@ -339,22 +339,13 @@ pub(super) fn check_drop_index_fks(txn: &Txn<'_>, idx_id: IndexId) -> Result<()>
     Ok(())
 }
 
-const DEFAULT_CLAUSE: RowClause<'static> = RowClause {
-    place: "in DEFAULT expression",
-    params: false,
-    subqueries: false,
-};
-const CHECK_CLAUSE: RowClause<'static> = RowClause {
-    place: "in CHECK constraint",
-    params: false,
-    subqueries: false,
-};
-
-/// Pre-parsed `DEFAULT` and `CHECK` expressions for a table, reused across every row of an
-/// `INSERT`, `UPDATE`, or `COPY FROM STDIN` (docs/internals/mvcc-and-transactions.md).
+/// Evaluates persisted OID-bound `DEFAULT` and `CHECK` [`rizzdb_core::CatalogExpr`] IR for a
+/// table across rows of `COPY FROM STDIN` and embedded Rust callers
+/// (`docs/internals/mvcc-and-transactions.md`).
 pub struct CompiledTableConstraints {
-    defaults: FxMap<ColumnId, (String, RowExpr)>,
-    checks: Vec<(Option<String>, RowExpr)>,
+    has_defaults: bool,
+    has_checks: bool,
+    volatile_defaults: rizzdb_core::FxSet<ColumnId>,
 }
 
 /// Snapshot-bound catalog-function context for evaluating `DEFAULT nextval(...)` per row
@@ -374,62 +365,52 @@ impl CatalogDefaultContext {
 }
 
 impl CompiledTableConstraints {
-    /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def`.
+    /// Prepares constraint metadata from `def`'s persisted [`rizzdb_core::CatalogExpr`] IR.
     pub fn compile(def: &TableDef) -> Result<Self> {
-        Self::compile_with_catalog(&rizzdb_sql::ir::EmptyCatalog, def)
-    }
-
-    /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def` against `txn`'s
-    /// live catalog snapshot so user-defined `ENUM` casts and built-in enum functions bind cleanly
-    /// (`docs/internals/sql-and-types.md`).
-    pub fn compile_for_txn(txn: &rizzdb_txn::Txn<'_>, def: &TableDef) -> Result<Self> {
-        let cat = crate::reader::ReaderCatalog(txn);
-        Self::compile_with_catalog(&cat, def)
-    }
-
-    /// Parses the catalog-stored `DEFAULT` and `CHECK` SQL expressions of `def` using `catalog`
-    /// so user-defined `ENUM` casts and built-in enum functions bind cleanly (`docs/internals/sql-and-types.md`).
-    pub fn compile_with_catalog<C: rizzdb_sql::CatalogLookup>(
-        catalog: &C,
-        def: &TableDef,
-    ) -> Result<Self> {
-        let mut defaults = FxMap::with_capacity(def.constraints.default_exprs.len());
-        for (&cid, expr_sql) in &def.constraints.default_exprs {
+        let mut volatile_defaults = rizzdb_core::FxSet::new();
+        let mut has_defaults = false;
+        for (&cid, expr) in &def.constraints.default_exprs {
             if !def.is_dropped(cid) {
-                let bound = RowExpr::bind_sql_with_catalog(
-                    catalog,
-                    expr_sql,
-                    RowScope::Constant,
-                    DEFAULT_CLAUSE,
-                )?;
-                defaults.insert(cid, (expr_sql.clone(), bound));
+                has_defaults = true;
+                if expr.has_volatile_or_catalog_func() {
+                    volatile_defaults.insert(cid);
+                }
             }
         }
-        let mut checks = Vec::with_capacity(def.constraints.checks.len());
-        let binder = LazyRowBinder::new(RowScope::Table(def));
-        for chk in &def.constraints.checks {
-            let bound = binder.bind_with_catalog(catalog, &chk.expr, CHECK_CLAUSE)?;
-            checks.push((chk.name.clone(), bound));
-        }
-        Ok(Self { defaults, checks })
+        Ok(Self {
+            has_defaults,
+            has_checks: !def.constraints.checks.is_empty(),
+            volatile_defaults,
+        })
+    }
+
+    /// Prepares constraint metadata from `def`'s persisted [`rizzdb_core::CatalogExpr`] IR.
+    pub fn compile_for_txn(_txn: &rizzdb_txn::Txn<'_>, def: &TableDef) -> Result<Self> {
+        Self::compile(def)
+    }
+
+    /// Prepares constraint metadata from `def`'s persisted [`rizzdb_core::CatalogExpr`] IR.
+    pub fn compile_with_catalog<C: rizzdb_sql::CatalogLookup>(
+        _catalog: &C,
+        def: &TableDef,
+    ) -> Result<Self> {
+        Self::compile(def)
     }
 
     /// Whether the table defines any `DEFAULT` expressions beyond column storage defaults.
     pub fn has_defaults(&self) -> bool {
-        !self.defaults.is_empty()
+        self.has_defaults
     }
 
     /// Whether the table defines any `CHECK` constraints.
     pub fn has_checks(&self) -> bool {
-        !self.checks.is_empty()
+        self.has_checks
     }
 
     /// Whether column `cid`'s `DEFAULT` expression is volatile or calls a catalog/sequence
     /// function (such as `nextval(...)` or `gen_random_uuid()`), requiring per-row evaluation.
     pub fn is_volatile_default(&self, cid: ColumnId) -> bool {
-        self.defaults
-            .get(&cid)
-            .is_some_and(|(_, expr)| expr_is_volatile_default(&expr.expr))
+        self.volatile_defaults.contains(&cid)
     }
 
     /// Evaluates the default value for column `cid` (or `Value::Null` for dropped columns).
@@ -461,34 +442,10 @@ impl CompiledTableConstraints {
         res: &dyn rizzdb_core::ctx::Resources,
         catalog_funcs: Option<&rizzdb_exec::ctx::CatalogFuncs>,
     ) -> Result<Value> {
-        if def.is_dropped(cid) {
-            return Ok(Value::Null);
-        }
-        if let Some((raw_sql, expr)) = self.defaults.get(&cid) {
-            let dt = def.columns[cid.index()].data_type;
-            let raw_val = if let Ok(Some(v)) = dt.parse_decimal_literal(raw_sql.trim()) {
-                v
-            } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &expr.expr
-                && dt != rizzdb_core::DataType::Text
-            {
-                super::enums::parse_text_for_assignment(dt, s, res)?
-            } else {
-                let raw = match catalog_funcs {
-                    Some(cf) => expr.eval_constant_with_catalog(res, cf)?,
-                    None => expr.eval_constant(res)?,
-                };
-                raw.coerce_for_assignment_with_enums(dt, res.time_zone(), &|id| res.enum_def(id))?
-            };
-            if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
-                return bound.enforce_assignment(raw_val);
-            }
-            return Ok(raw_val);
-        }
-        let stored = def.insert_default_fallback(cid).clone();
-        if let Some(&bound) = def.constraints.type_bounds.get(&cid) {
-            return bound.enforce_assignment(stored);
-        }
-        Ok(stored)
+        let hook = |name: &str, args: &[Value]| catalog_funcs.and_then(|f| f(name, args));
+        let cf =
+            catalog_funcs.map(|_| &hook as rizzdb_exec::funcs::catalog_eval::CatalogFuncHook<'_>);
+        rizzdb_exec::funcs::catalog_eval::eval_table_default(def, cid, res, cf, None)
     }
 
     /// Validates all table `CHECK` constraints against `row` using SQL three-valued logic
@@ -499,33 +456,16 @@ impl CompiledTableConstraints {
         row: &Row,
         res: &rizzdb_txn::SnapshotEvalResources,
     ) -> Result<()> {
-        if self.checks.is_empty() {
+        if !self.has_checks {
             return Ok(());
         }
-        let rc = res.as_resources();
-        for (name, expr) in &self.checks {
-            let val = expr.eval_row(rc, def, row, None)?;
-            match val {
-                Value::Bool(true) | Value::Null => {}
-                Value::Bool(false) => {
-                    return Err(Error::check_violation(
-                        def.name.display_sql(),
-                        name.clone()
-                            .unwrap_or_else(|| format!("{}_check", def.name.name())),
-                    ));
-                }
-                other => {
-                    return Err(Error::InvalidQuery {
-                        kind: rizzdb_core::QueryErrorKind::DatatypeMismatch,
-                        message: format!(
-                            "CHECK constraint must evaluate to boolean, found {:?}",
-                            expr_eval::value_data_type(&other)
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(())
+        rizzdb_exec::funcs::catalog_eval::eval_table_checks(
+            def,
+            row.values(),
+            res.as_resources(),
+            None,
+            None,
+        )
     }
 
     /// Enforces column type bounds (`SMALLINT`/`INT`/`VARCHAR`/`CHAR`), `NOT NULL` and column-type
@@ -655,22 +595,94 @@ impl InsertFkValidator {
     }
 }
 
-pub(super) fn validate_default_expr<C: rizzdb_sql::CatalogLookup>(
+/// Whether `expr` invokes any catalog/sequence function (or embeds a `SequenceRef`), meaning
+/// DDL validation must check return-type compatibility without evaluating it (avoiding side
+/// effects such as advancing sequences).
+pub(super) fn catalog_expr_calls_catalog_func(expr: &rizzdb_core::CatalogExpr) -> bool {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            rizzdb_core::CatalogExpr::SequenceRef(_) => return true,
+            rizzdb_core::CatalogExpr::Column(_) | rizzdb_core::CatalogExpr::Literal(_) => {}
+            rizzdb_core::CatalogExpr::Cast { expr: e, .. }
+            | rizzdb_core::CatalogExpr::Neg(e)
+            | rizzdb_core::CatalogExpr::Not(e)
+            | rizzdb_core::CatalogExpr::IsNull(e)
+            | rizzdb_core::CatalogExpr::InList { expr: e, .. } => stack.push(e),
+            rizzdb_core::CatalogExpr::BinOp { lhs, rhs, .. }
+            | rizzdb_core::CatalogExpr::Cmp { lhs, rhs, .. }
+            | rizzdb_core::CatalogExpr::And(lhs, rhs)
+            | rizzdb_core::CatalogExpr::Or(lhs, rhs)
+            | rizzdb_core::CatalogExpr::Like {
+                expr: lhs,
+                pattern: rhs,
+                ..
+            } => {
+                stack.push(lhs);
+                stack.push(rhs);
+            }
+            rizzdb_core::CatalogExpr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                if let Some(op) = operand {
+                    stack.push(op);
+                }
+                for (w, t) in branches {
+                    stack.push(w);
+                    stack.push(t);
+                }
+                if let Some(el) = else_expr {
+                    stack.push(el);
+                }
+            }
+            rizzdb_core::CatalogExpr::Func { op, args, .. } => {
+                if op.is_catalog_func() {
+                    return true;
+                }
+                stack.extend(args.iter());
+            }
+            rizzdb_core::CatalogExpr::RowCompare { lhs, rhs, .. } => {
+                stack.extend(lhs.iter());
+                stack.extend(rhs.iter());
+            }
+            rizzdb_core::CatalogExpr::RowInList { lhs, rows, .. } => {
+                stack.extend(lhs.iter());
+                for row in rows {
+                    stack.extend(row.iter());
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn bind_and_validate_default_expr<C: rizzdb_sql::CatalogLookup>(
     catalog: &C,
     col: &ColumnDef,
     type_bound: Option<rizzdb_core::ColumnTypeBound>,
     expr_sql: &str,
     statement: &dyn rizzdb_core::ctx::Resources,
+) -> Result<rizzdb_core::CatalogExpr> {
+    let (expr, inferred) = rizzdb_sql::bind_default_expr(catalog, col, expr_sql)?;
+    validate_bound_default_expr(&expr, inferred, col, type_bound, statement)?;
+    Ok(expr)
+}
+
+pub(super) fn validate_bound_default_expr(
+    expr: &rizzdb_core::CatalogExpr,
+    inferred: Option<DataType>,
+    col: &ColumnDef,
+    type_bound: Option<rizzdb_core::ColumnTypeBound>,
+    statement: &dyn rizzdb_core::ctx::Resources,
 ) -> Result<()> {
-    let bound =
-        RowExpr::bind_sql_with_catalog(catalog, expr_sql, RowScope::Constant, DEFAULT_CLAUSE)?;
-    let calls_catalog =
-        rizzdb_exec::expr_calls_any(&bound.expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS);
-    if calls_catalog {
+    if catalog_expr_calls_catalog_func(expr) {
         // Catalog functions (e.g. `nextval(...)`) are evaluated per row at INSERT/COPY time,
         // never during DDL, so check type compatibility against a representative value of the
         // expression's inferred return type without advancing sequences.
-        if let Some(inferred) = bound.expr.data_type() {
+        let inferred = inferred.or_else(|| expr.static_data_type(&[]));
+        if let Some(inferred) = inferred {
             if !DataType::can_coerce(
                 inferred,
                 col.data_type,
@@ -699,34 +711,27 @@ pub(super) fn validate_default_expr<C: rizzdb_sql::CatalogLookup>(
             }
         }
     } else {
-        let sample = if let Ok(Some(v)) = col.data_type.parse_decimal_literal(expr_sql.trim()) {
-            v
-        } else if let rizzdb_sql::TypedExpr::Literal(Value::Text(s), _) = &bound.expr
-            && col.data_type != rizzdb_core::DataType::Text
+        if let Some(inferred) = inferred
+            && !matches!(expr, rizzdb_core::CatalogExpr::Literal(Value::Null))
+            && !matches!(expr, rizzdb_core::CatalogExpr::Literal(v) if col.data_type.admits(v))
+            && !DataType::can_coerce(
+                inferred,
+                col.data_type,
+                rizzdb_core::CoercionContext::Assignment,
+            )
         {
-            super::enums::parse_text_for_assignment(col.data_type, s, statement)?
-        } else {
-            if let Some(inferred) = bound.expr.data_type()
-                && !matches!(bound.expr, rizzdb_sql::TypedExpr::Literal(Value::Null, _))
-                && !DataType::can_coerce(
-                    inferred,
-                    col.data_type,
-                    rizzdb_core::CoercionContext::Assignment,
-                )
-            {
-                return Err(Error::InvalidValue {
-                    message: format!(
-                        "DEFAULT expression for column {:?} has type {:?}, incompatible with {:?}",
-                        col.name, inferred, col.data_type
-                    ),
-                });
-            }
-            bound
-                .eval_constant(statement)?
-                .coerce_for_assignment_with_enums(col.data_type, statement.time_zone(), &|id| {
-                    statement.enum_def(id)
-                })?
-        };
+            return Err(Error::InvalidValue {
+                message: format!(
+                    "DEFAULT expression for column {:?} has type {:?}, incompatible with {:?}",
+                    col.name, inferred, col.data_type
+                ),
+            });
+        }
+        let ctx = rizzdb_exec::funcs::catalog_eval::CatalogEvalCtx::constant(statement);
+        let sample = rizzdb_exec::funcs::catalog_eval::eval_catalog_expr(&ctx, expr)?
+            .coerce_for_assignment_with_enums(col.data_type, statement.time_zone(), &|id| {
+                statement.enum_def(id)
+            })?;
         if sample != Value::Null && !col.data_type.admits(&sample) {
             return Err(Error::InvalidValue {
                 message: format!(
@@ -748,7 +753,8 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
     table_name: &rizzdb_core::ObjectName,
     columns: &[ColumnDef],
     default_exprs: &[(String, String)],
-    checks: &[CheckConstraint],
+    prebound_defaults: &[(String, rizzdb_core::CatalogExpr)],
+    checks: &[rizzdb_sql::ParsedCheckConstraint],
     foreign_keys: Vec<ForeignKeyConstraint>,
     type_bounds: &[(String, rizzdb_core::ColumnTypeBound)],
     statement: &dyn rizzdb_core::ctx::Resources,
@@ -779,27 +785,50 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
             kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
             message: format!("table {:?} has too many columns", table_name.display_sql()),
         })?);
-        validate_default_expr(
+        let bound_expr = bind_and_validate_default_expr(
             catalog,
             &columns[pos],
             bounds_map.get(&cid).copied(),
             expr_sql,
             statement,
         )?;
-        map.insert(cid, expr_sql.clone());
+        map.insert(cid, bound_expr);
+    }
+    for (col_name, expr) in prebound_defaults {
+        let pos = columns
+            .iter()
+            .position(|c| c.name == *col_name)
+            .ok_or_else(|| Error::UnknownColumnName {
+                name: col_name.clone(),
+            })?;
+        let cid = ColumnId::new(u16::try_from(pos).map_err(|_| Error::InvalidSchema {
+            kind: rizzdb_core::SchemaErrorKind::InvalidDefinition,
+            message: format!("table {:?} has too many columns", table_name.display_sql()),
+        })?);
+        validate_bound_default_expr(
+            expr,
+            expr.static_data_type(&[]),
+            &columns[pos],
+            bounds_map.get(&cid).copied(),
+            statement,
+        )?;
+        map.insert(cid, expr.clone());
     }
     let mut validated_checks = Vec::with_capacity(checks.len());
     for chk in checks {
-        RowExpr::bind_sql_with_catalog(
+        let expr = rizzdb_sql::bind_check_expr(
             catalog,
-            &chk.expr,
             RowScope::Columns {
                 table: table_name,
                 columns,
             },
-            CHECK_CLAUSE,
+            &chk.expr_sql,
         )?;
-        validated_checks.push(chk.clone());
+        validated_checks.push(CheckConstraint {
+            name: chk.name.clone(),
+            expr,
+            validated: chk.validated,
+        });
     }
     Ok(TableConstraints {
         default_exprs: map,
@@ -810,21 +839,10 @@ pub(super) fn build_table_constraints<C: rizzdb_sql::CatalogLookup>(
     })
 }
 
-fn expr_is_volatile_default(expr: &rizzdb_sql::TypedExpr) -> bool {
-    rizzdb_exec::expr_calls_any(expr, rizzdb_sql::VOLATILE_FUNC_NAMES)
-        || rizzdb_exec::expr_calls_any(expr, &rizzdb_exec::funcs::CATALOG_FUNCTIONS)
-}
-
-pub(super) fn validate_table_checks<C: rizzdb_sql::CatalogLookup>(
-    catalog: &C,
-    def: &TableDef,
-) -> Result<()> {
-    if def.constraints.checks.is_empty() {
-        return Ok(());
-    }
-    let binder = LazyRowBinder::new(RowScope::Table(def));
+pub(super) fn validate_table_checks(def: &TableDef) -> Result<()> {
     for chk in &def.constraints.checks {
-        binder.bind_with_catalog(catalog, &chk.expr, CHECK_CLAUSE)?;
+        chk.expr
+            .validate_in_context(rizzdb_core::ExprContext::Check, Some(def))?;
     }
     Ok(())
 }

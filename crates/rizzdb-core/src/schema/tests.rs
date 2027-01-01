@@ -682,7 +682,52 @@ fn bitmap_index_rules() {
 }
 
 #[test]
-fn check_constraint_rewrites_on_rename_and_blocks_drop() {
+fn check_constraint_binds_column_id_across_rename_and_blocks_drop() {
+    use crate::ast::CmpOp;
+    use crate::{BuiltinScalarOp, CastTarget, CatalogExpr};
+
+    let ck_amount = CatalogExpr::And(
+        Box::new(CatalogExpr::Cmp {
+            op: CmpOp::Gt,
+            lhs: Box::new(CatalogExpr::Column(ColumnId::new(1))),
+            rhs: Box::new(CatalogExpr::Literal(Value::Int64(0))),
+        }),
+        Box::new(CatalogExpr::Cmp {
+            op: CmpOp::Lt,
+            lhs: Box::new(CatalogExpr::Column(ColumnId::new(1))),
+            rhs: Box::new(CatalogExpr::Literal(Value::Int64(1000))),
+        }),
+    );
+    let ck_status = CatalogExpr::Cmp {
+        op: CmpOp::Ne,
+        lhs: Box::new(CatalogExpr::Column(ColumnId::new(2))),
+        rhs: Box::new(CatalogExpr::Literal(Value::text("status"))),
+    };
+    let ck_lower = CatalogExpr::And(
+        Box::new(CatalogExpr::Cmp {
+            op: CmpOp::Ne,
+            lhs: Box::new(CatalogExpr::Func {
+                op: BuiltinScalarOp::Lower,
+                args: vec![CatalogExpr::Column(ColumnId::new(3))],
+                result_type: Some(DataType::Text),
+            }),
+            rhs: Box::new(CatalogExpr::Literal(Value::text("lower"))),
+        }),
+        Box::new(CatalogExpr::Cmp {
+            op: CmpOp::Gt,
+            lhs: Box::new(CatalogExpr::Cast {
+                expr: Box::new(CatalogExpr::Column(ColumnId::new(1))),
+                target: CastTarget::scalar(DataType::Int32),
+            }),
+            rhs: Box::new(CatalogExpr::Literal(Value::Int32(0))),
+        }),
+    );
+    let ck_quoted = CatalogExpr::Cmp {
+        op: CmpOp::Ge,
+        lhs: Box::new(CatalogExpr::Column(ColumnId::new(4))),
+        rhs: Box::new(CatalogExpr::Literal(Value::Int64(0))),
+    };
+
     let mut table = TableDef {
         id: TableId::ZERO,
         name: ObjectName::in_public("orders"),
@@ -699,22 +744,10 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
         evolution: Default::default(),
         constraints: TableConstraints {
             checks: vec![
-                CheckConstraint::new(
-                    Some("ck_amount".to_owned()),
-                    "amount > 0 AND orders.amount < 1000".to_owned(),
-                ),
-                CheckConstraint::new(
-                    Some("ck_status".to_owned()),
-                    "status <> 'status' AND status <> 'a''status' -- status\n AND /* status */ \"status\" <> ''".to_owned(),
-                ),
-                CheckConstraint::new(
-                    Some("ck_lower".to_owned()),
-                    "lower(lower) <> 'lower' AND CAST(amount AS INT) > 0 AND amount::INT > 0".to_owned(),
-                ),
-                CheckConstraint::new(
-                    Some("ck_quoted".to_owned()),
-                    "\"order\" >= 0".to_owned(),
-                ),
+                CheckConstraint::new(Some("ck_amount".to_owned()), ck_amount.clone()),
+                CheckConstraint::new(Some("ck_status".to_owned()), ck_status.clone()),
+                CheckConstraint::new(Some("ck_lower".to_owned()), ck_lower.clone()),
+                CheckConstraint::new(Some("ck_quoted".to_owned()), ck_quoted.clone()),
             ],
             ..TableConstraints::default()
         },
@@ -733,7 +766,7 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
             .is_err()
     );
 
-    // Renaming `amount` -> `total amount` (needs quoting) rewrites bare & table-qualified refs.
+    // Renaming `amount` -> `total amount` requires zero IR mutation and deparses live names.
     table = table
         .evolve(
             &SchemaChange::RenameColumn {
@@ -744,16 +777,13 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
             3,
         )
         .unwrap();
+    assert_eq!(table.constraints.checks[0].expr, ck_amount);
     assert_eq!(
-        table.constraints.checks[0].expr,
-        "\"total amount\" > 0 AND orders.\"total amount\" < 1000"
-    );
-    assert_eq!(
-        table.constraints.checks[2].expr,
-        "lower(lower) <> 'lower' AND CAST(\"total amount\" AS INT) > 0 AND \"total amount\"::INT > 0"
+        table.constraints.checks[0].expr.format_sql(&table),
+        "((\"total amount\" > 0) AND (\"total amount\" < 1000))"
     );
 
-    // Renaming `status` -> `state` preserves string literals & comments verbatim.
+    // Renaming `status` -> `state` leaves string literal `'status'` untouched.
     table = table
         .evolve(
             &SchemaChange::RenameColumn {
@@ -765,8 +795,8 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
         )
         .unwrap();
     assert_eq!(
-        table.constraints.checks[1].expr,
-        "state <> 'status' AND state <> 'a''status' -- status\n AND /* status */ state <> ''"
+        table.constraints.checks[1].expr.format_sql(&table),
+        "(state <> 'status')"
     );
 
     // Renaming `lower` -> `label` leaves `lower(` function name untouched.
@@ -781,11 +811,11 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
         )
         .unwrap();
     assert_eq!(
-        table.constraints.checks[2].expr,
-        "lower(label) <> 'lower' AND CAST(\"total amount\" AS INT) > 0 AND \"total amount\"::INT > 0"
+        table.constraints.checks[2].expr.format_sql(&table),
+        "((lower(label) <> 'lower') AND (CAST(\"total amount\" AS INT) > 0))"
     );
 
-    // Renaming quoted keyword column `"order"` -> `seq` rewrites `"order"` cleanly.
+    // Renaming quoted keyword column `"order"` -> `seq` deparses cleanly.
     table = table
         .evolve(
             &SchemaChange::RenameColumn {
@@ -796,7 +826,10 @@ fn check_constraint_rewrites_on_rename_and_blocks_drop() {
             6,
         )
         .unwrap();
-    assert_eq!(table.constraints.checks[3].expr, "seq >= 0");
+    assert_eq!(
+        table.constraints.checks[3].expr.format_sql(&table),
+        "(seq >= 0)"
+    );
 
     // Adding a new column with old name `amount` can be dropped freely while `"total amount"`
     // remains protected by its CHECK constraint.

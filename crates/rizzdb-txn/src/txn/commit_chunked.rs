@@ -231,6 +231,10 @@ impl rizzdb_core::ctx::Resources for TxnSpillResources {
         self.inner.get().enum_def(id)
     }
 
+    fn sequence_def(&self, id: rizzdb_core::SequenceId) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        self.inner.get().sequence_def(id)
+    }
+
     fn random_u64(&self) -> u64 {
         self.inner.get().random_u64()
     }

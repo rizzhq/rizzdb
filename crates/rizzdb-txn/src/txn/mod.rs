@@ -676,16 +676,25 @@ impl<'e> Txn<'e> {
                 .clone()
         });
         let live = self.live_enums();
-        if live.is_empty() && (!self.explicit_read_only || base.get().is_read_only()) {
+        let live_seqs = self.live_sequences();
+        if live.is_empty()
+            && live_seqs.is_empty()
+            && (!self.explicit_read_only || base.get().is_read_only())
+        {
             return base;
         }
         let mut enums = rizzdb_core::FxMap::with_capacity(live.len());
         for def in live {
             enums.insert(def.id, def);
         }
+        let mut sequences = rizzdb_core::FxMap::with_capacity(live_seqs.len());
+        for seq in live_seqs {
+            sequences.insert(seq.id, seq);
+        }
         rizzdb_core::ctx::SharedResources::new(Arc::new(EnumOverlayResources {
             inner: base,
             enums: Arc::new(enums),
+            sequences: Arc::new(sequences),
             force_read_only: self.explicit_read_only,
         }))
     }
@@ -827,6 +836,7 @@ impl SnapshotEvalResources {
 struct EnumOverlayResources {
     inner: rizzdb_core::ctx::SharedResources,
     enums: Arc<rizzdb_core::FxMap<rizzdb_core::EnumTypeId, Arc<rizzdb_core::EnumDef>>>,
+    sequences: Arc<rizzdb_core::FxMap<rizzdb_core::SequenceId, Arc<rizzdb_core::SequenceDef>>>,
     force_read_only: bool,
 }
 
@@ -888,6 +898,7 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
         rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
             inner: self.inner.get().statement(),
             enums: Arc::clone(&self.enums),
+            sequences: Arc::clone(&self.sequences),
             force_read_only: self.force_read_only,
         }))
     }
@@ -896,6 +907,7 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
         rizzdb_core::ctx::SharedResources::new(Arc::new(Self {
             inner: self.inner.get().tracked_resources(),
             enums: Arc::clone(&self.enums),
+            sequences: Arc::clone(&self.sequences),
             force_read_only: self.force_read_only,
         }))
     }
@@ -942,6 +954,13 @@ impl rizzdb_core::ctx::Resources for EnumOverlayResources {
             .cloned()
             .or_else(|| self.inner.get().enum_def(id))
     }
+
+    fn sequence_def(&self, id: rizzdb_core::SequenceId) -> Option<Arc<rizzdb_core::SequenceDef>> {
+        self.sequences
+            .get(&id)
+            .cloned()
+            .or_else(|| self.inner.get().sequence_def(id))
+    }
 }
 
 #[cfg(test)]
@@ -969,6 +988,7 @@ mod enum_overlay_tests {
         let wrapped = EnumOverlayResources {
             inner: SharedResources::default(),
             enums: Arc::new(map),
+            sequences: Arc::new(FxMap::new()),
             force_read_only: false,
         };
         assert!(wrapped.check_cancel().is_ok());

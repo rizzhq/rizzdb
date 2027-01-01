@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 
 use crate::bands::Bands;
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, EnumTypeId, IndexId, TableId};
+use crate::ids::{ColumnId, EnumTypeId, IndexId, SequenceId, TableId};
 use crate::types::DataType;
 use crate::value::{EnumVal, Value};
 
@@ -118,10 +118,10 @@ pub enum ViewDep {
         /// Canonical view identity `(schema, name)`.
         name: ObjectName,
     },
-    /// Dependency on a persisted sequence by canonical [`ObjectName`].
+    /// Dependency on a persisted sequence by stable [`SequenceId`].
     Sequence {
-        /// Canonical sequence identity `(schema, name)`.
-        name: ObjectName,
+        /// Referenced sequence ID.
+        id: SequenceId,
     },
     /// Dependency on a persisted user-defined `ENUM` type (`docs/internals/sql-and-types.md`).
     Enum {
@@ -145,11 +145,21 @@ pub struct ViewDef {
 }
 
 impl ViewDef {
-    /// Remaps any staged [`TableId`] inside `deps` (`ViewDep::Table`) to its dense committed ID.
-    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+    /// Remaps any staged [`TableId`] or [`SequenceId`] inside `deps` to its dense committed ID.
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
         for dep in &mut self.deps {
-            if let ViewDep::Table { table_id, .. } = dep {
-                *table_id = table_id.remap_staged(base_table_count)?;
+            match dep {
+                ViewDep::Table { table_id, .. } => {
+                    *table_id = table_id.remap_staged(base_table_count)?;
+                }
+                ViewDep::Sequence { id } => {
+                    *id = id.remap_staged(base_sequence_count)?;
+                }
+                ViewDep::View { .. } | ViewDep::Enum { .. } => {}
             }
         }
         Some(())
@@ -199,6 +209,8 @@ impl IdentityKind {
 /// `SERIAL`/`BIGSERIAL`/`SMALLSERIAL`, and `GENERATED ... AS IDENTITY`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceDef {
+    /// Stable monotonic sequence identifier (assigned by `Txn::create_sequence`, never reused).
+    pub id: SequenceId,
     /// Canonical sequence identity `(schema, name)`.
     pub name: ObjectName,
     /// Backing integer type (`Int16`, `Int32`, or `Int64`; default `Int64`).
@@ -258,8 +270,13 @@ impl SequenceDef {
         }
     }
 
-    /// Remaps any staged owning [`TableId`] in `owned_by_id` to its dense committed ID.
-    pub fn remap_staged_ids(&mut self, base_table_count: u32) -> Option<()> {
+    /// Remaps any staged [`SequenceId`] or owning [`TableId`] to its dense committed ID.
+    pub fn remap_staged_ids(
+        &mut self,
+        base_table_count: u32,
+        base_sequence_count: u32,
+    ) -> Option<()> {
+        self.id = self.id.remap_staged(base_sequence_count)?;
         if let Some((tid, _)) = &mut self.owned_by_id {
             *tid = tid.remap_staged(base_table_count)?;
         }
@@ -292,7 +309,8 @@ impl SequenceDef {
     }
 
     /// Builds a default ascending sequence for `data_type` (`SERIAL`/`IDENTITY` or bare
-    /// `CREATE SEQUENCE`).
+    /// `CREATE SEQUENCE`). `id` is initialized to [`SequenceId::ZERO`] and assigned on
+    /// `Txn::create_sequence`.
     pub fn new_default(
         name: ObjectName,
         data_type: DataType,
@@ -301,6 +319,7 @@ impl SequenceDef {
     ) -> Result<Self> {
         let (min_value, max_value) = Self::default_bounds(data_type, 1)?;
         Ok(Self {
+            id: SequenceId::ZERO,
             name,
             data_type,
             increment: 1,
@@ -518,6 +537,22 @@ impl IndexDef {
                     set.insert(c);
                 }
                 set.into_iter().collect()
+            }
+        }
+    }
+
+    /// Appends every [`EnumTypeId`] referenced by expression keys or the partial predicate of this
+    /// index into `out`.
+    pub fn collect_enum_ids(&self, out: &mut alloc::collections::BTreeSet<EnumTypeId>) {
+        if let IndexKind::Ordered {
+            keys, predicate, ..
+        } = &self.kind
+        {
+            for key in keys {
+                key.collect_enum_ids(out);
+            }
+            if let Some(pred) = predicate {
+                pred.collect_enum_ids(out);
             }
         }
     }

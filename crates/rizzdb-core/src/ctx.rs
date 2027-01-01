@@ -11,6 +11,10 @@ use crate::{Error, Result};
 /// Catalog lookup closure for resolving [`crate::EnumTypeId`] to its [`crate::EnumDef`] (`docs/internals/sql-and-types.md`).
 pub type EnumLookup<'a> = &'a dyn Fn(crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>>;
 
+/// Catalog lookup closure for resolving [`crate::SequenceId`] to its [`crate::SequenceDef`] (`docs/internals/mvcc-and-transactions.md`).
+pub type SequenceLookup<'a> =
+    &'a dyn Fn(crate::SequenceId) -> Option<alloc::sync::Arc<crate::SequenceDef>>;
+
 /// Deterministic SplitMix64 fallback stream used by [`Resources::random_u64`] when no engine VFS
 /// or explicit RNG source is attached (`ADR-0011`).
 #[must_use]
@@ -157,6 +161,11 @@ pub trait Resources {
     /// Looks up a user-defined enum definition by its stable [`crate::EnumTypeId`]
     /// (`docs/internals/sql-and-types.md`).
     fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>>;
+
+    /// Looks up a live sequence definition by its stable [`crate::SequenceId`].
+    fn sequence_def(&self, _id: crate::SequenceId) -> Option<alloc::sync::Arc<crate::SequenceDef>> {
+        None
+    }
 
     /// Generates a pseudo-random `u64` for SQL functions such as `gen_random_uuid()`.
     ///
@@ -748,6 +757,10 @@ impl Resources for OnIndexCancelResources {
 
     fn enum_def(&self, id: crate::EnumTypeId) -> Option<alloc::sync::Arc<crate::EnumDef>> {
         self.inner.as_ref().and_then(|i| i.enum_def(id))
+    }
+
+    fn sequence_def(&self, id: crate::SequenceId) -> Option<alloc::sync::Arc<crate::SequenceDef>> {
+        self.inner.as_ref().and_then(|i| i.sequence_def(id))
     }
 
     fn random_u64(&self) -> u64 {

@@ -482,9 +482,17 @@ fn view_sequence_capture_qualifies_ir_literals() {
         fn resolve_sequence(
             &self,
             name: &rizzdb_core::ParsedObjectName,
-        ) -> Option<rizzdb_core::ObjectName> {
+        ) -> Option<Arc<rizzdb_core::SequenceDef>> {
             if name.schema.is_none() && name.name == "my_seq" {
-                Some(rizzdb_core::ObjectName::new("app", "my_seq"))
+                let mut seq = rizzdb_core::SequenceDef::new_default(
+                    rizzdb_core::ObjectName::new("app", "my_seq"),
+                    DataType::Int64,
+                    None,
+                    None,
+                )
+                .expect("valid seq");
+                seq.id = rizzdb_core::SequenceId::new(42);
+                Some(Arc::new(seq))
             } else {
                 None
             }
@@ -512,8 +520,8 @@ fn view_sequence_capture_qualifies_ir_literals() {
         assert!(
             deps.iter().any(|d| matches!(
                 d,
-                rizzdb_core::ViewDep::Sequence { name }
-                    if *name == rizzdb_core::ObjectName::new("app", "my_seq")
+                rizzdb_core::ViewDep::Sequence { id }
+                    if *id == rizzdb_core::SequenceId::new(42)
             )),
             "expected Sequence dep for {sql}, got {deps:?}"
         );
@@ -602,12 +610,22 @@ fn view_dot_in_ident_qualification_and_qualified_update_regression() {
         fn resolve_sequence(
             &self,
             name: &rizzdb_core::ParsedObjectName,
-        ) -> Option<rizzdb_core::ObjectName> {
-            match (name.schema.as_deref(), name.name.as_str()) {
-                (None | Some("public"), "a.b") => Some(rizzdb_core::ObjectName::in_public("a.b")),
-                (Some("s"), "a.b") => Some(rizzdb_core::ObjectName::new("s", "a.b")),
-                _ => None,
-            }
+        ) -> Option<Arc<rizzdb_core::SequenceDef>> {
+            let (id, obj) = match (name.schema.as_deref(), name.name.as_str()) {
+                (None | Some("public"), "a.b") => (
+                    rizzdb_core::SequenceId::new(1),
+                    rizzdb_core::ObjectName::in_public("a.b"),
+                ),
+                (Some("s"), "a.b") => (
+                    rizzdb_core::SequenceId::new(2),
+                    rizzdb_core::ObjectName::new("s", "a.b"),
+                ),
+                _ => return None,
+            };
+            let mut seq = rizzdb_core::SequenceDef::new_default(obj, DataType::Int64, None, None)
+                .expect("valid seq");
+            seq.id = id;
+            Some(Arc::new(seq))
         }
     }
 

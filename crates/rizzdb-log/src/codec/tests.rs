@@ -1265,16 +1265,30 @@ mod unit_tests {
     #[test]
     fn catalog_version_3_constraints_round_trip() {
         let mut constraints = TableConstraints::default();
-        constraints
-            .default_exprs
-            .insert(ColumnId::new(1), "CURRENT_TIMESTAMP".to_owned());
+        constraints.default_exprs.insert(
+            ColumnId::new(1),
+            rizzdb_core::CatalogExpr::Func {
+                op: rizzdb_core::BuiltinScalarOp::CurrentTimestamp,
+                args: Vec::new(),
+                result_type: Some(DataType::Timestamptz),
+            },
+        );
         constraints.checks.push(CheckConstraint::new(
             Some("ck_pos".to_owned()),
-            "id > 0".to_owned(),
+            rizzdb_core::CatalogExpr::Cmp {
+                op: rizzdb_core::ast::CmpOp::Gt,
+                lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)),
+                rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+            },
         ));
-        constraints
-            .checks
-            .push(CheckConstraint::new(None, "val >= 0".to_owned()));
+        constraints.checks.push(CheckConstraint::new(
+            None,
+            rizzdb_core::CatalogExpr::Cmp {
+                op: rizzdb_core::ast::CmpOp::Ge,
+                lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::new(2))),
+                rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+            },
+        ));
         let def = TableDef {
             id: TableId::new(0),
             name: rizzdb_core::ObjectName::in_public("events"),
@@ -1382,9 +1396,10 @@ mod unit_tests {
     #[test]
     fn catalog_v5_keyless_table_round_trip() {
         let mut constraints = rizzdb_core::TableConstraints::default();
-        constraints
-            .default_exprs
-            .insert(ColumnId::new(1), "'x'".to_owned());
+        constraints.default_exprs.insert(
+            ColumnId::new(1),
+            rizzdb_core::CatalogExpr::Literal(Value::text("x")),
+        );
         let def = TableDef {
             id: TableId::new(3),
             name: rizzdb_core::ObjectName::in_public("events"),
@@ -1426,12 +1441,17 @@ mod unit_tests {
     #[test]
     fn catalog_v6_create_table_with_indexes_round_trip() {
         let mut constraints = rizzdb_core::TableConstraints::default();
-        constraints
-            .default_exprs
-            .insert(ColumnId::new(1), "'u'".to_owned());
+        constraints.default_exprs.insert(
+            ColumnId::new(1),
+            rizzdb_core::CatalogExpr::Literal(Value::text("u")),
+        );
         constraints.checks.push(CheckConstraint::new(
             Some("c_pos".to_owned()),
-            "id > 0".to_owned(),
+            rizzdb_core::CatalogExpr::Cmp {
+                op: rizzdb_core::ast::CmpOp::Gt,
+                lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)),
+                rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+            },
         ));
         constraints
             .foreign_keys
@@ -1888,6 +1908,7 @@ mod unit_tests {
     #[test]
     fn catalog_v10_schema_and_sequence_roundtrip_and_version_gate() {
         let seq = rizzdb_core::SequenceDef {
+            id: rizzdb_core::SequenceId::new(1),
             name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             data_type: DataType::Int64,
             increment: 2,
@@ -1915,6 +1936,7 @@ mod unit_tests {
             CatalogChange::CreateSequence(seq.clone()),
             CatalogChange::AlterSequence(seq.clone()),
             CatalogChange::DropSequence {
+                id: rizzdb_core::SequenceId::new(1),
                 name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             },
             CatalogChange::Batch(vec![
@@ -1964,11 +1986,12 @@ mod unit_tests {
                     name: rizzdb_core::ObjectName::in_public("v_base"),
                 },
                 rizzdb_core::ViewDep::Sequence {
-                    name: rizzdb_core::ObjectName::in_public("s_id"),
+                    id: rizzdb_core::SequenceId::new(3),
                 },
             ],
         };
         let seq = rizzdb_core::SequenceDef {
+            id: rizzdb_core::SequenceId::new(3),
             name: rizzdb_core::ObjectName::new("app", "orders_id_seq"),
             data_type: DataType::Int64,
             increment: 1,
@@ -2159,10 +2182,15 @@ mod unit_tests {
 
     #[test]
     fn catalog_v12_alter_table_and_unvalidated_roundtrip() {
+        let ck_id_pos = rizzdb_core::CatalogExpr::Cmp {
+            op: rizzdb_core::ast::CmpOp::Gt,
+            lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)),
+            rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+        };
         let mut unval_constraints = TableConstraints::default();
         unval_constraints.checks.push(CheckConstraint {
             name: Some("ck_unval".to_owned()),
-            expr: "id > 0".to_owned(),
+            expr: ck_id_pos.clone(),
             validated: false,
         });
         unval_constraints
@@ -2202,7 +2230,7 @@ mod unit_tests {
                 table: TableId::new(2),
                 change: SchemaChange::SetColumnDefault {
                     column: ColumnId::new(0),
-                    expr: "42".to_owned(),
+                    expr: rizzdb_core::CatalogExpr::Literal(Value::Int64(42)),
                 },
             },
             CatalogChange::AlterTable {
@@ -2210,7 +2238,7 @@ mod unit_tests {
                 change: SchemaChange::AddCheck {
                     check: CheckConstraint {
                         name: Some("ck_pos".to_owned()),
-                        expr: "id > 0".to_owned(),
+                        expr: ck_id_pos,
                         validated: false,
                     },
                 },
@@ -2736,12 +2764,43 @@ mod unit_tests {
     }
 
     #[test]
-    fn format_v9_structured_object_names_roundtrip_and_rejects_v8() {
-        assert_eq!(FORMAT_VERSION, 9);
+    fn format_v10_catalog_expr_and_sequence_id_roundtrip_and_rejects_v9() {
+        assert_eq!(FORMAT_VERSION, 10);
         let dotted_pub = rizzdb_core::ObjectName::in_public("a.b");
         let schema_a_b = rizzdb_core::ObjectName::new("a", "b");
         let both_dotted = rizzdb_core::ObjectName::new("a.b", "c.d");
         assert_ne!(dotted_pub, schema_a_b);
+
+        let mut tbl_constraints = TableConstraints::default();
+        tbl_constraints.default_exprs.insert(
+            ColumnId::ZERO,
+            rizzdb_core::CatalogExpr::Func {
+                op: rizzdb_core::BuiltinScalarOp::Nextval,
+                args: vec![rizzdb_core::CatalogExpr::SequenceRef(
+                    rizzdb_core::SequenceId::new(7),
+                )],
+                result_type: Some(DataType::Int64),
+            },
+        );
+        tbl_constraints.checks.push(CheckConstraint::new(
+            Some("ck_row_cmp".to_owned()),
+            rizzdb_core::CatalogExpr::RowCompare {
+                op: rizzdb_core::ast::CmpOp::Gt,
+                lhs: vec![rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)],
+                rhs: vec![rizzdb_core::CatalogExpr::Literal(Value::Int64(0))],
+            },
+        ));
+        tbl_constraints.checks.push(CheckConstraint::new(
+            Some("ck_row_in".to_owned()),
+            rizzdb_core::CatalogExpr::RowInList {
+                lhs: vec![rizzdb_core::CatalogExpr::Column(ColumnId::ZERO)],
+                rows: vec![
+                    vec![rizzdb_core::CatalogExpr::Literal(Value::Int64(1))],
+                    vec![rizzdb_core::CatalogExpr::Literal(Value::Int64(2))],
+                ],
+                negated: false,
+            },
+        ));
 
         let records = vec![
             Record::Catalog(CatalogRecord {
@@ -2759,7 +2818,7 @@ mod unit_tests {
                     primary_key_index: None,
                     storage: Default::default(),
                     evolution: Default::default(),
-                    constraints: Default::default(),
+                    constraints: tbl_constraints,
                 }),
             }),
             Record::Catalog(CatalogRecord {
@@ -2774,7 +2833,7 @@ mod unit_tests {
                             name: dotted_pub.clone(),
                         },
                         rizzdb_core::ViewDep::Sequence {
-                            name: schema_a_b.clone(),
+                            id: rizzdb_core::SequenceId::new(7),
                         },
                     ],
                 }),
@@ -2790,6 +2849,7 @@ mod unit_tests {
                 commit_ts: Timestamp::new(4),
                 catalog_version: CatalogVersion::new(4),
                 change: CatalogChange::CreateSequence(rizzdb_core::SequenceDef {
+                    id: rizzdb_core::SequenceId::new(7),
                     name: both_dotted.clone(),
                     data_type: DataType::Int64,
                     increment: 1,
@@ -2809,6 +2869,7 @@ mod unit_tests {
                 commit_ts: Timestamp::new(5),
                 catalog_version: CatalogVersion::new(5),
                 change: CatalogChange::DropSequence {
+                    id: rizzdb_core::SequenceId::new(7),
                     name: both_dotted.clone(),
                 },
             }),
@@ -2849,13 +2910,13 @@ mod unit_tests {
             let bytes = encode_record(rec);
             assert_eq!(bytes[0], FORMAT_VERSION);
             assert_eq!(decode_record(&bytes).unwrap(), *rec);
-            let mut v8 = bytes.clone();
-            v8[0] = 8;
+            let mut v9 = bytes.clone();
+            v9[0] = 9;
             assert!(matches!(
-                decode_record(&v8),
+                decode_record(&v9),
                 Err(CodecError::UnsupportedVersion {
                     what: "format version",
-                    version: 8,
+                    version: 9,
                 })
             ));
         }

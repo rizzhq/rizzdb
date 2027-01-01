@@ -1815,7 +1815,20 @@ fn a_covered_segment_of_another_format_is_not_read_through_the_engine() {
 /// changes (the open may extend the lease first).
 #[test]
 fn a_record_payload_of_another_format_is_refused_through_the_engine() {
-    for found in [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 10, 255] {
+    for found in [
+        0u8,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        rizzdb_log::codec::FORMAT_VERSION + 1,
+        255,
+    ] {
         for last in [false, true] {
             let vfs = current_database(7);
             // The first segment, or the last one that holds a frame.

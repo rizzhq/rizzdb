@@ -101,6 +101,17 @@ impl RowInValueSet {
         self.column_types.get(idx).copied().flatten()
     }
 
+    /// Clones all distinct constant rows stored in this set (complete rows followed by rows
+    /// containing `NULL`).
+    #[must_use]
+    pub fn raw_rows(&self) -> Vec<Vec<Value>> {
+        self.complete_rows
+            .iter()
+            .chain(self.partial_null_rows.iter())
+            .cloned()
+            .collect()
+    }
+
     /// Total number of distinct stored tuples (complete + partial-NULL).
     pub fn len(&self) -> usize {
         self.complete_rows.len() + self.partial_null_rows.len()

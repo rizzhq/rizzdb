@@ -1,13 +1,14 @@
 //! WAL catalog-change, constraint, and sequence codecs (`ADR-0002`, `docs/internals/mvcc-and-transactions.md`).
 
 use rizzdb_core::{
-    CheckConstraint, ColumnDef, ColumnId, ColumnTypeBound, IndexId, SchemaChange, TableConstraints,
-    TableId, TableStorage,
+    CheckConstraint, ColumnDef, ColumnId, ColumnTypeBound, IndexId, SchemaChange, SequenceId,
+    TableConstraints, TableId, TableStorage,
 };
 
 use crate::record::CatalogChange;
 
 use super::comment::{check_fk_action_version, get_set_comment, put_set_comment};
+use super::index_expr::{get_catalog_expr, put_catalog_expr};
 use super::primitives::{Reader, Writer, get_object_name, get_value, put_object_name, put_value};
 use super::records::{
     get_data_type, get_index_def_versioned, get_table_def, put_data_type, put_index_def,
@@ -263,7 +264,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
                 w.u8(25);
                 w.u32(table.get());
                 w.u16(column.get());
-                w.str(expr);
+                put_catalog_expr(w, expr);
             }
             SchemaChange::AddCheck { check } => {
                 w.u8(26);
@@ -275,7 +276,7 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
                         w.str(name);
                     }
                 }
-                w.str(&check.expr);
+                put_catalog_expr(w, &check.expr);
                 w.u8(u8::from(check.validated));
             }
             SchemaChange::AddForeignKey { fk } => {
@@ -371,9 +372,9 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
                             w.u8(1);
                             put_object_name(w, name);
                         }
-                        rizzdb_core::ViewDep::Sequence { name } => {
+                        rizzdb_core::ViewDep::Sequence { id } => {
                             w.u8(2);
-                            put_object_name(w, name);
+                            w.u32(id.get());
                         }
                         rizzdb_core::ViewDep::Enum { id } => {
                             w.u8(3);
@@ -403,8 +404,9 @@ pub(super) fn put_single_catalog_change(w: &mut Writer, change: &CatalogChange, 
             w.u8(19);
             put_sequence_def(w, def, kind_version >= CATALOG_KIND_VERSION_11);
         }
-        CatalogChange::DropSequence { name } => {
+        CatalogChange::DropSequence { id, name } => {
             w.u8(20);
+            w.u32(id.get());
             put_object_name(w, name);
         }
         CatalogChange::RenameIndex { index, name } => {
@@ -466,6 +468,7 @@ fn get_enum_def(r: &mut Reader<'_>) -> DecodeResult<rizzdb_core::EnumDef> {
 }
 
 fn put_sequence_def(w: &mut Writer, def: &rizzdb_core::SequenceDef, include_owned_by_id: bool) {
+    w.u32(def.id.get());
     put_object_name(w, &def.name);
     put_data_type(w, def.data_type);
     w.i64(def.increment);
@@ -501,6 +504,7 @@ fn get_sequence_def(
     r: &mut Reader<'_>,
     include_owned_by_id: bool,
 ) -> DecodeResult<rizzdb_core::SequenceDef> {
+    let id = SequenceId::new(r.u32()?);
     let name = get_object_name(r)?;
     let data_type = get_data_type(r)?;
     let increment = r.i64()?;
@@ -567,6 +571,7 @@ fn get_sequence_def(
         None
     };
     Ok(rizzdb_core::SequenceDef {
+        id,
         name,
         data_type,
         increment,
@@ -791,7 +796,7 @@ pub(super) fn get_single_catalog_change(
                             name: get_object_name(r)?,
                         }),
                         2 => deps.push(rizzdb_core::ViewDep::Sequence {
-                            name: get_object_name(r)?,
+                            id: SequenceId::new(r.u32()?),
                         }),
                         3 => {
                             require_cat_ver(
@@ -854,8 +859,9 @@ pub(super) fn get_single_catalog_change(
         }
         20 => {
             require_cat_ver("DropSequence", CATALOG_KIND_VERSION_10, kind_version)?;
+            let id = SequenceId::new(r.u32()?);
             let name = get_object_name(r)?;
-            Ok(CatalogChange::DropSequence { name })
+            Ok(CatalogChange::DropSequence { id, name })
         }
         22 => {
             require_cat_ver(
@@ -892,7 +898,7 @@ pub(super) fn get_single_catalog_change(
             require_cat_ver("SetColumnDefault", CATALOG_KIND_VERSION_12, kind_version)?;
             let table = TableId::new(r.u32()?);
             let column = ColumnId::new(r.u16()?);
-            let expr = r.str()?;
+            let expr = get_catalog_expr(r)?;
             Ok(CatalogChange::AlterTable {
                 table,
                 change: SchemaChange::SetColumnDefault { column, expr },
@@ -911,7 +917,7 @@ pub(super) fn get_single_catalog_change(
                     });
                 }
             };
-            let expr = r.str()?;
+            let expr = get_catalog_expr(r)?;
             let validated = r.bool()?;
             Ok(CatalogChange::AlterTable {
                 table,
@@ -1065,7 +1071,7 @@ fn put_table_constraints(
     w.len(c.default_exprs.len());
     for (col, expr) in &c.default_exprs {
         w.u16(col.get());
-        w.str(expr);
+        put_catalog_expr(w, expr);
     }
     w.len(c.checks.len());
     for ck in &c.checks {
@@ -1076,7 +1082,7 @@ fn put_table_constraints(
                 w.str(name);
             }
         }
-        w.str(&ck.expr);
+        put_catalog_expr(w, &ck.expr);
     }
     if include_fks {
         w.len(c.foreign_keys.len());
@@ -1125,7 +1131,7 @@ fn get_table_constraints(
     include_v12_validation: bool,
     kind_version: u8,
 ) -> DecodeResult<TableConstraints> {
-    let n_defaults = r.count(6)?;
+    let n_defaults = r.count(3)?;
     let mut default_exprs = std::collections::BTreeMap::new();
     let mut prev_col: Option<ColumnId> = None;
     for _ in 0..n_defaults {
@@ -1137,10 +1143,10 @@ fn get_table_constraints(
             });
         }
         prev_col = Some(col);
-        let expr = r.str()?;
+        let expr = get_catalog_expr(r)?;
         default_exprs.insert(col, expr);
     }
-    let n_checks = r.count(5)?;
+    let n_checks = r.count(2)?;
     let mut checks = Vec::with_capacity(n_checks);
     for _ in 0..n_checks {
         let name = match r.u8()? {
@@ -1153,7 +1159,7 @@ fn get_table_constraints(
                 });
             }
         };
-        let expr = r.str()?;
+        let expr = get_catalog_expr(r)?;
         checks.push(CheckConstraint {
             name,
             expr,

@@ -250,7 +250,7 @@ impl CatalogHistory {
                     CatalogChange::CreateSequence(def) | CatalogChange::AlterSequence(def) => {
                         sequences.insert(def.name.clone(), def.clone());
                     }
-                    CatalogChange::DropSequence { name } => {
+                    CatalogChange::DropSequence { name, .. } => {
                         sequences.remove(name);
                     }
                     CatalogChange::CreateEnum(def) | CatalogChange::AlterEnum(def) => {

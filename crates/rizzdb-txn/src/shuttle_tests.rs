@@ -1496,7 +1496,11 @@ fn shuttle_concurrent_constraint_ddl_and_dml_preserve_invariants() {
                     child,
                     CheckConstraint {
                         name: Some("v_pos".to_owned()),
-                        expr: "v > 0".to_owned(),
+                        expr: rizzdb_core::CatalogExpr::Cmp {
+                            op: rizzdb_core::ast::CmpOp::Gt,
+                            lhs: Box::new(rizzdb_core::CatalogExpr::Column(ColumnId::new(1))),
+                            rhs: Box::new(rizzdb_core::CatalogExpr::Literal(Value::Int64(0))),
+                        },
                         validated: true,
                     },
                 )
