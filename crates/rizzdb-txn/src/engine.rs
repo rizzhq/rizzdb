@@ -236,11 +236,23 @@ impl Engine {
     ///   when `config.row_storage` is `RowStorage::Reference` (`testing` only); under `RowStorage::Lsm` an
     ///   LSM component is opened;
     /// - the re-persist checkpoint's errors.
-    pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+    pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
+        Self::open_cancellable(vfs, config, &|| Ok(()))
+    }
+
+    /// Cooperative-cancel variant of [`Self::open`] used by offline verification so WAL planning,
+    /// replay, and derived-index rebuilds abort promptly on cancellation.
+    pub(crate) fn open_cancellable(
+        vfs: std::sync::Arc<dyn Vfs>,
+        mut config: EngineConfig,
+        check_cancel: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        check_cancel()?;
         let dir_lock = vfs.lock()?;
         config.lsm.validate()?;
         config.resolve_preallocation(vfs.as_ref());
-        let (inner, initial_names) = recovery::open(vfs, config)?;
+        let (inner, initial_names) = recovery::open_cancellable(vfs, config, check_cancel)?;
+        check_cancel()?;
         Self::start(inner, dir_lock, Some(&initial_names))
     }
 }

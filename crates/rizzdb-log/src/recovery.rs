@@ -651,13 +651,25 @@ impl RecoveryPlan {
 /// `Unsupported` for a newer binary's manifest, naming the file; `CheckpointCorrupted` naming
 /// the file or the manifest and the failed check; I/O errors.
 pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
+    plan_cancellable(vfs, &|| Ok(()))
+}
+
+/// Cooperative-cancel variant of [`plan`], polling `check_cancel` between directory listing,
+/// manifest scan, `.sys` decode, entry checks, WAL sizing, and report reads.
+pub fn plan_cancellable(
+    vfs: &Arc<dyn Vfs>,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<RecoveryPlan> {
+    check_cancel()?;
     let fs = vfs.as_ref();
     let names = fs.list()?;
+    check_cancel()?;
     let chosen = match newest_valid_manifest(fs, &names)? {
         Some(m) => m,
         None if holds_data(fs, &names)? => return Err(Error::ManifestMissing),
         None => return Err(Error::NotADatabase),
     };
+    check_cancel()?;
     let n = chosen.n;
     let kept_manifests: Vec<String> = names
         .iter()
@@ -672,6 +684,7 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
         .file
         .ok_or_else(|| corrupted(&name, "system entry without a file"))?;
     let system = read_system_file(fs, &names, &file, manifest.checkpoint_ts)?;
+    check_cancel()?;
     check_entries(&manifest, &system.history)?;
     newer_files.extend(
         names
@@ -682,7 +695,9 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
     let (history, next_txn_id) = (system.history, system.next_txn_id);
     newer_files.sort();
     newer_files.dedup();
+    check_cancel()?;
     let replay_bytes = replay_bytes(fs, manifest.min_replay_from())?;
+    check_cancel()?;
     let (pending, torn_reports, lost_files) = read_reports(fs, &names)?;
     let report = RecoveryReport {
         newer_files,
@@ -890,6 +905,18 @@ pub fn replay(
     target: &mut dyn ReplayTarget,
     policy: InvalidRecordPolicy,
 ) -> Result<Replayed> {
+    replay_cancellable(vfs, plan, target, policy, &|| Ok(()))
+}
+
+/// Cooperative-cancel variant of [`replay`], polling `check_cancel` before every WAL entry.
+pub fn replay_cancellable(
+    vfs: &dyn Vfs,
+    plan: &mut RecoveryPlan,
+    target: &mut dyn ReplayTarget,
+    policy: InvalidRecordPolicy,
+    check_cancel: &dyn Fn() -> Result<()>,
+) -> Result<Replayed> {
+    check_cancel()?;
     let from = plan.manifest.min_replay_from();
     let checkpoint_ts = plan.manifest.checkpoint_ts;
     // The highest durable replay point: a record at or below it cannot be dropped. Persisted
@@ -914,7 +941,11 @@ pub fn replay(
     let mut replayed = 0usize;
     let mut stopped: Option<(Truncation, Timestamp)> = None;
     let mut chunk_segment_pins: Vec<(Timestamp, Timestamp)> = Vec::new();
-    while let Some(entry) = reader.next_entry()? {
+    while let Some(entry) = {
+        check_cancel()?;
+        reader.next_entry()?
+    } {
+        check_cancel()?;
         let Some(segment_first_ts) = reader.current_segment_first_ts() else {
             return Err(Error::wal_corrupted(
                 entry.file,
@@ -962,10 +993,14 @@ pub fn replay(
                 // checks), then scan later segments by frame headers only.
                 let mut records_lost = 1u64;
                 let mut last_lost = ts;
-                while let Some(rest) = reader.next_entry_in_current_segment()? {
+                while let Some(rest) = {
+                    check_cancel()?;
+                    reader.next_entry_in_current_segment()?
+                } {
                     records_lost += 1;
                     last_lost = last_lost.max(rest.record.commit_ts());
                 }
+                check_cancel()?;
                 let (more, more_last) = reader.count_remaining_frames()?;
                 records_lost += more;
                 last_lost = last_lost.max(more_last.unwrap_or(last_lost));

@@ -1387,6 +1387,7 @@ pub struct ReadOnlyOverlayVfs {
     locked: Arc<AtomicBool>,
     memory: Arc<rizzdb_core::MemoryManager>,
     class: rizzdb_core::MemoryClass,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ReadOnlyOverlayVfs {
@@ -1404,7 +1405,22 @@ impl ReadOnlyOverlayVfs {
             locked: Arc::new(AtomicBool::new(false)),
             memory,
             class,
+            cancel: None,
         }
+    }
+
+    /// Attaches a cooperative cancellation flag checked on every VFS and file operation.
+    ///
+    /// When tripped, operations abort promptly with [`Error::QueryCancelled`].
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Option<Arc<AtomicBool>>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    #[inline]
+    fn check_cancel(&self) -> Result<()> {
+        check_overlay_cancel(self.cancel.as_deref())
     }
 
     fn entries(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, OverlayEntry>> {
@@ -1432,6 +1448,17 @@ impl ReadOnlyOverlayVfs {
     }
 }
 
+#[inline]
+fn check_overlay_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(Error::query_cancelled(
+            rizzdb_core::CancelKind::UserRequest,
+            "offline verify cancelled",
+        ));
+    }
+    Ok(())
+}
+
 struct OverlayLock(Arc<AtomicBool>);
 
 impl VfsLock for OverlayLock {}
@@ -1445,6 +1472,7 @@ impl Drop for OverlayLock {
 struct OverlayFile {
     buf: Arc<Mutex<OverlayBuf>>,
     at: Option<usize>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 struct OverlaySyncHandle;
@@ -1468,6 +1496,7 @@ fn read_slice(buf: &[u8], offset: u64, len: usize) -> Vec<u8> {
 
 impl VfsFile for OverlayFile {
     fn len(&self) -> Result<u64> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let buf = self
             .buf
             .lock()
@@ -1476,6 +1505,7 @@ impl VfsFile for OverlayFile {
     }
 
     fn read_all(&self) -> Result<Vec<u8>> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let buf = self
             .buf
             .lock()
@@ -1484,6 +1514,7 @@ impl VfsFile for OverlayFile {
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let buf = self
             .buf
             .lock()
@@ -1492,6 +1523,7 @@ impl VfsFile for OverlayFile {
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let mut buf = self
             .buf
             .lock()
@@ -1505,24 +1537,27 @@ impl VfsFile for OverlayFile {
     }
 
     fn sync(&mut self) -> Result<()> {
-        Ok(())
+        check_overlay_cancel(self.cancel.as_deref())
     }
 
     fn sync_data(&mut self) -> Result<()> {
-        Ok(())
+        check_overlay_cancel(self.cancel.as_deref())
     }
 
     fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         Ok(Box::new(OverlaySyncHandle))
     }
 }
 
 struct OverlayReadFile {
     buf: Arc<Mutex<OverlayBuf>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl VfsReadFile for OverlayReadFile {
     fn len(&self) -> Result<u64> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let buf = self
             .buf
             .lock()
@@ -1531,11 +1566,29 @@ impl VfsReadFile for OverlayReadFile {
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        check_overlay_cancel(self.cancel.as_deref())?;
         let buf = self
             .buf
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(read_slice(&buf.data, offset, len))
+    }
+}
+
+struct CancellableReadFile {
+    inner: Box<dyn VfsReadFile>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl VfsReadFile for CancellableReadFile {
+    fn len(&self) -> Result<u64> {
+        check_overlay_cancel(Some(&self.cancel))?;
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        check_overlay_cancel(Some(&self.cancel))?;
+        self.inner.read_at(offset, len)
     }
 }
 
@@ -1551,6 +1604,7 @@ fn remap_io_op(op: &'static str, err: Error) -> Error {
 
 impl Vfs for ReadOnlyOverlayVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        self.check_cancel()?;
         let mut entries = self.entries();
         let exists = match entries.get(name) {
             Some(OverlayEntry::File(_)) => true,
@@ -1565,10 +1619,15 @@ impl Vfs for ReadOnlyOverlayVfs {
         }
         let buf = self.new_buf(&[]);
         entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
-        Ok(Box::new(OverlayFile { buf, at: None }))
+        Ok(Box::new(OverlayFile {
+            buf,
+            at: None,
+            cancel: self.cancel.clone(),
+        }))
     }
 
     fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        self.check_cancel()?;
         let mut entries = self.entries();
         let exists = match entries.get(name) {
             Some(OverlayEntry::File(_)) => true,
@@ -1585,15 +1644,21 @@ impl Vfs for ReadOnlyOverlayVfs {
             .map_err(|_| io_error("preallocate", name, "preallocation size overflows usize"))?;
         let buf = self.new_buf_zeroed(alloc_len);
         entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
-        Ok(Box::new(OverlayFile { buf, at: Some(0) }))
+        Ok(Box::new(OverlayFile {
+            buf,
+            at: Some(0),
+            cancel: self.cancel.clone(),
+        }))
     }
 
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        self.check_cancel()?;
         let mut entries = self.entries();
         match entries.get(name) {
             Some(OverlayEntry::File(buf)) => Ok(Box::new(OverlayFile {
                 buf: Arc::clone(buf),
                 at: None,
+                cancel: self.cancel.clone(),
             })),
             Some(OverlayEntry::Deleted) => Err(io_error("open", name, "not found")),
             None => {
@@ -1604,26 +1669,40 @@ impl Vfs for ReadOnlyOverlayVfs {
                     .map_err(|e| remap_io_op("open", e))?;
                 let buf = self.new_buf(&data);
                 entries.insert(name.to_owned(), OverlayEntry::File(Arc::clone(&buf)));
-                Ok(Box::new(OverlayFile { buf, at: None }))
+                Ok(Box::new(OverlayFile {
+                    buf,
+                    at: None,
+                    cancel: self.cancel.clone(),
+                }))
             }
         }
     }
 
     fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        self.check_cancel()?;
         let entries = self.entries();
         match entries.get(name) {
             Some(OverlayEntry::File(buf)) => Ok(Box::new(OverlayReadFile {
                 buf: Arc::clone(buf),
+                cancel: self.cancel.clone(),
             })),
             Some(OverlayEntry::Deleted) => Err(io_error("open_read", name, "not found")),
             None => {
                 drop(entries);
-                self.base.open_read(name)
+                let inner = self.base.open_read(name)?;
+                match &self.cancel {
+                    Some(cancel) => Ok(Box::new(CancellableReadFile {
+                        inner,
+                        cancel: Arc::clone(cancel),
+                    })),
+                    None => Ok(inner),
+                }
             }
         }
     }
 
     fn list(&self) -> Result<Vec<String>> {
+        self.check_cancel()?;
         let entries = self.entries();
         let mut names: BTreeSet<String> = self.base.list()?.into_iter().collect();
         for (name, entry) in &*entries {
@@ -1640,10 +1719,12 @@ impl Vfs for ReadOnlyOverlayVfs {
     }
 
     fn list_other(&self) -> Result<Vec<String>> {
+        self.check_cancel()?;
         self.base.list_other()
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.check_cancel()?;
         let mut entries = self.entries();
         let buf = match entries.get(from) {
             Some(OverlayEntry::File(buf)) => Arc::clone(buf),
@@ -1667,6 +1748,7 @@ impl Vfs for ReadOnlyOverlayVfs {
     }
 
     fn remove(&self, name: &str) -> Result<()> {
+        self.check_cancel()?;
         let mut entries = self.entries();
         match entries.get(name) {
             Some(OverlayEntry::File(_)) => {
@@ -1690,7 +1772,7 @@ impl Vfs for ReadOnlyOverlayVfs {
     }
 
     fn sync_dir(&self) -> Result<()> {
-        Ok(())
+        self.check_cancel()
     }
 
     fn prefers_preallocation(&self) -> bool {
@@ -1702,6 +1784,7 @@ impl Vfs for ReadOnlyOverlayVfs {
     }
 
     fn lock(&self) -> Result<Box<dyn VfsLock>> {
+        self.check_cancel()?;
         if self
             .locked
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

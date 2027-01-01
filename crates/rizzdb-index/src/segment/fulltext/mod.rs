@@ -1087,6 +1087,12 @@ pub fn decode_posting64_blob_in(
                 .checked_add(delta)
                 .ok_or_else(|| corrupted(file, "fts extra_tf doc_id overflow"))?
         };
+        if !bm.contains(doc_id) {
+            return Err(corrupted(
+                file,
+                format!("fts extra_tf doc_id {doc_id} absent from posting bitmap"),
+            ));
+        }
         let tf_m2 = decode_uvarint(body, &mut pos)
             .ok_or_else(|| corrupted(file, "truncated fts extra_tf value"))?;
         let tf = tf_m2
@@ -1183,6 +1189,9 @@ pub fn decode_positions64_blob_metered(
         let n_pos = decode_uvarint(body, &mut pos)
             .ok_or_else(|| corrupted(file, "truncated fts positions count"))?
             as usize;
+        if n_pos == 0 {
+            return Err(corrupted(file, "fts positions entry has zero positions"));
+        }
         if n_pos > body.len().saturating_sub(pos) {
             return Err(corrupted(
                 file,
@@ -1209,6 +1218,12 @@ pub fn decode_positions64_blob_metered(
             let p = if j == 0 {
                 pd
             } else {
+                if pd == 0 {
+                    return Err(corrupted(
+                        file,
+                        "fts positions not strictly ascending within document",
+                    ));
+                }
                 prev_p
                     .checked_add(pd)
                     .ok_or_else(|| corrupted(file, "fts position overflow"))?

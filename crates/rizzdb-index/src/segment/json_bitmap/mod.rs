@@ -36,8 +36,8 @@ use crate::segment::cache::{NoopSegmentCache, SegmentCache};
 use crate::segment::container::{
     KeyBitmapBlock, SegWriter, decode_err as seg_decode_err, encode_key_block_payload,
     get_key_block_dir, get_or_load_cached, get_seg_meta_header, get_seg_meta_ts_range, io_err,
-    lookup_key_in_dir, open_segment, put_candidates, put_dirty_by_ts, put_key_block_dir,
-    put_seg_meta_header, put_seg_meta_ts_range, read_key_block_uncached, verify_seg_ref_matches,
+    lookup_key_in_dir, put_candidates, put_dirty_by_ts, put_key_block_dir, put_seg_meta_header,
+    put_seg_meta_ts_range, read_key_block_uncached, verify_seg_ref_matches,
 };
 
 /// Maximum UTF-8 byte length of a single indexed JSON dot-path.

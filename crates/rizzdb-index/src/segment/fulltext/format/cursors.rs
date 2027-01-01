@@ -39,7 +39,9 @@ impl<'a> FtsTermCursor<'a> {
             if self.next_block >= self.reader.meta.dict_dir.len() {
                 return Ok(None);
             }
-            let blk = self.reader.read_dict_block_uncached(self.next_block)?;
+            let blk = self
+                .reader
+                .read_dict_block_uncached_in(self.next_block, MemoryClass::MaintenanceRecovery)?;
             self.next_block += 1;
             self.entries = blk.into_iter();
         }
@@ -70,7 +72,10 @@ impl<'a> FtsDocLenCursor<'a> {
             if self.next_block >= self.reader.meta.doc_len_dir.len() {
                 return Ok(None);
             }
-            let blk = self.reader.read_doc_len_block_uncached(self.next_block)?;
+            let blk = self.reader.read_doc_len_block_uncached_in(
+                self.next_block,
+                MemoryClass::MaintenanceRecovery,
+            )?;
             self.next_block += 1;
             let vec: Vec<(u64, u16)> = match blk {
                 DocLenBlock::Dense {
@@ -172,7 +177,8 @@ fn merge_term_postings<'a>(
             };
             fa
         };
-        let raw_pos = reader.read_positions_raw_uncached(entry.all)?;
+        let raw_pos =
+            reader.read_positions_raw_uncached_in(entry.all, MemoryClass::MaintenanceRecovery)?;
         let filtered_title = match entry.title {
             Some(tr) => {
                 let raw_t = reader.read_title_posting_uncached_in(

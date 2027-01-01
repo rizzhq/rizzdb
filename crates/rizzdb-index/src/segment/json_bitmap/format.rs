@@ -357,8 +357,24 @@ impl JsonBitmapSegmentReader {
         expect: &JsonSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes, _raw_meta_guard) =
-            open_segment(vfs, seg_ref, IndexSegmentFamily::JsonBitmap, cache.as_ref())?;
+        Self::open_in(vfs, seg_ref, expect, cache, MemoryClass::Query)
+    }
+
+    /// Like [`Self::open`], charging metadata buffers explicitly to `class`.
+    pub fn open_in(
+        vfs: &dyn Vfs,
+        seg_ref: &IndexSegmentRef,
+        expect: &JsonSegmentExpect,
+        cache: Arc<dyn SegmentCache>,
+        class: MemoryClass,
+    ) -> Result<Self> {
+        let (opened, meta_bytes, _raw_meta_guard) = crate::segment::container::open_segment_in(
+            vfs,
+            seg_ref,
+            IndexSegmentFamily::JsonBitmap,
+            cache.as_ref(),
+            class,
+        )?;
         let memory = cache.memory();
         let meta = decode_json_meta(
             &opened.name,
@@ -369,6 +385,7 @@ impl JsonBitmapSegmentReader {
             expect.table,
             expect.is_base,
             &memory,
+            class,
         )?;
 
         if meta.column != expect.column {
@@ -471,9 +488,83 @@ impl JsonBitmapSegmentReader {
         &self,
         check_cancel: &dyn Fn() -> Result<()>,
     ) -> Result<u64> {
-        for entry in self.meta.add_blocks.iter().chain(&self.meta.del_blocks) {
+        if self.meta.live_ins.and_len_candidates(&self.meta.live_del) != 0 {
+            return Err(corrupted(
+                &self.file_name,
+                "json bitmap segment live_ins and live_del overlap",
+            ));
+        }
+        if self.meta.is_base && self.meta.row_count != self.meta.live_ins.len() {
+            return Err(corrupted(
+                &self.file_name,
+                format!(
+                    "base json bitmap row_count {} differs from live_ins {}",
+                    self.meta.row_count,
+                    self.meta.live_ins.len()
+                ),
+            ));
+        }
+        let mut distinct_paths: u64 = 0;
+        let mut last_path: Option<String> = None;
+        let mut distinct_scalars: u64 = 0;
+        for entry in &self.meta.add_blocks {
             check_cancel()?;
-            let _ = self.read_block_uncached(entry)?;
+            let blk = self.read_block_uncached_in(entry, MemoryClass::MaintenanceRecovery)?;
+            let mut type_mask = 0u8;
+            for (key, _) in &blk.entries {
+                type_mask |= key.type_bit();
+                if last_path.as_deref() != Some(key.path.as_str()) {
+                    distinct_paths = distinct_paths.saturating_add(1);
+                    last_path = Some(key.path.clone());
+                }
+                if matches!(key.sub, JsonSubKey::Scalar(_)) {
+                    distinct_scalars = distinct_scalars.saturating_add(1);
+                }
+            }
+            if type_mask != entry.type_mask {
+                return Err(corrupted(
+                    &self.file_name,
+                    format!(
+                        "json bitmap add block at offset {} type_mask {:#x} != directory {:#x}",
+                        entry.offset, type_mask, entry.type_mask
+                    ),
+                ));
+            }
+        }
+        if distinct_paths != self.meta.path_count {
+            return Err(corrupted(
+                &self.file_name,
+                format!(
+                    "json bitmap path_count {} differs from scanned paths {distinct_paths}",
+                    self.meta.path_count
+                ),
+            ));
+        }
+        if distinct_scalars != self.meta.value_count {
+            return Err(corrupted(
+                &self.file_name,
+                format!(
+                    "json bitmap value_count {} differs from scanned scalar values {distinct_scalars}",
+                    self.meta.value_count
+                ),
+            ));
+        }
+        for entry in &self.meta.del_blocks {
+            check_cancel()?;
+            let blk = self.read_block_uncached_in(entry, MemoryClass::MaintenanceRecovery)?;
+            let type_mask = blk
+                .entries
+                .iter()
+                .fold(0u8, |acc, (k, _)| acc | k.type_bit());
+            if type_mask != entry.type_mask {
+                return Err(corrupted(
+                    &self.file_name,
+                    format!(
+                        "json bitmap del block at offset {} type_mask {:#x} != directory {:#x}",
+                        entry.offset, type_mask, entry.type_mask
+                    ),
+                ));
+            }
         }
         Ok(self.file_ref.len)
     }
@@ -526,6 +617,32 @@ impl JsonBitmapSegmentReader {
             &entry.last_key,
             entry.row_sum,
             &self.cache.memory(),
+            |r| get_json_key(&self.file_name, r),
+            JsonKey::heap_bytes,
+        )
+    }
+
+    /// Like [`Self::read_block_uncached`], charging raw and decoded buffers explicitly to `class`.
+    pub fn read_block_uncached_in(
+        &self,
+        entry: &JsonBlockDirEntry,
+        class: MemoryClass,
+    ) -> Result<JsonBitmapBlock> {
+        let file = self
+            .file
+            .as_ref()
+            .expect("reader handle open while referenced");
+        crate::segment::container::read_key_block_uncached_in(
+            file,
+            &self.file_name,
+            entry.offset,
+            entry.len,
+            entry.entry_count,
+            &entry.first_key,
+            &entry.last_key,
+            entry.row_sum,
+            &self.cache.memory(),
+            class,
             |r| get_json_key(&self.file_name, r),
             JsonKey::heap_bytes,
         )
@@ -750,7 +867,9 @@ impl<'a> RawStreamCursor<'a> {
                 return Ok(None);
             };
             self.next_block += 1;
-            let block = self.reader.read_block_uncached(entry)?;
+            let block = self
+                .reader
+                .read_block_uncached_in(entry, MemoryClass::MaintenanceRecovery)?;
             self.entries = block.entries.into_iter();
         }
     }

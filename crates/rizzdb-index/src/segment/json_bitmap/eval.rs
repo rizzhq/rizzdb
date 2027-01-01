@@ -1051,6 +1051,7 @@ pub(super) fn decode_json_meta(
     expected_table: TableId,
     expected_is_base: bool,
     memory: &Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<JsonSegmentMeta> {
     let mut r = Reader::new(bytes);
     let (_version, is_base, index, table) = get_seg_meta_header(
@@ -1066,40 +1067,40 @@ pub(super) fn decode_json_meta(
     let (min_ts, max_ts, lower_ts, row_count) = get_seg_meta_ts_range(&mut r, file)?;
     let path_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
     let value_count = r.u64().map_err(|e| seg_decode_err(file, e))?;
-    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     let live_ins = crate::segment::container::get_candidates_guarded(
         &mut r,
         file,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     let live_del = crate::segment::container::get_candidates_guarded(
         &mut r,
         file,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     let overflow_any_add = crate::segment::container::get_candidates_guarded(
         &mut r,
         file,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     let overflow_any_del = crate::segment::container::get_candidates_guarded(
         &mut r,
         file,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     let dirty_by_ts = crate::segment::container::get_dirty_by_ts_guarded(
         &mut r,
         file,
         memory,
-        MemoryClass::Query,
+        class,
         false,
         &mut meta_guard,
     )?;

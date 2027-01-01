@@ -285,15 +285,16 @@ pub(crate) struct OpenedSegment {
 
 /// Opens `<seg.file.id>.seg`, verifies file length, header magic, 48-byte `RZSF` footer + CRC,
 /// manifest `footer_crc`, family/base `footer.flags`, and metadata bounds + CRC, returning the
-/// pooled [`OpenedSegment`] and validated metadata payload bytes.
-pub(crate) fn open_segment(
+/// pooled [`OpenedSegment`] and validated metadata payload bytes charged to `class`.
+pub(crate) fn open_segment_in(
     vfs: &dyn Vfs,
     seg: &IndexSegmentRef,
     expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     cache: &dyn SegmentCache,
+    class: MemoryClass,
 ) -> Result<(OpenedSegment, Vec<u8>, rizzdb_core::MemoryGuard)> {
     let (file, name, data_start, footer, meta_bytes, raw_meta_guard) =
-        validate_segment_envelope(vfs, seg, expected_family, &cache.memory())?;
+        validate_segment_envelope(vfs, seg, expected_family, &cache.memory(), class)?;
     let seg_file = SegmentFile::from_open(cache, seg.file.id, seg.file.len, file);
     Ok((
         OpenedSegment {
@@ -314,6 +315,7 @@ fn validate_segment_envelope(
     seg: &IndexSegmentRef,
     expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     memory: &std::sync::Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<(
     Box<dyn rizzdb_log::VfsReadFile>,
     String,
@@ -385,7 +387,7 @@ fn validate_segment_envelope(
     {
         return Err(corrupted(&name, "invalid metadata offset/length in footer"));
     }
-    let raw_meta_guard = memory.reserve_hard(MemoryClass::Query, u64::from(meta_len))?;
+    let raw_meta_guard = SegmentFile::reserve_raw_io(memory, class, u64::from(meta_len))?;
     let meta_bytes = file.read_at(meta_offset, meta_len as usize)?;
     if meta_bytes.len() != meta_len as usize || crc32c(&meta_bytes) != meta_crc {
         return Err(corrupted(&name, "metadata CRC mismatch"));
@@ -421,7 +423,13 @@ pub fn verify_segment_envelope(
     expected_family: rizzdb_log::manifest::IndexSegmentFamily,
     cache: &dyn SegmentCache,
 ) -> Result<u64> {
-    let _ = validate_segment_envelope(vfs, seg, expected_family, &cache.memory())?;
+    let _ = validate_segment_envelope(
+        vfs,
+        seg,
+        expected_family,
+        &cache.memory(),
+        MemoryClass::MaintenanceRecovery,
+    )?;
     Ok(seg.file.len)
 }
 
@@ -434,10 +442,27 @@ pub(crate) fn read_crc_block(
     len: u32,
     memory: &std::sync::Arc<MemoryManager>,
 ) -> Result<super::cache::MeteredBuf> {
+    let class = if memory.share(MemoryClass::Cache) > 0 {
+        MemoryClass::Cache
+    } else {
+        MemoryClass::Query
+    };
+    read_crc_block_in(file, file_name, offset, len, memory, class)
+}
+
+/// Like [`read_crc_block`], charging the raw block read buffer explicitly to `class`.
+pub(crate) fn read_crc_block_in(
+    file: &SegmentFile,
+    file_name: &str,
+    offset: u64,
+    len: u32,
+    memory: &std::sync::Arc<MemoryManager>,
+    class: MemoryClass,
+) -> Result<super::cache::MeteredBuf> {
     let total = (len as usize)
         .checked_add(4)
         .ok_or_else(|| corrupted(file_name, "block length overflow"))?;
-    let mut raw = file.read_at(offset, total, memory)?;
+    let mut raw = file.read_at_in(offset, total, memory, class)?;
     let payload_len = len as usize;
     wire::decode_crc_block(&raw, payload_len).map_err(|msg| {
         if msg == "block CRC mismatch" {
@@ -1252,6 +1277,39 @@ pub(crate) fn read_key_block_uncached<K: Ord>(
         row_sum,
         memory,
         MemoryClass::Query,
+        get_key,
+    )?;
+    let charge = KeyBitmapBlock::compute_charge_with(&entries, key_heap_bytes);
+    Ok(KeyBitmapBlock { entries, charge })
+}
+
+/// Like [`read_key_block_uncached`], charging both raw read and decoded entry buffers explicitly
+/// to `class`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_key_block_uncached_in<K: Ord>(
+    file: &SegmentFile,
+    file_name: &str,
+    offset: u64,
+    len: u32,
+    entry_count: u32,
+    first_key: &K,
+    last_key: &K,
+    row_sum: u64,
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
+    get_key: impl FnMut(&mut Reader<'_>) -> Result<K>,
+    key_heap_bytes: impl Fn(&K) -> u64,
+) -> Result<KeyBitmapBlock<K>> {
+    let payload = read_crc_block_in(file, file_name, offset, len, memory, class)?;
+    let entries = decode_key_block_entries(
+        file_name,
+        &payload,
+        entry_count,
+        first_key,
+        last_key,
+        row_sum,
+        memory,
+        class,
         get_key,
     )?;
     let charge = KeyBitmapBlock::compute_charge_with(&entries, key_heap_bytes);

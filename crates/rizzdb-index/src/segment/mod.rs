@@ -15,6 +15,7 @@ use rizzdb_log::files::FileId;
 use rizzdb_log::manifest::IndexSegmentRef;
 
 pub mod bitmap;
+mod bitmap_codec;
 pub mod cache;
 pub(crate) mod container;
 pub mod delta;

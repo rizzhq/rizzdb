@@ -696,9 +696,9 @@ fn seg_orch_resident_meta_read_bounds_verify_cancel_and_fuzz_crcs() {
     drop(wtx);
 
     // 4. Online `verify_cancellable` cancels cleanly on pre-set cancel flag.
-    let cancel = AtomicBool::new(true);
+    let cancel = Arc::new(AtomicBool::new(true));
     let err = e
-        .verify_cancellable(rizzdb_txn::VerifyOptions::default(), Some(&cancel))
+        .verify_cancellable(rizzdb_txn::VerifyOptions::default(), Some(cancel))
         .expect_err("pre-cancelled verify must return QueryCancelled");
     assert!(matches!(err, Error::QueryCancelled { .. }));
 

@@ -2,6 +2,7 @@
 
 mod cursors;
 mod reader;
+mod verify;
 mod writer;
 
 use std::collections::BTreeMap;

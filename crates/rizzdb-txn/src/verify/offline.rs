@@ -77,7 +77,7 @@ impl Engine {
         let mut report = VerifyReport::default();
 
         // Step A: Raw on-disk plan + manifest/file/WAL checks directly on `ro_vfs`.
-        let plan = match rizzdb_log::recovery::plan(&ro_vfs) {
+        let plan = match rizzdb_log::recovery::plan_cancellable(&ro_vfs, &check_cancel) {
             Ok(p) => p,
             Err(e) => match classify_verify_err(e) {
                 VerifyErrorClass::Abort(abort) => return Err(abort),
@@ -121,12 +121,15 @@ impl Engine {
         // Step B: Open temporary `Engine` on an in-memory `ReadOnlyOverlayVfs` wrapping `ro_vfs`.
         config.maintenance = Maintenance::Manual;
         config.scrub.enabled = false;
-        let overlay_vfs: Arc<dyn Vfs> = Arc::new(ReadOnlyOverlayVfs::new(
-            Arc::clone(&ro_vfs),
-            Arc::clone(&overlay_memory),
-            rizzdb_core::MemoryClass::MaintenanceRecovery,
-        ));
-        match Engine::open(overlay_vfs, config) {
+        let overlay_vfs: Arc<dyn Vfs> = Arc::new(
+            ReadOnlyOverlayVfs::new(
+                Arc::clone(&ro_vfs),
+                Arc::clone(&overlay_memory),
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            )
+            .with_cancel(cancel.clone()),
+        );
+        match Engine::open_cancellable(overlay_vfs, config, &check_cancel) {
             Ok(overlay) => {
                 verify_overlay_after_open(
                     &overlay,
@@ -343,7 +346,7 @@ fn verify_overlay_after_open(
 
     if options.check_orphans {
         check_cancel()?;
-        verify_no_orphans_on_vfs(ro_vfs, known_ids, report);
+        verify_no_orphans_on_vfs(ro_vfs, known_ids, &check_cancel, report)?;
     }
 
     if options.check_cross_structures {
@@ -772,8 +775,14 @@ pub(super) fn verify_index_segment_on_vfs(
                     def: def.clone(),
                     positions,
                 };
-                BitmapSegmentReader::open(vfs, seg, &expect, uncached)
-                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
+                BitmapSegmentReader::open_in(
+                    vfs,
+                    seg,
+                    &expect,
+                    uncached,
+                    rizzdb_core::MemoryClass::MaintenanceRecovery,
+                )
+                .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
             (IndexKind::Bitmap { .. }, None) => Err(Error::checkpoint_corrupted(
                 name.clone(),
@@ -797,8 +806,14 @@ pub(super) fn verify_index_segment_on_vfs(
                     column: *column,
                     is_base: seg.is_base,
                 };
-                JsonBitmapSegmentReader::open(vfs, seg, &expect, uncached)
-                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
+                JsonBitmapSegmentReader::open_in(
+                    vfs,
+                    seg,
+                    &expect,
+                    uncached,
+                    rizzdb_core::MemoryClass::MaintenanceRecovery,
+                )
+                .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
             other => Err(Error::checkpoint_corrupted(
                 name.clone(),
@@ -815,8 +830,14 @@ pub(super) fn verify_index_segment_on_vfs(
                     columns: columns.clone(),
                     is_base: seg.is_base,
                 };
-                FtsSegmentReader::open(vfs, seg, &expect, uncached)
-                    .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
+                FtsSegmentReader::open_in(
+                    vfs,
+                    seg,
+                    &expect,
+                    uncached,
+                    rizzdb_core::MemoryClass::MaintenanceRecovery,
+                )
+                .and_then(|r| r.verify_all_blocks_cancellable(check_cancel))
             }
             other => Err(Error::checkpoint_corrupted(
                 name.clone(),
@@ -996,20 +1017,28 @@ pub(super) fn verify_wal_on_vfs(
 pub(super) fn verify_no_orphans_on_vfs(
     vfs: &dyn Vfs,
     known_ids: &FxSet<FileId>,
+    check_cancel: &dyn Fn() -> Result<()>,
     report: &mut VerifyReport,
-) {
+) -> Result<()> {
+    check_cancel()?;
     let names = match vfs.list() {
         Ok(n) => n,
-        Err(e) => {
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IoError,
-                target: "vfs.list".to_owned(),
-                detail: e.to_string(),
-            });
-            return;
-        }
+        Err(e) => match classify_verify_err(e) {
+            VerifyErrorClass::Abort(abort) => return Err(abort),
+            VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                report.findings.push(VerifyFinding {
+                    kind: VerifyFindingKind::IoError,
+                    target: "vfs.list".to_owned(),
+                    detail: err.to_string(),
+                });
+                return Ok(());
+            }
+        },
     };
-    for name in names {
+    for (idx, name) in names.into_iter().enumerate() {
+        if (idx & 0x3f) == 0 {
+            check_cancel()?;
+        }
         let Some((fid, kind)) = parse_file_name(&name) else {
             continue;
         };
@@ -1025,4 +1054,5 @@ pub(super) fn verify_no_orphans_on_vfs(
             });
         }
     }
+    Ok(())
 }

@@ -2536,7 +2536,7 @@ fn verify_and_scrub_cancel_mid_file_for_wal_run_and_blob_row_and_column() {
             let cancel = Arc::new(AtomicBool::new(false));
             hook.arm_cancel(2, Arc::clone(&cancel));
             let err = engine
-                .verify_cancellable(baseline_opts, Some(cancel.as_ref()))
+                .verify_cancellable(baseline_opts, Some(Arc::clone(&cancel)))
                 .unwrap_err();
             assert!(
                 matches!(err, Error::QueryCancelled { .. }),
@@ -2917,9 +2917,9 @@ fn verify_and_scrub_isolate_seg_handles_from_file_pool_and_wire_cancel_arc() {
     );
 
     // 3. `verify_cancellable` with cross-structure checks enabled propagates cancellation promptly.
-    let cancel = AtomicBool::new(true);
+    let cancel = Arc::new(AtomicBool::new(true));
     let err = engine
-        .verify_cancellable(VerifyOptions::default(), Some(&cancel))
+        .verify_cancellable(VerifyOptions::default(), Some(cancel))
         .expect_err("pre-set cancel must abort verify_cancellable");
     assert!(
         matches!(err, Error::QueryCancelled { .. }),
@@ -3185,4 +3185,386 @@ fn verify_offline_respects_cooperative_cancel_flag() {
     )
     .expect("uncancelled verify_offline_cancellable");
     assert!(ok.is_ok(), "unexpected findings: {:?}", ok.findings);
+}
+
+#[test]
+fn verify_detects_same_cardinality_rowid_swaps_across_bitmap_pos1_bands_json_and_fts() {
+    use rizzdb_core::{Bands, BitmapColumn, Json};
+    use rizzdb_log::manifest::{IndexSegmentFamily, ManifestV2};
+
+    let build_vfs = |swap: Option<&str>| -> SimVfs {
+        let vfs = SimVfs::new(0x5A1E_0001);
+        let cfg = EngineConfig {
+            maintenance: Maintenance::Manual,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(vfs.clone()), cfg).expect("create engine");
+        let (tbl, _) = engine
+            .create_table(TableDefInput {
+                name: rizzdb_core::ObjectName::in_public("items"),
+                columns: vec![
+                    ColumnDef {
+                        name: "id".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "cat".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "region".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "price".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "payload".to_owned(),
+                        data_type: DataType::Json,
+                        nullable: false,
+                    },
+                    ColumnDef {
+                        name: "body".to_owned(),
+                        data_type: DataType::Text,
+                        nullable: false,
+                    },
+                ],
+                primary_key: vec![ColumnId::new(0)],
+            })
+            .expect("create table");
+
+        let bands = Bands::new(DataType::Int64, vec![Value::Int64(100), Value::Int64(200)])
+            .expect("valid bands");
+        engine
+            .create_bitmap_index(
+                "idx_bm",
+                tbl,
+                &[
+                    BitmapColumn::plain(ColumnId::new(1)),
+                    BitmapColumn::plain(ColumnId::new(2)),
+                    BitmapColumn {
+                        column: ColumnId::new(3),
+                        bands: Some(bands),
+                    },
+                ],
+            )
+            .expect("create bitmap index");
+        engine
+            .create_json_bitmap_index("idx_jbm", tbl, ColumnId::new(4))
+            .expect("create json bitmap index");
+        engine
+            .create_fulltext_index("idx_fts", tbl, vec![ColumnId::new(5)])
+            .expect("create fts index");
+
+        let r0_region = if swap == Some("bm_pos1") { "us" } else { "eu" };
+        let r1_region = if swap == Some("bm_pos1") { "eu" } else { "us" };
+        let r0_price = if swap == Some("bm_bands") { 150 } else { 50 };
+        let r1_price = if swap == Some("bm_bands") { 50 } else { 150 };
+        let r0_json = if swap == Some("json") {
+            r#"{"k":"y"}"#
+        } else {
+            r#"{"k":"x"}"#
+        };
+        let r1_json = if swap == Some("json") {
+            r#"{"k":"x"}"#
+        } else {
+            r#"{"k":"y"}"#
+        };
+        let r0_body = if swap == Some("fts") { "beta" } else { "alpha" };
+        let r1_body = if swap == Some("fts") { "alpha" } else { "beta" };
+
+        let rows = [
+            (1, "a", r0_region, r0_price, r0_json, r0_body),
+            (2, "a", r1_region, r1_price, r1_json, r1_body),
+            (3, "b", "eu", 50, r#"{"k":"x"}"#, "alpha"),
+            (4, "b", "us", 150, r#"{"k":"y"}"#, "beta"),
+        ];
+        let mut tx = engine.begin();
+        for (id, cat, region, price, js, body) in rows {
+            tx.insert(
+                tbl,
+                Row::new(vec![
+                    Value::Int64(id),
+                    Value::text(cat),
+                    Value::text(region),
+                    Value::Int64(price),
+                    Value::Json(Json::parse(js).unwrap()),
+                    Value::text(body),
+                ]),
+            )
+            .expect("insert");
+        }
+        tx.commit().expect("commit").expect("committed");
+        engine.checkpoint_flushing().expect("checkpoint");
+        engine.close().expect("close");
+        vfs
+    };
+
+    let base_vfs = build_vfs(None);
+    let cfg = EngineConfig {
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let clean = Engine::verify_offline(
+        Arc::new(base_vfs.clone()),
+        cfg.clone(),
+        VerifyOptions::default(),
+    )
+    .expect("clean verify_offline");
+    assert!(clean.is_ok(), "clean db findings: {:?}", clean.findings);
+
+    let read_manifest = |vfs: &SimVfs| -> (String, ManifestV2) {
+        let mname = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.starts_with("MANIFEST-"))
+            .max()
+            .expect("manifest file");
+        let bytes = vfs.open_read(&mname).unwrap().read_all().unwrap();
+        let m = ManifestV2::decode_checked(&mname, &bytes).expect("decode manifest");
+        (mname, m)
+    };
+
+    for (swap_label, target_family) in [
+        ("bm_pos1", IndexSegmentFamily::Bitmap),
+        ("bm_bands", IndexSegmentFamily::Bitmap),
+        ("json", IndexSegmentFamily::JsonBitmap),
+        ("fts", IndexSegmentFamily::Fulltext),
+    ] {
+        let swapped_vfs = build_vfs(Some(swap_label));
+        let (_, swapped_m) = read_manifest(&swapped_vfs);
+        let test_vfs = base_vfs.clone();
+        let (mname, mut test_m) = read_manifest(&test_vfs);
+
+        let (&idx_id, swapped_entry) = swapped_m
+            .index_segments
+            .iter()
+            .find(|(_, e)| e.family == target_family)
+            .expect("target family entry in swapped manifest");
+        let swapped_seg = swapped_entry.base.expect("base segment in swapped db");
+        let swapped_seg_name = rizzdb_log::files::file_name(
+            swapped_seg.file.id,
+            rizzdb_log::files::FileKind::IndexSegment,
+        );
+        let swapped_seg_bytes = swapped_vfs
+            .open_read(&swapped_seg_name)
+            .unwrap()
+            .read_all()
+            .unwrap();
+
+        let test_entry = test_m
+            .index_segments
+            .get_mut(&idx_id)
+            .expect("target family entry in test manifest");
+        let test_seg = test_entry.base.as_mut().expect("base segment in test db");
+        let test_seg_name = rizzdb_log::files::file_name(
+            test_seg.file.id,
+            rizzdb_log::files::FileKind::IndexSegment,
+        );
+        test_vfs.remove(&test_seg_name).unwrap();
+        let mut f = test_vfs.create(&test_seg_name).unwrap();
+        f.append(&swapped_seg_bytes).unwrap();
+        f.sync().unwrap();
+        test_seg.file.len = swapped_seg.file.len;
+        test_seg.file.footer_crc = swapped_seg.file.footer_crc;
+
+        let new_m_bytes = test_m.encode(0x55AA_1234).expect("encode manifest");
+        test_vfs.remove(&mname).unwrap();
+        let mut mf = test_vfs.create(&mname).unwrap();
+        mf.append(&new_m_bytes).unwrap();
+        mf.sync().unwrap();
+
+        let report =
+            Engine::verify_offline(Arc::new(test_vfs), cfg.clone(), VerifyOptions::default())
+                .expect("verify_offline on swapped seg");
+        assert!(
+            !report.findings.iter().any(|f| matches!(
+                f.kind,
+                VerifyFindingKind::FileCorrupted | VerifyFindingKind::ManifestCorrupted
+            )),
+            "[{swap_label}] swapped seg should be internally valid, got {:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.kind == VerifyFindingKind::IndexMismatch
+                    && f.detail.contains("RowId set mismatch")
+            }),
+            "[{swap_label}] expected IndexMismatch with RowId set mismatch, got {:?}",
+            report.findings
+        );
+    }
+}
+
+#[test]
+fn verify_online_and_offline_cancel_mid_scan_and_mid_replay() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let vfs = SimVfs::new(0xCA4C_E102);
+    let cfg = EngineConfig {
+        maintenance: Maintenance::Manual,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).expect("create");
+    let (tbl, _) = engine
+        .create_table(TableDefInput {
+            name: rizzdb_core::ObjectName::in_public("cancel_tbl"),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "val".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: vec![ColumnId::new(0)],
+        })
+        .expect("create table");
+    let mut tx = engine.begin();
+    for i in 0..200i64 {
+        tx.insert(
+            tbl,
+            Row::new(vec![Value::Int64(i), Value::text(&format!("row-{i}"))]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap().unwrap();
+    engine.checkpoint_flushing().unwrap();
+
+    // 1. Online `verify_cancellable`: flip the shared `Arc<AtomicBool>` AFTER `verify_cancellable`
+    //    begins (via `verify_hook`), verifying live propagation into cross-structure scans.
+    let live_cancel = Arc::new(AtomicBool::new(false));
+    let hook_cancel = Arc::clone(&live_cancel);
+    engine.set_verify_hook(Some(Arc::new(move || {
+        hook_cancel.store(true, Ordering::Release);
+    })));
+    let err = engine
+        .verify_cancellable(VerifyOptions::default(), Some(live_cancel))
+        .expect_err("mid-run live Arc<AtomicBool> flip must cancel verify_cancellable");
+    assert!(
+        matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+        "expected QueryCancelled, got {err:?}"
+    );
+    engine.set_verify_hook(None);
+
+    // 2. Append 80 uncheckpointed WAL commits, then drop engine without checkpointing so Step B
+    //    offline verification must replay them from WAL.
+    for i in 200..280i64 {
+        let mut t = engine.begin();
+        t.insert(
+            tbl,
+            Row::new(vec![Value::Int64(i), Value::text(&format!("wal-{i}"))]),
+        )
+        .unwrap();
+        t.commit().unwrap().unwrap();
+    }
+    drop(engine);
+
+    // Wrapper that flips `cancel` only once Step B opens WAL segments for overlay replay
+    // (after Step A's `plan_cancellable` and `verify_wal_on_vfs` have already read the WAL).
+    struct TripOnStepBWalReplayVfs {
+        inner: SimVfs,
+        wal_opens: AtomicUsize,
+        trip_at: usize,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl Vfs for TripOnStepBWalReplayVfs {
+        fn create(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.create(name)
+        }
+        fn open(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsFile>> {
+            self.inner.open(name)
+        }
+        fn open_read(&self, name: &str) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsReadFile>> {
+            if name.starts_with("wal-") && name.ends_with(".log") {
+                let n = self.wal_opens.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= self.trip_at {
+                    self.cancel.store(true, Ordering::Release);
+                }
+            }
+            self.inner.open_read(name)
+        }
+        fn list(&self) -> rizzdb_core::Result<Vec<String>> {
+            self.inner.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> rizzdb_core::Result<()> {
+            self.inner.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> rizzdb_core::Result<()> {
+            self.inner.remove(name)
+        }
+        fn sync_dir(&self) -> rizzdb_core::Result<()> {
+            self.inner.sync_dir()
+        }
+        fn random_u64(&self) -> u64 {
+            self.inner.random_u64()
+        }
+        fn lock(&self) -> rizzdb_core::Result<Box<dyn rizzdb_log::VfsLock>> {
+            self.inner.lock()
+        }
+        fn exists(&self, name: &str) -> rizzdb_core::Result<bool> {
+            self.inner.exists(name)
+        }
+        fn export(
+            &self,
+            name: &str,
+            len: u64,
+            dest: &dyn Vfs,
+            to: &str,
+        ) -> rizzdb_core::Result<u64> {
+            self.inner.export(name, len, dest, to)
+        }
+    }
+
+    // Count how many WAL opens Step A + Step B perform when uncancelled, then trip inside Step B.
+    let probe_cancel = Arc::new(AtomicBool::new(false));
+    let probe_vfs = Arc::new(TripOnStepBWalReplayVfs {
+        inner: vfs.clone(),
+        wal_opens: AtomicUsize::new(0),
+        trip_at: usize::MAX,
+        cancel: probe_cancel,
+    });
+    let full = Engine::verify_offline_cancellable(
+        probe_vfs.clone(),
+        cfg.clone(),
+        VerifyOptions::default(),
+        None,
+    )
+    .expect("uncancelled offline verify");
+    assert!(full.is_ok(), "unexpected findings: {:?}", full.findings);
+    let total_wal_opens = probe_vfs.wal_opens.load(Ordering::Acquire);
+    assert!(
+        total_wal_opens >= 3,
+        "expected Step A + Step B WAL opens, got {total_wal_opens}"
+    );
+
+    let replay_cancel = Arc::new(AtomicBool::new(false));
+    let trip_vfs = Arc::new(TripOnStepBWalReplayVfs {
+        inner: vfs,
+        wal_opens: AtomicUsize::new(0),
+        trip_at: total_wal_opens,
+        cancel: Arc::clone(&replay_cancel),
+    });
+    let err = Engine::verify_offline_cancellable(
+        trip_vfs,
+        cfg,
+        VerifyOptions::default(),
+        Some(replay_cancel),
+    )
+    .expect_err("mid-Step-B WAL replay cancel must abort verify_offline_cancellable");
+    assert!(
+        matches!(err, rizzdb_core::Error::QueryCancelled { .. }),
+        "expected QueryCancelled during Step B WAL replay, got {err:?}"
+    );
 }

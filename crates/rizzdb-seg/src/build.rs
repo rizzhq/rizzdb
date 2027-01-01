@@ -400,13 +400,19 @@ impl<'a, F: SegmentFamily> TempSegSpill<'a, F> {
     }
 
     fn reserve_merge_guard(&self, segs: &[TieredTempSeg<F>]) -> Option<MemoryGuard> {
+        // Leave headroom for per-block metered decoders (`decode_dict_block`,
+        // `decode_key_block_entries`) that charge `MaintenanceRecovery` directly during merges.
+        const DECODER_HEADROOM: u64 = 16 * 1024;
         let mem = self.uncached.memory();
         let est = segs
             .iter()
             .map(|s| s.seg.file.len)
             .fold(0u64, u64::saturating_add)
             .saturating_mul(3);
-        let cap = est.min(mem.remaining(MemoryClass::MaintenanceRecovery) / 2);
+        let avail = mem
+            .remaining(MemoryClass::MaintenanceRecovery)
+            .saturating_sub(DECODER_HEADROOM);
+        let cap = est.min(avail / 2);
         (cap > 0)
             .then(|| mem.try_reserve(MemoryClass::MaintenanceRecovery, cap))
             .flatten()

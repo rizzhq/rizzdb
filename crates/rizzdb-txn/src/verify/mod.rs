@@ -275,7 +275,6 @@ pub(super) enum VerifiedBlob {
 #[derive(Clone, Copy)]
 pub(super) struct VerifyCtx<'a> {
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
-    cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
     check_cancel: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
     close: Option<&'a crate::close::CloseState>,
     #[cfg(feature = "testing")]
@@ -285,12 +284,10 @@ pub(super) struct VerifyCtx<'a> {
 impl<'a> VerifyCtx<'a> {
     pub(super) fn online(
         cancel: Option<&'a std::sync::atomic::AtomicBool>,
-        cancel_mirror: Option<&'a std::sync::atomic::AtomicBool>,
         close: &'a crate::close::CloseState,
     ) -> Self {
         Self {
             cancel,
-            cancel_mirror,
             check_cancel: None,
             close: Some(close),
             #[cfg(feature = "testing")]
@@ -325,7 +322,6 @@ impl<'a> VerifyCtx<'a> {
     ) -> Self {
         Self {
             cancel,
-            cancel_mirror: None,
             check_cancel: None,
             close: None,
             #[cfg(feature = "testing")]
@@ -339,9 +335,6 @@ impl<'a> VerifyCtx<'a> {
         }
         #[cfg(feature = "testing")]
         if self.failpoint.is_some_and(|fp| fp.step()) {
-            if let Some(mirror) = self.cancel_mirror {
-                mirror.store(true, std::sync::atomic::Ordering::Release);
-            }
             return Err(Error::query_cancelled(
                 rizzdb_core::CancelKind::UserRequest,
                 "verify cancelled",
@@ -356,9 +349,6 @@ impl<'a> VerifyCtx<'a> {
         {
             if let Some(check_cancel) = self.check_cancel {
                 check_cancel()?;
-            }
-            if let Some(mirror) = self.cancel_mirror {
-                mirror.store(true, std::sync::atomic::Ordering::Release);
             }
             return Err(Error::query_cancelled(
                 rizzdb_core::CancelKind::UserRequest,
@@ -660,42 +650,33 @@ impl EngineInner {
         self.verify_cancellable(options, None)
     }
 
-    /// Like [`Self::verify`], but checks `cancel` cooperatively between verification phases and
-    /// files (`ADR-0110`).
+    /// Like [`Self::verify`], taking an owned `Arc<AtomicBool>` so cooperative cancellation
+    /// propagates live across every verification phase, file, block, WAL, orphan check, and
+    /// read-only snapshot scan (`ADR-0110`).
     pub fn verify_cancellable(
         &self,
         options: VerifyOptions,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
         self.verify_cancellable_inner(
             options,
             cancel,
             None,
-            None,
             #[cfg(feature = "testing")]
             None,
         )
     }
 
-    /// Like [`Self::verify_cancellable`], taking an owned `Arc<AtomicBool>` so cooperative
-    /// cancellation also propagates into read-only snapshot scans and index queries.
+    /// Alias of [`Self::verify_cancellable`] kept for callers passing an owned `Arc<AtomicBool>`.
     pub fn verify_cancellable_arc(
         &self,
         options: VerifyOptions,
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<VerifyReport> {
-        let cancel_ref = cancel.as_deref();
-        self.verify_cancellable_inner(
-            options,
-            cancel_ref,
-            cancel.clone(),
-            None,
-            #[cfg(feature = "testing")]
-            None,
-        )
+        self.verify_cancellable(options, cancel)
     }
 
-    /// Like [`Self::verify_cancellable_arc`], calling `check_cancel` cooperatively across every
+    /// Like [`Self::verify_cancellable`], calling `check_cancel` cooperatively across every
     /// verification phase, file, block, WAL, and cross-structure snapshot check so callers can
     /// propagate exact [`rizzdb_core::CancelKind`] errors (shutdown, memory pressure, statement
     /// timeout, or user request).
@@ -708,11 +689,9 @@ impl EngineInner {
         cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         check_cancel: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<VerifyReport> {
-        let cancel_ref = cancel_flag.as_deref();
         self.verify_cancellable_inner(
             options,
-            cancel_ref,
-            cancel_flag.clone(),
+            cancel_flag,
             Some(check_cancel),
             #[cfg(feature = "testing")]
             None,
@@ -727,33 +706,19 @@ impl EngineInner {
         options: VerifyOptions,
         failpoint: std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
     ) -> Result<VerifyReport> {
-        self.verify_cancellable_inner(options, None, None, None, Some(failpoint))
+        self.verify_cancellable_inner(options, None, None, Some(failpoint))
     }
 
     fn verify_cancellable_inner(
         &self,
         options: VerifyOptions,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
         cancel_arc: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         check_cancel: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
         #[cfg(feature = "testing")] failpoint: Option<
             std::sync::Arc<rizzdb_core::ctx::OnIndexFailpoint>,
         >,
     ) -> Result<VerifyReport> {
-        let owns_mirror = cancel_arc.is_none() && cancel.is_some();
-        let cancel_arc = cancel_arc.or_else(|| {
-            cancel.map(|flag| {
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                    flag.load(std::sync::atomic::Ordering::Acquire),
-                ))
-            })
-        });
-        let cancel_mirror = if owns_mirror {
-            cancel_arc.as_deref()
-        } else {
-            None
-        };
-        let ctx = VerifyCtx::online(cancel, cancel_mirror, &self.close)
+        let ctx = VerifyCtx::online(cancel_arc.as_deref(), &self.close)
             .with_check_cancel(check_cancel.as_deref());
         #[cfg(feature = "testing")]
         let ctx = ctx.with_failpoint(failpoint.as_deref());
@@ -795,6 +760,7 @@ impl EngineInner {
         };
 
         // 1. Re-read and verify the active MANIFEST-<n> on disk.
+        ctx.check()?;
         verify_manifest_on_vfs(self.vfs.as_ref(), held, &mut report)?;
         #[cfg(feature = "testing")]
         {
@@ -820,6 +786,7 @@ impl EngineInner {
         // 2. Verify all manifest-referenced files + committed uncheckpointed `.blb` files.
         // 2a. System file (.sys).
         if let Some(fref) = held.system.file {
+            ctx.check()?;
             known_ids.insert(fref.id);
             verify_small_file_on_vfs(self.vfs.as_ref(), FileKind::System, fref, &mut report)?;
         }
@@ -831,6 +798,7 @@ impl EngineInner {
             match comp {
                 TableComponent::FullState(fs) => {
                     if let Some(fref) = fs.file {
+                        ctx.check()?;
                         known_ids.insert(fref.id);
                         verify_small_file_on_vfs(
                             self.vfs.as_ref(),
@@ -948,7 +916,7 @@ impl EngineInner {
         ctx.check()?;
         // 4. Orphan file check on disk.
         if options.check_orphans {
-            self.verify_no_orphans(&known_ids, &transient_ids, &mut report);
+            self.verify_no_orphans(&known_ids, &transient_ids, ctx, &mut report)?;
         }
 
         drop(hold);
@@ -1319,18 +1287,23 @@ impl EngineInner {
         &self,
         known_ids: &FxSet<FileId>,
         transient_ids: &FxSet<FileId>,
+        ctx: VerifyCtx<'_>,
         report: &mut VerifyReport,
-    ) {
+    ) -> Result<()> {
+        ctx.check()?;
         let names = match self.vfs.list() {
             Ok(n) => n,
-            Err(e) => {
-                report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IoError,
-                    target: "vfs.list".to_owned(),
-                    detail: e.to_string(),
-                });
-                return;
-            }
+            Err(e) => match classify_verify_err(e) {
+                VerifyErrorClass::Abort(abort) => return Err(abort),
+                VerifyErrorClass::Io(err) | VerifyErrorClass::Corruption(err) => {
+                    report.findings.push(VerifyFinding {
+                        kind: VerifyFindingKind::IoError,
+                        target: "vfs.list".to_owned(),
+                        detail: err.to_string(),
+                    });
+                    return Ok(());
+                }
+            },
         };
         // Snapshot the session's active allocation window and latest manifest/transient sets
         // AFTER `vfs.list()` so concurrent background flushes/compactions allocated before or
@@ -1345,7 +1318,10 @@ impl EngineInner {
                 latest_known,
             )
         };
-        for name in names {
+        for (idx, name) in names.into_iter().enumerate() {
+            if (idx & 0x3f) == 0 {
+                ctx.check()?;
+            }
             let Some((fid, kind)) = parse_file_name(&name) else {
                 continue;
             };
@@ -1371,6 +1347,7 @@ impl EngineInner {
                 });
             }
         }
+        Ok(())
     }
 }
 

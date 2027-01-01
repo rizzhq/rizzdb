@@ -5,10 +5,11 @@ use rizzdb_core::{FxMap, FxSet};
 use std::collections::BTreeMap;
 
 use rizzdb_core::{
-    ColumnId, Error, IndexDef, IndexKind, Key, KeyRange, MAX_JSON_FLATTEN_DEPTH, Row, RowId,
-    TableDef, Value, json_flatten_scalars,
+    BitmapColumn, ColumnId, Error, IndexDef, IndexKind, Key, KeyRange, MAX_JSON_FLATTEN_DEPTH,
+    ReadBudget, Row, RowId, TableDef, Value, json_flatten_scalars,
 };
 use rizzdb_index::fts::tokenize;
+use rizzdb_index::pbitmap::Candidates;
 use rizzdb_log::Vfs;
 use rizzdb_log::files::{FileId, FileKind, file_name};
 
@@ -21,27 +22,105 @@ use crate::{EngineInner, FacetRequest, FacetSelect, JsonBitmapPred, Txn};
 const MAX_SAMPLES: usize = 32;
 
 type OrderedIndexInfo<'a> = (&'a IndexDef, rizzdb_index::ordered::OrderedIx);
+type BitmapIndexInfo<'a> = (&'a IndexDef, &'a [BitmapColumn]);
+
+#[derive(Default)]
+struct BoundedCandidates {
+    bm: Candidates,
+    billed: usize,
+}
+
+impl BoundedCandidates {
+    #[inline]
+    fn insert(&mut self, seq: u64) {
+        self.bm.insert(seq);
+    }
+
+    fn sync_budget(&mut self, budget: &mut ReadBudget) -> rizzdb_core::Result<()> {
+        self.bm.run_optimize();
+        let now = self.bm.approx_bytes();
+        if now > self.billed {
+            budget.grow(now - self.billed)?;
+            self.billed = now;
+        } else if now < self.billed {
+            budget.shrink(self.billed - now);
+            self.billed = now;
+        }
+        Ok(())
+    }
+}
 
 struct TableCrossSamples {
-    bitmap: Vec<BTreeMap<Value, usize>>,
+    /// Exact expected `RowId` sets per `(bitmap_index, position, value_or_band_code)`.
+    bitmap: Vec<Vec<BTreeMap<Value, BoundedCandidates>>>,
     json_probe_sets: Vec<FxSet<(String, Value)>>,
     json_probes: Vec<Vec<(String, Value)>>,
-    fts: Vec<BTreeMap<String, usize>>,
+    /// Exact expected `RowId` sets per `(fts_index, term)`.
+    fts: Vec<BTreeMap<String, BoundedCandidates>>,
     fts_title_buf: String,
     fts_body_buf: String,
 }
 
 impl TableCrossSamples {
-    fn new(bitmap_len: usize, json_len: usize, fts_len: usize) -> Self {
+    fn new(bitmap_ixs: &[BitmapIndexInfo<'_>], json_len: usize, fts_len: usize) -> Self {
+        let bitmap = bitmap_ixs
+            .iter()
+            .map(|(_, cols)| (0..cols.len()).map(|_| BTreeMap::new()).collect())
+            .collect();
         Self {
-            bitmap: vec![BTreeMap::new(); bitmap_len],
+            bitmap,
             json_probe_sets: vec![FxSet::new(); json_len],
             json_probes: vec![Vec::new(); json_len],
-            fts: vec![BTreeMap::new(); fts_len],
+            fts: (0..fts_len).map(|_| BTreeMap::new()).collect(),
             fts_title_buf: String::new(),
             fts_body_buf: String::new(),
         }
     }
+
+    fn sync_budgets(&mut self, budget: &mut ReadBudget) -> rizzdb_core::Result<()> {
+        for ix_positions in &mut self.bitmap {
+            for pos_map in ix_positions {
+                for bc in pos_map.values_mut() {
+                    bc.sync_budget(budget)?;
+                }
+            }
+        }
+        for fts_map in &mut self.fts {
+            for bc in fts_map.values_mut() {
+                bc.sync_budget(budget)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_candidates_eq(
+    got: &Candidates,
+    want: &Candidates,
+    target: &str,
+    label: &str,
+    report: &mut VerifyReport,
+) {
+    if got == want {
+        return;
+    }
+    let missing = want.and_not(got);
+    let extra = got.and_not(want);
+    let sample_missing = missing.iter().next();
+    let sample_extra = extra.iter().next();
+    report.findings.push(VerifyFinding {
+        kind: VerifyFindingKind::IndexMismatch,
+        target: target.to_owned(),
+        detail: format!(
+            "{label}: RowId set mismatch (got {} rows, expected {}; missing={} e.g. {:?}, extra={} e.g. {:?})",
+            got.len(),
+            want.len(),
+            missing.len(),
+            sample_missing,
+            extra.len(),
+            sample_extra,
+        ),
+    });
 }
 
 impl EngineInner {
@@ -63,53 +142,57 @@ impl EngineInner {
             let mut indexes = ro.indexes_of(table_def.id);
             indexes.sort_by_key(|d| d.id);
 
-            let ordered_ixs = collect_ordered_indexes(ro, table_def, &indexes);
-            // Filter each derived index family by snapshot readiness/coverage so concurrent online
-            // index builds do not produce false positives (`docs/internals/storage-and-wal.md`).
-            let bitmap_ixs: Vec<&IndexDef> = indexes
-                .iter()
-                .filter(|ix| {
-                    matches!(ix.kind, IndexKind::Bitmap { .. })
-                        && self
+            // Compile-time exhaustive dispatch over every `IndexKind` variant (no `_ =>`),
+            // filtering each family by snapshot readiness/coverage so concurrent online index
+            // builds do not produce false positives (`docs/internals/storage-and-wal.md`).
+            let mut ordered_ixs: Vec<OrderedIndexInfo<'_>> = Vec::new();
+            let mut bitmap_ixs: Vec<BitmapIndexInfo<'_>> = Vec::new();
+            let mut json_ixs: Vec<(&IndexDef, ColumnId)> = Vec::new();
+            let mut fts_ixs: Vec<(&IndexDef, &[ColumnId])> = Vec::new();
+            for ix in &indexes {
+                match &ix.kind {
+                    IndexKind::Ordered { .. } => {
+                        if ro.index_readable(ix.id) {
+                            ordered_ixs
+                                .push((ix, rizzdb_index::ordered::OrderedIx::new(ix, table_def)));
+                        }
+                    }
+                    IndexKind::Bitmap { columns } => {
+                        if self
                             .bitmap_segments
                             .get(ix.id)
                             .and_then(|live| live.load_snapshot())
                             .is_some_and(|snap| snap.lower <= read_ts)
-                })
-                .collect();
-            let json_ixs: Vec<(&IndexDef, ColumnId)> = indexes
-                .iter()
-                .filter_map(|ix| match ix.kind {
-                    IndexKind::JsonBitmap { column }
+                        {
+                            bitmap_ixs.push((ix, columns.as_slice()));
+                        }
+                    }
+                    IndexKind::JsonBitmap { column } => {
                         if self
                             .json_bitmaps
                             .get(ix.id)
                             .and_then(|live| live.load_snapshot())
-                            .is_some_and(|snap| snap.covers(read_ts)) =>
-                    {
-                        Some((ix, column))
+                            .is_some_and(|snap| snap.covers(read_ts))
+                        {
+                            json_ixs.push((ix, *column));
+                        }
                     }
-                    _ => None,
-                })
-                .collect();
-            let fts_ixs: Vec<(&IndexDef, &[ColumnId])> = indexes
-                .iter()
-                .filter_map(|ix| match &ix.kind {
-                    IndexKind::Fulltext { columns }
+                    IndexKind::Fulltext { columns } => {
                         if self
                             .fts
                             .get(ix.id)
                             .and_then(|live| live.snapshot())
-                            .is_some_and(|snap| snap.covers(read_ts)) =>
-                    {
-                        Some((ix, columns.as_slice()))
+                            .is_some_and(|snap| snap.covers(read_ts))
+                        {
+                            fts_ixs.push((ix, columns.as_slice()));
+                        }
                     }
-                    _ => None,
-                })
-                .collect();
+                }
+            }
 
-            let mut samples =
-                TableCrossSamples::new(bitmap_ixs.len(), json_ixs.len(), fts_ixs.len());
+            let mut samples = TableCrossSamples::new(&bitmap_ixs, json_ixs.len(), fts_ixs.len());
+            let mut sample_budget = ReadBudget::new(ro.statement());
+            let mut table_live_rids = BoundedCandidates::default();
             let mut ordered_expected_counts = vec![0u64; ordered_ixs.len()];
             let mut table_row_count = 0u64;
             let mut skipped_rows = 0u64;
@@ -119,6 +202,7 @@ impl EngineInner {
                         ctx.check()?;
                     }
                     table_row_count += 1;
+                    table_live_rids.insert(rid.sequence);
                     // Validate blob registration/bounds first, then read and CRC-verify each
                     // blob exactly once through the pooled `VfsBlobReader` inside `resolve_row`.
                     let raw_blob_failed =
@@ -159,6 +243,7 @@ impl EngineInner {
                     )?;
                     sample_row_derived_indexes(
                         table_def,
+                        rid,
                         &row,
                         &bitmap_ixs,
                         &json_ixs,
@@ -166,6 +251,8 @@ impl EngineInner {
                         &mut samples,
                     );
                 }
+                table_live_rids.sync_budget(&mut sample_budget)?;
+                samples.sync_budgets(&mut sample_budget)?;
                 Ok(true)
             });
 
@@ -192,7 +279,7 @@ impl EngineInner {
                     table_def,
                     &bitmap_ixs,
                     &samples.bitmap,
-                    table_row_count,
+                    &table_live_rids.bm,
                     ctx,
                     report,
                 )?;
@@ -203,7 +290,7 @@ impl EngineInner {
                 table_def,
                 &json_ixs,
                 &samples.json_probes,
-                table_row_count,
+                &table_live_rids.bm,
                 ctx,
                 report,
             )?;
@@ -214,22 +301,6 @@ impl EngineInner {
         }
         Ok(())
     }
-}
-
-fn collect_ordered_indexes<'a>(
-    ro: &Txn,
-    table_def: &TableDef,
-    indexes: &'a [IndexDef],
-) -> Vec<OrderedIndexInfo<'a>> {
-    indexes
-        .iter()
-        .filter_map(|ix| {
-            if !ix.is_ordered() || !ro.index_readable(ix.id) {
-                return None;
-            }
-            Some((ix, rizzdb_index::ordered::OrderedIx::new(ix, table_def)))
-        })
-        .collect()
 }
 
 /// Checks out-of-row `.blb` registration & bounds BEFORE resolving the row via pooled
@@ -370,24 +441,30 @@ fn verify_row_ordered_indexes(
 
 fn sample_row_derived_indexes(
     table_def: &TableDef,
+    rid: RowId,
     row: &Row,
-    bitmap_ixs: &[&IndexDef],
+    bitmap_ixs: &[BitmapIndexInfo<'_>],
     json_ixs: &[(&IndexDef, ColumnId)],
     fts_ixs: &[(&IndexDef, &[ColumnId])],
     samples: &mut TableCrossSamples,
 ) {
-    // Bounded samples for bitmap indexes.
-    for (bi, ix) in bitmap_ixs.iter().enumerate() {
-        if let IndexKind::Bitmap { columns } = &ix.kind
-            && let Some(first_col) = columns.first()
-            && first_col.bands.is_none()
-        {
-            let val = row.slot(table_def, first_col.column);
-            if !matches!(val, Value::Null) {
-                if let Some(cnt) = samples.bitmap[bi].get_mut(val) {
-                    *cnt += 1;
-                } else if samples.bitmap[bi].len() < MAX_SAMPLES {
-                    samples.bitmap[bi].insert(val.clone(), 1);
+    // Exact `RowId` sets for ALL bitmap positions (`pos >= 0`, both unbanded and `BANDS`).
+    for (bi, (_, columns)) in bitmap_ixs.iter().enumerate() {
+        for (pos, col) in columns.iter().enumerate() {
+            let raw_val = row.slot(table_def, col.column);
+            if col.bands.is_some() {
+                let code = col.code_of(raw_val);
+                samples.bitmap[bi][pos]
+                    .entry(code)
+                    .or_default()
+                    .insert(rid.sequence);
+            } else if !matches!(raw_val, Value::Null) {
+                if let Some(bc) = samples.bitmap[bi][pos].get_mut(raw_val) {
+                    bc.insert(rid.sequence);
+                } else if samples.bitmap[bi][pos].len() < MAX_SAMPLES {
+                    let mut bc = BoundedCandidates::default();
+                    bc.insert(rid.sequence);
+                    samples.bitmap[bi][pos].insert(raw_val.clone(), bc);
                 }
             }
         }
@@ -413,8 +490,9 @@ fn sample_row_derived_indexes(
         }
     }
 
-    // Bounded samples for FTS indexes: extract both `Text` and `Json` columns with
-    // `extract_title_body_into` and tokenize with `emit_parts = true` (`docs/internals/storage-and-wal.md`).
+    // Bounded exact `RowId`-set samples for FTS indexes: extract both `Text` and `Json` columns
+    // with `extract_title_body_into` and tokenize with `emit_parts = true`
+    // (`docs/internals/storage-and-wal.md`).
     for (fi, (_, cols)) in fts_ixs.iter().enumerate() {
         crate::fts::extract_title_body_into(
             row,
@@ -432,10 +510,12 @@ fn sample_row_derived_indexes(
                 if tokenize(&tok, false).as_slice() != [tok.as_str()] {
                     continue;
                 }
-                if let Some(cnt) = samples.fts[fi].get_mut(&tok) {
-                    *cnt += 1;
+                if let Some(bc) = samples.fts[fi].get_mut(&tok) {
+                    bc.insert(rid.sequence);
                 } else if samples.fts[fi].len() < MAX_SAMPLES {
-                    samples.fts[fi].insert(tok, 1);
+                    let mut bc = BoundedCandidates::default();
+                    bc.insert(rid.sequence);
+                    samples.fts[fi].insert(tok, bc);
                 }
             }
         }
@@ -545,24 +625,22 @@ fn verify_ordered_index_counts(
 fn verify_bitmap_indexes(
     ro: &Txn,
     table_def: &TableDef,
-    bitmap_ixs: &[&IndexDef],
-    bitmap_samples: &[BTreeMap<Value, usize>],
-    table_row_count: u64,
+    bitmap_ixs: &[BitmapIndexInfo<'_>],
+    bitmap_samples: &[Vec<BTreeMap<Value, BoundedCandidates>>],
+    table_live_rids: &Candidates,
     ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
-    for (bi, ix) in bitmap_ixs.iter().enumerate() {
+    let empty_cands = Candidates::new();
+    for (bi, (ix, columns)) in bitmap_ixs.iter().enumerate() {
         ctx.check()?;
         report.indexes_checked += 1;
-        let IndexKind::Bitmap { columns } = &ix.kind else {
-            continue;
-        };
         if columns.is_empty() {
             continue;
         }
-        // Check total live row count in bounded memory without enumerating every distinct value
-        // via `clean_value_counts`: capture the snapshot directly and reconcile any post-`read_ts`
-        // dirty rows in 1,024-row chunks.
+        let target = format!("{}.{}", table_def.name, ix.name);
+        // Reconcile the exact live `RowId` set across ALL positions' post-`read_ts` dirty rows
+        // in 1,024-row chunks and verify exact `RowId`-set equality against `table_live_rids`.
         let snap = match ro.bitmap_capture(ix, true) {
             Ok(s) => s,
             Err(Error::NotCovered(_)) => continue,
@@ -571,24 +649,26 @@ fn verify_bitmap_indexes(
                     report,
                     e,
                     VerifyFindingKind::IndexMismatch,
-                    format!("{}.{}", table_def.name, ix.name),
+                    target,
                     "bitmap snapshot capture failed",
                 )?;
                 continue;
             }
         };
-        let mut bm_budget = rizzdb_core::ReadBudget::new(ro.statement());
-        let dirty = snap.dirty_after(0, ro.snapshot.read_ts);
+        let mut bm_budget = ReadBudget::new(ro.statement());
+        let mut dirty = Candidates::new();
+        for pos in 0..columns.len() {
+            dirty.or_assign(&snap.dirty_after(pos, ro.snapshot.read_ts));
+        }
+        dirty.run_optimize();
         bm_budget.grow(dirty.approx_bytes())?;
         let live_upper = snap.live_rows_at_upper();
         bm_budget.grow(live_upper.approx_bytes())?;
-        let live_count = if dirty.is_empty() {
-            live_upper.len()
+        let live_rids = if dirty.is_empty() {
+            live_upper
         } else {
-            let mut clean_live = live_upper.clone();
-            bm_budget.grow(clean_live.approx_bytes())?;
+            let mut clean_live = live_upper;
             clean_live.and_not_assign(&dirty);
-            let mut total = clean_live.len();
             let reader = ro.reader_of(table_def.id);
             let mut chunk = Vec::with_capacity(1_024.min(dirty.len() as usize));
             let mut iter = dirty.iter();
@@ -613,10 +693,14 @@ fn verify_bitmap_indexes(
                     None,
                 ) {
                     Ok(crate::table::Fetched::Columns(batch)) => {
-                        total += batch.row_ids.len() as u64;
+                        for rid in &batch.row_ids {
+                            clean_live.insert(rid.sequence);
+                        }
                     }
                     Ok(crate::table::Fetched::Rows(rows)) => {
-                        total += rows.len() as u64;
+                        for (rid, _, _) in &rows {
+                            clean_live.insert(rid.sequence);
+                        }
                     }
                     Err(e) => {
                         dirty_err = Some(e);
@@ -629,52 +713,126 @@ fn verify_bitmap_indexes(
                     report,
                     e,
                     VerifyFindingKind::IndexMismatch,
-                    format!("{}.{}", table_def.name, ix.name),
+                    target,
                     "bitmap dirty-row reconciliation failed",
                 )?;
                 continue;
             }
-            total
+            clean_live
         };
-        if live_count != table_row_count {
-            report.findings.push(VerifyFinding {
-                kind: VerifyFindingKind::IndexMismatch,
-                target: format!("{}.{}", table_def.name, ix.name),
-                detail: format!(
-                    "bitmap index matched {live_count} != table row count {table_row_count}"
-                ),
-            });
-        }
-        // Probe only the bounded sample set (<= 32 distinct values) with `counts: Vec::new()`,
-        // keeping memory O(sample_hits) instead of O(all distinct values).
-        for (sample_val, want_cnt) in &bitmap_samples[bi] {
+        check_candidates_eq(
+            &live_rids,
+            table_live_rids,
+            &target,
+            "bitmap live rows",
+            report,
+        );
+
+        // Verify exact `RowId`-set membership for ALL positions (`pos >= 0`):
+        // - `BANDS` positions: every band `0..=bounds.len()`, asserting per-band exact equality,
+        //   pairwise disjointness, and partition union == `table_live_rids`.
+        // - Unbanded positions: every sampled distinct value (`<= MAX_SAMPLES`).
+        for (pos, col) in columns.iter().enumerate() {
             ctx.check()?;
-            let req = FacetRequest {
-                table: table_def.id,
-                rows: None,
-                rows_not: None,
-                filters: vec![FacetSelect::new(ix.id, 0, vec![sample_val.clone()])],
-                selections: Vec::new(),
-                counts: Vec::new(),
+            let Ok(pos_u8) = u8::try_from(pos) else {
+                continue;
             };
-            match ro.facet_counts_filtered(&req) {
-                Ok(fc) if fc.matched != *want_cnt => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!(
-                        "bitmap count for {sample_val:?} is {}, expected {want_cnt}",
-                        fc.matched
-                    ),
-                }),
-                Err(Error::NotCovered(_)) => break,
-                Err(e) => record_cross_err(
-                    report,
-                    e,
-                    VerifyFindingKind::IndexMismatch,
-                    format!("{}.{}", table_def.name, ix.name),
-                    "bitmap sample check failed",
-                )?,
-                Ok(_) => {}
+            if let Some(bands) = &col.bands {
+                let mut band_union = Candidates::new();
+                let mut covered = true;
+                for band_id in 0..=bands.bounds().len() as i64 {
+                    ctx.check()?;
+                    let band_val = Value::Int64(band_id);
+                    let want = bitmap_samples[bi][pos]
+                        .get(&band_val)
+                        .map_or(&empty_cands, |bc| &bc.bm);
+                    let req = FacetRequest {
+                        table: table_def.id,
+                        rows: None,
+                        rows_not: None,
+                        filters: vec![FacetSelect::new(ix.id, pos_u8, vec![band_val])],
+                        selections: Vec::new(),
+                        counts: Vec::new(),
+                    };
+                    match ro.try_facet_matched_rows(&req) {
+                        Ok(Some(got)) => {
+                            check_candidates_eq(
+                                &got,
+                                want,
+                                &target,
+                                &format!("bitmap BANDS pos={pos} band={band_id}"),
+                                report,
+                            );
+                            if band_union.and_len_candidates(&got) != 0 {
+                                report.findings.push(VerifyFinding {
+                                    kind: VerifyFindingKind::IndexMismatch,
+                                    target: target.clone(),
+                                    detail: format!(
+                                        "bitmap BANDS pos={pos} band={band_id} overlaps earlier bands"
+                                    ),
+                                });
+                            }
+                            band_union.or_assign(&got);
+                        }
+                        Ok(None) => {
+                            covered = false;
+                            break;
+                        }
+                        Err(Error::NotCovered(_)) => {
+                            covered = false;
+                            break;
+                        }
+                        Err(e) => {
+                            covered = false;
+                            record_cross_err(
+                                report,
+                                e,
+                                VerifyFindingKind::IndexMismatch,
+                                target.clone(),
+                                format_args!("bitmap BANDS pos={pos} band={band_id} check failed"),
+                            )?;
+                            break;
+                        }
+                    }
+                }
+                if covered {
+                    check_candidates_eq(
+                        &band_union,
+                        table_live_rids,
+                        &target,
+                        &format!("bitmap BANDS pos={pos} partition union"),
+                        report,
+                    );
+                }
+            } else {
+                for (sample_val, want_bc) in &bitmap_samples[bi][pos] {
+                    ctx.check()?;
+                    let req = FacetRequest {
+                        table: table_def.id,
+                        rows: None,
+                        rows_not: None,
+                        filters: vec![FacetSelect::new(ix.id, pos_u8, vec![sample_val.clone()])],
+                        selections: Vec::new(),
+                        counts: Vec::new(),
+                    };
+                    match ro.try_facet_matched_rows(&req) {
+                        Ok(Some(got)) => check_candidates_eq(
+                            &got,
+                            &want_bc.bm,
+                            &target,
+                            &format!("bitmap pos={pos} key={sample_val:?}"),
+                            report,
+                        ),
+                        Ok(None) | Err(Error::NotCovered(_)) => break,
+                        Err(e) => record_cross_err(
+                            report,
+                            e,
+                            VerifyFindingKind::IndexMismatch,
+                            target.clone(),
+                            format_args!("bitmap pos={pos} sample check failed"),
+                        )?,
+                    }
+                }
             }
         }
     }
@@ -686,15 +844,20 @@ fn verify_json_bitmap_indexes(
     table_def: &TableDef,
     json_ixs: &[(&IndexDef, ColumnId)],
     json_probes: &[Vec<(String, Value)>],
-    table_row_count: u64,
+    table_live_rids: &Candidates,
     ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
-    // Compute exact expected counts for sampled JSON bitmap probes in one bounded projected
+    // Compute exact expected `RowId` sets for sampled JSON bitmap probes in one bounded projected
     // column pass (`docs/internals/storage-and-wal.md`).
-    let mut json_expected: Vec<Vec<u64>> = json_probes
+    let mut json_budget = ReadBudget::new(ro.statement());
+    let mut json_expected: Vec<Vec<BoundedCandidates>> = json_probes
         .iter()
-        .map(|probes| vec![0u64; probes.len()])
+        .map(|probes| {
+            (0..probes.len())
+                .map(|_| BoundedCandidates::default())
+                .collect()
+        })
         .collect();
     let active_json_ixs: Vec<usize> = json_probes
         .iter()
@@ -723,6 +886,7 @@ fn verify_json_bitmap_indexes(
                 if (row_i & 0x3f) == 0 {
                     ctx.check()?;
                 }
+                let seq = batch.row_ids[row_i].sequence;
                 for &(ji, col_pos) in &ix_proj_pos {
                     let val = batch.columns[col_pos].get(row_i);
                     for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
@@ -731,9 +895,14 @@ fn verify_json_bitmap_indexes(
                             path,
                             std::slice::from_ref(sv),
                         ) {
-                            json_expected[ji][pi] += 1;
+                            json_expected[ji][pi].insert(seq);
                         }
                     }
+                }
+            }
+            for &(ji, _) in &ix_proj_pos {
+                for bc in &mut json_expected[ji] {
+                    bc.sync_budget(&mut json_budget)?;
                 }
             }
             Ok(true)
@@ -751,54 +920,48 @@ fn verify_json_bitmap_indexes(
     for (ji, (ix, _)) in json_ixs.iter().enumerate() {
         ctx.check()?;
         report.indexes_checked += 1;
+        let target = format!("{}.{}", table_def.name, ix.name);
         match ro.json_bitmap_eval(ix.id, &[]) {
-            Ok(all_cands) => {
-                if all_cands.len() != table_row_count {
-                    report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::IndexMismatch,
-                        target: format!("{}.{}", table_def.name, ix.name),
-                        detail: format!(
-                            "JSON bitmap live doc count {} != table row count {table_row_count}",
-                            all_cands.len()
-                        ),
-                    });
-                }
-            }
+            Ok(all_cands) => check_candidates_eq(
+                &all_cands,
+                table_live_rids,
+                &target,
+                "JSON bitmap live rows",
+                report,
+            ),
             Err(Error::NotCovered(_)) => continue,
             Err(e) => record_cross_err(
                 report,
                 e,
                 VerifyFindingKind::IndexMismatch,
-                format!("{}.{}", table_def.name, ix.name),
+                target.clone(),
                 "JSON bitmap eval failed",
             )?,
         }
         if json_eval_scan_ok {
             for (pi, (path, sv)) in json_probes[ji].iter().enumerate() {
                 ctx.check()?;
-                let want_cnt = json_expected[ji][pi];
+                let want = &json_expected[ji][pi].bm;
                 let pred = [JsonBitmapPred::Values {
                     path: path.as_str(),
                     values: std::slice::from_ref(sv),
                 }];
                 match ro.json_bitmap_eval(ix.id, &pred) {
-                    Ok(cands) if cands.len() != want_cnt => report.findings.push(VerifyFinding {
-                        kind: VerifyFindingKind::IndexMismatch,
-                        target: format!("{}.{}", table_def.name, ix.name),
-                        detail: format!(
-                            "JSON bitmap count for {path}={sv:?} is {}, expected {want_cnt}",
-                            cands.len()
-                        ),
-                    }),
+                    Ok(cands) => check_candidates_eq(
+                        &cands,
+                        want,
+                        &target,
+                        &format!("JSON bitmap probe {path}={sv:?}"),
+                        report,
+                    ),
                     Err(Error::NotCovered(_)) => break,
                     Err(e) => record_cross_err(
                         report,
                         e,
                         VerifyFindingKind::IndexMismatch,
-                        format!("{}.{}", table_def.name, ix.name),
+                        target.clone(),
                         "JSON bitmap sample eval failed",
                     )?,
-                    Ok(_) => {}
                 }
             }
         }
@@ -810,32 +973,32 @@ fn verify_fts_indexes(
     ro: &Txn,
     table_def: &TableDef,
     fts_ixs: &[(&IndexDef, &[ColumnId])],
-    fts_samples: &[BTreeMap<String, usize>],
+    fts_samples: &[BTreeMap<String, BoundedCandidates>],
     ctx: VerifyCtx<'_>,
     report: &mut VerifyReport,
 ) -> rizzdb_core::Result<()> {
     for (fi, (ix, _)) in fts_ixs.iter().enumerate() {
         ctx.check()?;
         report.indexes_checked += 1;
-        for (term, want_cnt) in &fts_samples[fi] {
+        let target = format!("{}.{}", table_def.name, ix.name);
+        for (term, want_bc) in &fts_samples[fi] {
             ctx.check()?;
-            match ro.fts_exact_term_count_by_id(ix.id, term) {
-                Ok(got_cnt) if got_cnt != *want_cnt as u64 => report.findings.push(VerifyFinding {
-                    kind: VerifyFindingKind::IndexMismatch,
-                    target: format!("{}.{}", table_def.name, ix.name),
-                    detail: format!(
-                        "FTS hit count for term {term:?} is {got_cnt}, expected {want_cnt}"
-                    ),
-                }),
+            match ro.fts_exact_term_matched_by_id(ix.id, term) {
+                Ok(got) => check_candidates_eq(
+                    &got,
+                    &want_bc.bm,
+                    &target,
+                    &format!("FTS term {term:?}"),
+                    report,
+                ),
                 Err(Error::NotCovered(_)) => break,
                 Err(e) => record_cross_err(
                     report,
                     e,
                     VerifyFindingKind::IndexMismatch,
-                    format!("{}.{}", table_def.name, ix.name),
+                    target.clone(),
                     "FTS search failed",
                 )?,
-                Ok(_) => {}
             }
         }
     }
@@ -911,7 +1074,7 @@ mod tests {
                 &ro,
                 engine.inner.vfs.as_ref(),
                 &rizzdb_core::FxMap::new(),
-                VerifyCtx::online(Some(&cancel), None, &engine.inner.close),
+                VerifyCtx::online(Some(&cancel), &engine.inner.close),
                 &mut report2,
             )
             .expect_err("cross-structure verify must honour cancellation");

@@ -985,11 +985,14 @@ impl EngineReplay<'_> {
     }
 }
 
-/// `Engine::open`'s recovery, returning the initial directory listing captured by `recovery::plan`.
-pub(crate) fn open(
+/// `Engine::open`'s recovery with cooperative cancellation across recovery planning,
+/// WAL replay, and Step 5b derived-index finalization/rebuilds.
+pub(crate) fn open_cancellable(
     vfs: Arc<dyn Vfs>,
     mut config: EngineConfig,
+    check_cancel: &dyn Fn() -> Result<()>,
 ) -> Result<(EngineInner, Vec<String>)> {
+    check_cancel()?;
     let counters = Arc::<crate::storage::StorageCounters>::default();
     let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.vfs_counters());
     #[cfg(feature = "testing")]
@@ -1004,11 +1007,12 @@ pub(crate) fn open(
     #[cfg(feature = "testing")]
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
-    let mut plan = recovery::plan(&vfs)?;
+    let mut plan = recovery::plan_cancellable(&vfs, check_cancel)?;
     // Reclaim any preallocated leftover WAL spare segments before replay spills runs or index
     // segments so recovery after an `ENOSPC` crash does not fail while dead spare space sits on
     // disk. Spare files are never referenced by any manifest or WAL record.
     for name in plan.names() {
+        check_cancel()?;
         if rizzdb_log::wal::is_spare_name(name) {
             let _ = vfs.remove(name);
         }
@@ -1016,7 +1020,9 @@ pub(crate) fn open(
     let checkpointer = plan.checkpointer(vfs.clone());
     let env = crate::open::lsm_env(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = ManifestMutex::new(checkpointer);
+    check_cancel()?;
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
+    check_cancel()?;
     // With LSM tables replay spills; the lease counts a quarter memtable of WAL bytes per
     // spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds their WAL
     // bytes). A spill the lease cannot cover is skipped (the memtable stays frozen;
@@ -1080,11 +1086,12 @@ pub(crate) fn open(
         replay_work_bytes,
     );
     env.reconcile_caches();
-    let replayed = recovery::replay(
+    let replayed = recovery::replay_cancellable(
         vfs.as_ref(),
         &mut plan,
         &mut target,
         config.durable.invalid_record,
+        check_cancel,
     )?;
     // Preserve every row version >= each table's earliest loaded derived index `replay_from`
     // across Step 5a table persistence so a crash or `ENOSPC` before Step 5b still leaves every
@@ -1321,7 +1328,8 @@ pub(crate) fn open(
         config.lsm.memory_budget,
     );
 
-    let recovered_bitmaps = bitmap_segs.finalize_step_5b(
+    check_cancel()?;
+    let recovered_bitmaps = bitmap_segs.finalize_step_5b_cancellable(
         &live_bitmaps,
         &table_defs,
         table_lookup,
@@ -1334,9 +1342,11 @@ pub(crate) fn open(
         &seg_cache,
         max_delta_bytes,
         work_batch,
+        check_cancel,
         &mut acc,
     )?;
-    let recovered_json_bitmaps = json_bitmap_segs.finalize_step_5b(
+    check_cancel()?;
+    let recovered_json_bitmaps = json_bitmap_segs.finalize_step_5b_cancellable(
         &live_jbms,
         &table_defs,
         table_lookup,
@@ -1349,9 +1359,11 @@ pub(crate) fn open(
         &seg_cache,
         jbm_max_delta,
         work_batch,
+        check_cancel,
         &mut acc,
     )?;
-    let recovered_fts = fts_segs.finalize_step_5b(
+    check_cancel()?;
+    let recovered_fts = fts_segs.finalize_step_5b_cancellable(
         &live_fts,
         &table_defs,
         table_lookup,
@@ -1364,8 +1376,10 @@ pub(crate) fn open(
         &seg_cache,
         fts_max_delta,
         work_batch,
+        check_cancel,
         &mut acc,
     )?;
+    check_cancel()?;
 
     // Drop any stale manifest `index_segments` entries for derived indexes no longer live.
     if !needed {

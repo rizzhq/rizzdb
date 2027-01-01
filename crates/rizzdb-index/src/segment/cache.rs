@@ -101,25 +101,45 @@ impl SegmentFile {
         }
     }
 
+    /// Reserves `len` bytes for a transient raw VFS read buffer: prefers `MemoryClass::Cache`
+    /// when caching is enabled (reclaiming cold cache blocks so 32 KiB+ raw reads do not starve
+    /// tight decoded `Query`/`MaintenanceRecovery` shares), and falls back to `fallback` when
+    /// `share(Cache) == 0` or `Cache` is temporarily throttled by post-spike hysteresis.
+    pub(crate) fn reserve_raw_io(
+        mem: &Arc<MemoryManager>,
+        fallback: MemoryClass,
+        len: u64,
+    ) -> Result<rizzdb_core::MemoryGuard> {
+        if fallback != MemoryClass::Cache
+            && mem.share(MemoryClass::Cache) > 0
+            && let Some(guard) = mem.try_reserve(MemoryClass::Cache, len)
+        {
+            return Ok(guard);
+        }
+        mem.reserve_hard(fallback, len)
+    }
+
     /// Reserves `len` bytes in `mem` before reading from VFS, returning a [`MeteredBuf`] that
     /// releases the reservation on drop (`ADR-0113`).
-    ///
-    /// Charges `MemoryClass::Cache` when the engine has a non-zero cache share (so cold cached
-    /// blocks reclaim on demand and raw 32 KiB block reads do not starve decoded `Query` buffers
-    /// on tight budgets), falling back to `MemoryClass::Query` when caching is disabled
-    /// (`share(Cache) == 0`).
     pub(crate) fn read_at(
         &self,
         offset: u64,
         len: usize,
         mem: &Arc<MemoryManager>,
     ) -> Result<MeteredBuf> {
-        let class = if mem.share(MemoryClass::Cache) > 0 {
-            MemoryClass::Cache
-        } else {
-            MemoryClass::Query
-        };
-        let guard = mem.reserve_hard(class, len as u64)?;
+        self.read_at_in(offset, len, mem, MemoryClass::Query)
+    }
+
+    /// Like [`Self::read_at`], falling back to `class` for raw read buffering when `Cache` is
+    /// disabled (`share(Cache) == 0`) or throttled by hysteresis.
+    pub(crate) fn read_at_in(
+        &self,
+        offset: u64,
+        len: usize,
+        mem: &Arc<MemoryManager>,
+        class: MemoryClass,
+    ) -> Result<MeteredBuf> {
+        let guard = Self::reserve_raw_io(mem, class, len as u64)?;
         let data = match self {
             Self::Owned(f) => f.read_at(offset, len)?,
             Self::Pooled {

@@ -17,7 +17,7 @@ use crate::segment::cache::{
 };
 use crate::segment::container::{
     SEG_META_HEADER_LEN, SEG_META_TS_RANGE_LEN, get_seg_meta_header, get_seg_meta_ts_range,
-    open_segment, verify_seg_ref_matches,
+    open_segment_in, verify_seg_ref_matches,
 };
 
 use super::super::{
@@ -81,7 +81,7 @@ impl<'a> RawPositionsIter<'a> {
     }
 
     /// Returns the next `(doc_id, encoded_positions_tail)` pair, validating ascending `doc_id`
-    /// deltas, position delta overflow, and absence of trailing bytes at EOF.
+    /// deltas, non-empty strictly ascending position deltas, and absence of trailing bytes at EOF.
     pub(super) fn next_doc(&mut self) -> Result<Option<(u64, &'a [u8])>> {
         if self.remaining == 0 {
             if self.pos != self.body.len() {
@@ -110,6 +110,12 @@ impl<'a> RawPositionsIter<'a> {
         let n_pos = decode_uvarint(self.body, &mut self.pos)
             .ok_or_else(|| corrupted(self.file, "truncated fts positions count"))?
             as usize;
+        if n_pos == 0 {
+            return Err(corrupted(
+                self.file,
+                "fts positions entry has zero positions",
+            ));
+        }
         if n_pos > self.body.len().saturating_sub(self.pos) {
             return Err(corrupted(
                 self.file,
@@ -123,6 +129,12 @@ impl<'a> RawPositionsIter<'a> {
             let p = if j == 0 {
                 pd
             } else {
+                if pd == 0 {
+                    return Err(corrupted(
+                        self.file,
+                        "fts positions not strictly ascending within document",
+                    ));
+                }
                 prev_p
                     .checked_add(pd)
                     .ok_or_else(|| corrupted(self.file, "fts position overflow"))?
@@ -133,9 +145,45 @@ impl<'a> RawPositionsIter<'a> {
         Ok(Some((doc_id, &self.body[tail_start..self.pos])))
     }
 
-    /// Validates every document entry and trailing bytes without allocating.
-    pub(super) fn verify_all(&mut self) -> Result<()> {
-        while self.next_doc()?.is_some() {}
+    /// Validates in O(1) RAM that every document entry in this positions blob matches
+    /// `all_posting` 1:1 in `doc_id` order and per-document term frequency.
+    pub(super) fn verify_against_posting(&mut self, all_posting: &PostingList64) -> Result<()> {
+        let mut posting_docs = all_posting.bm.iter();
+        while let Some((doc_id, tail)) = self.next_doc()? {
+            let Some(expected_doc) = posting_docs.next() else {
+                return Err(corrupted(
+                    self.file,
+                    format!("fts positions contains extra doc_id {doc_id} absent from posting"),
+                ));
+            };
+            if doc_id != expected_doc {
+                return Err(corrupted(
+                    self.file,
+                    format!(
+                        "fts positions doc_id {doc_id} differs from posting doc_id {expected_doc}"
+                    ),
+                ));
+            }
+            let mut pos = 0usize;
+            let n_pos = decode_uvarint(tail, &mut pos)
+                .ok_or_else(|| corrupted(self.file, "truncated fts positions count"))?;
+            let pos_tf = u16::try_from(n_pos).unwrap_or(u16::MAX);
+            let want_tf = all_posting.tf_present(doc_id);
+            if pos_tf != want_tf {
+                return Err(corrupted(
+                    self.file,
+                    format!(
+                        "fts positions count {n_pos} (clamped {pos_tf}) for doc_id {doc_id} != posting tf {want_tf}"
+                    ),
+                ));
+            }
+        }
+        if let Some(missing_doc) = posting_docs.next() {
+            return Err(corrupted(
+                self.file,
+                format!("fts positions missing posting doc_id {missing_doc}"),
+            ));
+        }
         Ok(())
     }
 
@@ -157,8 +205,8 @@ impl<'a> RawPositionsIter<'a> {
 /// Supports deferred file retirement (`ADR-0036`): calling [`Self::defer_retire`] ensures the
 /// underlying VFS file handle closes before queuing deletion on final `Arc` drop.
 pub struct FtsSegmentReader {
-    file_name: String,
-    file_ref: FileRef,
+    pub(super) file_name: String,
+    pub(super) file_ref: FileRef,
     meta_offset: u64,
     file: Option<crate::segment::cache::SegmentFile>,
     pub(super) meta: FtsSegmentMeta,
@@ -202,8 +250,24 @@ impl FtsSegmentReader {
         expect: &FtsSegmentExpect,
         cache: Arc<dyn SegmentCache>,
     ) -> Result<Self> {
-        let (opened, meta_bytes, _raw_meta_guard) =
-            open_segment(vfs, seg_ref, IndexSegmentFamily::Fulltext, cache.as_ref())?;
+        Self::open_in(vfs, seg_ref, expect, cache, MemoryClass::Query)
+    }
+
+    /// Like [`Self::open`], charging metadata read and decode buffers explicitly to `class`.
+    pub fn open_in(
+        vfs: &dyn Vfs,
+        seg_ref: &IndexSegmentRef,
+        expect: &FtsSegmentExpect,
+        cache: Arc<dyn SegmentCache>,
+        class: MemoryClass,
+    ) -> Result<Self> {
+        let (opened, meta_bytes, _raw_meta_guard) = open_segment_in(
+            vfs,
+            seg_ref,
+            IndexSegmentFamily::Fulltext,
+            cache.as_ref(),
+            class,
+        )?;
         let memory = cache.memory();
         let meta_offset = opened.footer.meta_offset;
         let (meta, meta_row_count) = decode_meta(
@@ -215,6 +279,7 @@ impl FtsSegmentReader {
             expect.table,
             expect.is_base,
             &memory,
+            class,
         )?;
         let derived_row_count = if meta.is_base {
             meta.doc_count_delta.max(0) as u64
@@ -374,7 +439,32 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(b.block_off, b.block_len as usize, &memory)?;
-        let entries = decode_dict_block(&self.file_name, &raw, self.meta_offset, &memory)?;
+        self.decode_dict_block_checked(b, &raw, &memory, MemoryClass::Query)
+    }
+
+    /// Like [`Self::read_dict_block_uncached`], charging raw and decoded buffers explicitly to
+    /// `class`.
+    pub(super) fn read_dict_block_uncached_in(
+        &self,
+        block_idx: usize,
+        class: MemoryClass,
+    ) -> Result<Vec<FtsDictEntry>> {
+        let b = &self.meta.dict_dir[block_idx];
+        let memory = self.cache.memory();
+        let raw =
+            self.file_handle()?
+                .read_at_in(b.block_off, b.block_len as usize, &memory, class)?;
+        self.decode_dict_block_checked(b, &raw, &memory, class)
+    }
+
+    fn decode_dict_block_checked(
+        &self,
+        b: &FtsSparseBlockRef,
+        raw: &[u8],
+        memory: &Arc<MemoryManager>,
+        class: MemoryClass,
+    ) -> Result<Vec<FtsDictEntry>> {
+        let entries = decode_dict_block(&self.file_name, raw, self.meta_offset, memory, class)?;
         if entries
             .first()
             .is_none_or(|e| e.term.as_ref() != b.first_term.as_ref())
@@ -473,7 +563,9 @@ impl FtsSegmentReader {
         {
             return Ok(hit);
         }
-        let pl = self.read_posting_blob_uncached(offset, len, MemoryClass::Query)?;
+        let memory = self.cache.memory();
+        let raw = self.file_handle()?.read_at(offset, len as usize, &memory)?;
+        let pl = decode_posting64_blob_in(&self.file_name, &raw, &memory, MemoryClass::Query)?;
         let charge = pl.approx_bytes();
         let arc = Arc::new(pl);
         insert_cached(
@@ -494,7 +586,9 @@ impl FtsSegmentReader {
         class: MemoryClass,
     ) -> Result<PostingList64> {
         let memory = self.cache.memory();
-        let raw = self.file_handle()?.read_at(offset, len as usize, &memory)?;
+        let raw = self
+            .file_handle()?
+            .read_at_in(offset, len as usize, &memory, class)?;
         decode_posting64_blob_in(&self.file_name, &raw, &memory, class)
     }
 
@@ -552,11 +646,12 @@ impl FtsSegmentReader {
         }
     }
 
-    /// Reads the raw delta-varint positions blob uncached (for zero-expansion streaming merges
-    /// and integrity verification).
-    pub(super) fn read_positions_raw_uncached(
+    /// Reads the raw delta-varint positions blob uncached, charging the raw buffer explicitly to
+    /// `class` (for zero-expansion streaming merges and integrity verification).
+    pub(super) fn read_positions_raw_uncached_in(
         &self,
         all_ref: FtsAllRef,
+        class: MemoryClass,
     ) -> Result<RawPositionsSource> {
         match all_ref {
             FtsAllRef::Singleton { doc_id, pos } => {
@@ -568,9 +663,9 @@ impl FtsSegmentReader {
                 ..
             } => {
                 let memory = self.cache.memory();
-                let raw = self
-                    .file_handle()?
-                    .read_at(pos_offset, pos_len as usize, &memory)?;
+                let raw =
+                    self.file_handle()?
+                        .read_at_in(pos_offset, pos_len as usize, &memory, class)?;
                 Ok(RawPositionsSource::Blob {
                     file_name: self.file_name.clone(),
                     raw,
@@ -611,7 +706,32 @@ impl FtsSegmentReader {
         let raw = self
             .file_handle()?
             .read_at(d.block_off, d.block_len as usize, &memory)?;
-        let blk = decode_doc_len_block(&self.file_name, &raw, &memory)?;
+        self.decode_doc_len_block_checked(d, &raw, &memory, MemoryClass::Query)
+    }
+
+    /// Like [`Self::read_doc_len_block_uncached`], charging raw and decoded buffers explicitly to
+    /// `class`.
+    pub(super) fn read_doc_len_block_uncached_in(
+        &self,
+        idx: usize,
+        class: MemoryClass,
+    ) -> Result<DocLenBlock> {
+        let d = &self.meta.doc_len_dir[idx];
+        let memory = self.cache.memory();
+        let raw =
+            self.file_handle()?
+                .read_at_in(d.block_off, d.block_len as usize, &memory, class)?;
+        self.decode_doc_len_block_checked(d, &raw, &memory, class)
+    }
+
+    fn decode_doc_len_block_checked(
+        &self,
+        d: &DocLenBlockRef,
+        raw: &[u8],
+        memory: &Arc<MemoryManager>,
+        class: MemoryClass,
+    ) -> Result<DocLenBlock> {
+        let blk = decode_doc_len_block_in(&self.file_name, raw, memory, class)?;
         let (blk_first, blk_last) = match &blk {
             DocLenBlock::Dense {
                 first_doc_id,
@@ -644,54 +764,6 @@ impl FtsSegmentReader {
             ));
         }
         Ok(blk)
-    }
-
-    /// Streams and verifies every doc-length block, dictionary block, posting list, and position
-    /// list in this full-text segment without populating `SegmentCache`, returning the verified
-    /// segment byte length.
-    ///
-    /// # Errors
-    ///
-    /// `Error::CheckpointCorrupted` or `Error::Io` on any framing, checksum, or decode failure.
-    pub fn verify_all_blocks(&self) -> Result<u64> {
-        self.verify_all_blocks_cancellable(&|| Ok(()))
-    }
-
-    /// Like [`Self::verify_all_blocks`], polling `check_cancel` before each block and term entry.
-    ///
-    /// # Errors
-    ///
-    /// `Error::Cancelled`, `Error::CheckpointCorrupted`, or `Error::Io`.
-    pub fn verify_all_blocks_cancellable(
-        &self,
-        check_cancel: &dyn Fn() -> Result<()>,
-    ) -> Result<u64> {
-        for idx in 0..self.meta.doc_len_dir.len() {
-            check_cancel()?;
-            let _ = self.read_doc_len_block_uncached(idx)?;
-        }
-        for bidx in 0..self.meta.dict_dir.len() {
-            check_cancel()?;
-            let entries = self.read_dict_block_uncached(bidx)?;
-            for entry in entries {
-                check_cancel()?;
-                let all_posting =
-                    self.read_all_posting_uncached_in(entry.all, MemoryClass::MaintenanceRecovery)?;
-                if let RawPositionsSource::Blob { file_name, raw } =
-                    self.read_positions_raw_uncached(entry.all)?
-                {
-                    RawPositionsIter::verify_blob(&file_name, &raw)?.verify_all()?;
-                }
-                if let Some(title_ref) = entry.title {
-                    let _ = self.read_title_posting_uncached_in(
-                        title_ref,
-                        &all_posting,
-                        MemoryClass::MaintenanceRecovery,
-                    )?;
-                }
-            }
-        }
-        Ok(self.file_ref.len)
     }
 
     /// Looks up the document length of 64-bit `doc_id` in this segment (`None` if absent).
@@ -898,6 +970,7 @@ fn decode_dict_block(
     raw: &[u8],
     meta_offset: u64,
     memory: &Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<Vec<FtsDictEntry>> {
     if raw.len() < 6 {
         return Err(corrupted(file_name, "truncated fts dict block"));
@@ -915,7 +988,7 @@ fn decode_dict_block(
         return Err(corrupted(file_name, "fts dict block entry_count invalid"));
     }
     let cap = entry_count.min(DICT_BLOCK_TERMS);
-    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     let init_bytes = (cap.saturating_mul(std::mem::size_of::<FtsDictEntry>())) as u64;
     if !guard.try_grow(init_bytes) {
         return Err(guard.budget_exceeded_error(init_bytes));
@@ -1046,10 +1119,20 @@ fn decode_sparse_doc_len_block(
     Ok(DocLenBlock::Sparse { doc_ids, lengths })
 }
 
+#[cfg(all(test, not(loom)))]
 pub(in crate::segment::fulltext) fn decode_doc_len_block(
     file_name: &str,
     raw: &[u8],
     memory: &Arc<MemoryManager>,
+) -> Result<DocLenBlock> {
+    decode_doc_len_block_in(file_name, raw, memory, MemoryClass::Query)
+}
+
+pub(in crate::segment::fulltext) fn decode_doc_len_block_in(
+    file_name: &str,
+    raw: &[u8],
+    memory: &Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<DocLenBlock> {
     if raw.len() < 9 {
         return Err(corrupted(file_name, "truncated fts doc_len block"));
@@ -1062,7 +1145,7 @@ pub(in crate::segment::fulltext) fn decode_doc_len_block(
     let body = &raw[..body_len];
     let mut cur = FtsBytesCursor::new(file_name, body);
     let kind = cur.u8("truncated fts doc_len block kind")?;
-    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let mut guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     match kind {
         0 => decode_dense_doc_len_block(file_name, body, &mut cur, &mut guard),
         1 => decode_sparse_doc_len_block(file_name, body, &mut cur, &mut guard),
@@ -1075,6 +1158,7 @@ fn decode_dirty_by_ts(
     buf: &[u8],
     cur: &mut FtsBytesCursor<'_>,
     memory: &Arc<MemoryManager>,
+    class: MemoryClass,
     meta_guard: &mut rizzdb_core::MemoryGuard,
 ) -> Result<BTreeMap<Timestamp, Candidates>> {
     let dirty_n = decode_uvarint(buf, &mut cur.pos)
@@ -1098,7 +1182,7 @@ fn decode_dirty_by_ts(
             &mut cur.pos,
             file_name,
             memory,
-            MemoryClass::Query,
+            class,
             meta_guard,
         )?;
         dirty_by_ts.insert(ts, bm);
@@ -1236,6 +1320,7 @@ fn decode_meta(
     expected_table: TableId,
     expected_is_base: bool,
     memory: &Arc<MemoryManager>,
+    class: MemoryClass,
 ) -> Result<(FtsSegmentMeta, u64)> {
     let mut hdr_r = rizzdb_log::codec::Reader::new(buf);
     let (_version, is_base, index, table) = get_seg_meta_header(
@@ -1264,13 +1349,13 @@ fn decode_meta(
     let total_doc_len_delta = cur.i64("truncated meta u64")?;
     let vocab_size = cur.u64("truncated meta u64")?;
     let global_min_dl = cur.u16("truncated meta u16")?;
-    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), MemoryClass::Query);
+    let mut meta_guard = rizzdb_core::MemoryGuard::empty(Arc::clone(memory), class);
     let deleted = crate::segment::container::decode_candidates_varint_guarded(
         buf,
         &mut cur.pos,
         file_name,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     let written_docs = crate::segment::container::decode_candidates_varint_guarded(
@@ -1278,7 +1363,7 @@ fn decode_meta(
         &mut cur.pos,
         file_name,
         memory,
-        MemoryClass::Query,
+        class,
         &mut meta_guard,
     )?;
     if is_base && (!deleted.is_empty() || !written_docs.is_empty()) {
@@ -1288,7 +1373,7 @@ fn decode_meta(
         ));
     }
 
-    let dirty_by_ts = decode_dirty_by_ts(file_name, buf, &mut cur, memory, &mut meta_guard)?;
+    let dirty_by_ts = decode_dirty_by_ts(file_name, buf, &mut cur, memory, class, &mut meta_guard)?;
     let doc_len_dir = decode_doc_len_dir(file_name, buf, &mut cur, meta_offset, &mut meta_guard)?;
     let dict_dir = decode_dict_dir(
         file_name,

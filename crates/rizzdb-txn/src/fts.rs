@@ -558,8 +558,23 @@ impl SegmentFamily for FtsFamily {
                     let over_budget = est >= spill_cap || !mem_guard.try_resize(est as u64);
                     if over_budget && !builder.is_empty() {
                         let full = std::mem::take(&mut builder);
-                        push_scattered(&mut spill, full.into_scattered_shard())?;
-                        mem_guard.clear();
+                        let shard = full.into_scattered_shard();
+                        let mut shard_opt = Some(shard);
+                        spill.push_written(|vfs, fid| {
+                            let res = write_fts_scattered_to_segment(
+                                vfs,
+                                fid,
+                                def.id,
+                                def.table,
+                                columns,
+                                shard_opt.take().expect("shard"),
+                                false,
+                                at_ts,
+                                false,
+                            );
+                            mem_guard.clear();
+                            res
+                        })?;
                     }
                 }
                 Ok(())
@@ -571,28 +586,45 @@ impl SegmentFamily for FtsFamily {
         }
 
         // Keep the builder + counting-scatter postings + dictionary/block encode peak accounted
-        // under `MaintenanceRecovery` until the finalized base segment is flushed and dropped.
+        // under `MaintenanceRecovery` until the builder is flushed and dropped.
         let mem = ctx.cache.memory();
         let finalize_est = (builder.estimated_bytes() as u64).saturating_mul(3);
         let finalize_cap =
             finalize_est.min(mem.remaining(rizzdb_core::MemoryClass::MaintenanceRecovery) / 2);
-        let _finalize_guard = (finalize_cap > 0)
+        let mut finalize_guard = (finalize_cap > 0)
             .then(|| mem.try_reserve(rizzdb_core::MemoryClass::MaintenanceRecovery, finalize_cap))
             .flatten();
 
         let base_ref = if spill.is_empty() {
-            write_single_base_segment(ctx, |vfs, fid| {
+            let res = write_single_base_segment(ctx, |vfs, fid| {
                 write_fts_bulk_to_segment(
                     vfs, fid, def.id, def.table, columns, builder, true, at_ts, true,
                 )
-            })?
+            })?;
+            drop(finalize_guard.take());
+            res
         } else {
             if !builder.is_empty() {
-                push_scattered(&mut spill, builder.into_scattered_shard())?;
+                let mut shard_opt = Some(builder.into_scattered_shard());
+                spill.push_written(|vfs, fid| {
+                    let res = write_fts_scattered_to_segment(
+                        vfs,
+                        fid,
+                        def.id,
+                        def.table,
+                        columns,
+                        shard_opt.take().expect("shard"),
+                        false,
+                        at_ts,
+                        false,
+                    );
+                    drop(finalize_guard.take());
+                    res
+                })?;
             }
+            drop(finalize_guard.take());
             spill.finish_base()?
         };
-        drop(_finalize_guard);
 
         finish_base_segment_reader::<Self>(ctx, def, columns, base_ref)
     }
@@ -1154,15 +1186,19 @@ impl crate::Txn<'_> {
         Ok((idx_id, table, columns))
     }
 
-    /// Returns the exact number of live documents matching `term` in fulltext index `idx_id`
+    /// Returns the exact set of live document `RowId`s matching `term` in fulltext index `idx_id`
     /// using a quoted single-term exact query (no prefix or typo fallback).
-    pub(crate) fn fts_exact_term_count_by_id(&self, idx_id: IndexId, term: &str) -> Result<u64> {
+    pub(crate) fn fts_exact_term_matched_by_id(
+        &self,
+        idx_id: IndexId,
+        term: &str,
+    ) -> Result<Candidates> {
         let (table, columns, name) = self.resolve_fts_index_by_id(idx_id)?;
         let quoted = format!("\"{term}\"");
         self.guarded(Some(table), || {
             let table_def = self.table_def_unguarded(table)?;
-            let (total_hits, _, _, used_typo_fallback) = self.fts_exec_snapshot(
-                idx_id, table, &table_def, &columns, &quoted, None, 1, false, false,
+            let (total_hits, matched, _, used_typo_fallback) = self.fts_exec_snapshot(
+                idx_id, table, &table_def, &columns, &quoted, None, 1, true, false,
             )?;
             if used_typo_fallback {
                 return Err(Error::storage_corrupted(
@@ -1171,7 +1207,17 @@ impl crate::Txn<'_> {
                     format!("quoted exact FTS query {quoted:?} triggered typo fallback"),
                 ));
             }
-            Ok(total_hits)
+            if total_hits != matched.len() {
+                return Err(Error::storage_corrupted(
+                    format!("index {name}"),
+                    0,
+                    format!(
+                        "exact FTS query {quoted:?} reported total_hits={total_hits} != matched.len()={}",
+                        matched.len()
+                    ),
+                ));
+            }
+            Ok(matched)
         })
     }
 

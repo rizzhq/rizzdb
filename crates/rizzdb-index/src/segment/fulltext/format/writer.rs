@@ -1219,7 +1219,10 @@ mod tests {
             .unwrap()
             .expect("old term present");
         let old_raw = old_reader
-            .read_positions_raw_uncached(old_entry.all)
+            .read_positions_raw_uncached_in(
+                old_entry.all,
+                rizzdb_core::MemoryClass::MaintenanceRecovery,
+            )
             .unwrap();
 
         // Newer source updates doc 10 -> [9] without masking doc 10 out of the older source.

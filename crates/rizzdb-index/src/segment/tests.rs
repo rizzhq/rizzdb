@@ -2203,3 +2203,654 @@ fn segment_prefetch_blocks_and_multi_file_batch_match_under_std_and_sim_faults()
         "corrupted block must never be cached"
     );
 }
+
+/// Recomputes `meta_crc` and `footer_crc` on an edited `.seg` byte buffer and writes it to `vfs`,
+/// returning an updated [`IndexSegmentRef`] whose container envelope is valid so only semantic
+/// block verification can detect the injected corruption.
+fn rewrite_seg_recomputing_footer(
+    vfs: &dyn Vfs,
+    seg_ref: &rizzdb_log::manifest::IndexSegmentRef,
+    mut raw: Vec<u8>,
+) -> rizzdb_log::manifest::IndexSegmentRef {
+    use rizzdb_log::crc32c;
+
+    let flen = raw.len();
+    let footer_off = flen - super::container::FOOTER_LEN;
+    let meta_off =
+        u64::from_le_bytes(raw[footer_off..footer_off + 8].try_into().expect("8")) as usize;
+    let meta_len =
+        u32::from_le_bytes(raw[footer_off + 8..footer_off + 12].try_into().expect("4")) as usize;
+    let new_meta_crc = crc32c(&raw[meta_off..meta_off + meta_len]);
+    raw[footer_off + 12..footer_off + 16].copy_from_slice(&new_meta_crc.to_le_bytes());
+    let new_footer_crc = crc32c(&raw[footer_off..flen - 4]);
+    raw[flen - 4..flen].copy_from_slice(&new_footer_crc.to_le_bytes());
+
+    let fname = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let _ = vfs.remove(&fname);
+    let mut f = vfs.create(&fname).expect("recreate seg");
+    f.append(&raw).expect("write seg");
+    f.sync().expect("sync seg");
+
+    let mut updated = *seg_ref;
+    updated.file.len = raw.len() as u64;
+    updated.file.footer_crc = new_footer_crc;
+    updated
+}
+
+#[test]
+fn bitmap_verifier_rejects_corrupt_level_tree_bands_domain_and_totals_with_valid_crcs() {
+    use super::SegmentDelta as _;
+    use rizzdb_core::{Bands, BitmapColumn, IndexKind};
+    use rizzdb_log::crc32c;
+
+    let vfs = SimVfs::new(0xB17_0001);
+    let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+
+    // 1. Build a multi-block Bitmap base segment with level_trees (pos 0) + BANDS (pos 1).
+    let bands = Bands::new(
+        DataType::Int64,
+        vec![Value::Int64(10), Value::Int64(20), Value::Int64(30)],
+    )
+    .expect("valid bands");
+    let def = IndexDef {
+        id: IndexId::new(11),
+        name: "bm_verify".to_owned(),
+        table: TableId::new(1),
+        kind: IndexKind::Bitmap {
+            columns: vec![
+                BitmapColumn::plain(ColumnId::new(0)),
+                BitmapColumn {
+                    column: ColumnId::new(1),
+                    bands: Some(bands.clone()),
+                },
+            ],
+        },
+    };
+    let positions = vec![
+        PositionHeader {
+            column: ColumnId::new(0),
+            data_type: DataType::Int64,
+            bands: None,
+        },
+        PositionHeader {
+            column: ColumnId::new(1),
+            data_type: DataType::Int64,
+            bands: Some(bands),
+        },
+    ];
+    let mut delta = BitmapDelta::empty(2);
+    // Enough distinct keys so pos 0 produces >= 2 blocks and a level_tree node.
+    for row in 0..4_500u64 {
+        let key = Value::Int64((row % 1_500) as i64);
+        let band = Value::Int64((row % 4) as i64);
+        delta.apply_row_changes(
+            Timestamp::new(1),
+            &[BitmapRowChange {
+                row_seq: row,
+                old_codes: None,
+                new_codes: Some(vec![key, band]),
+            }],
+        );
+    }
+    let seg_ref = flush_delta_to_segment(
+        &vfs,
+        FileId(1),
+        def.id,
+        def.table,
+        positions.clone(),
+        &delta,
+        true,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+    )
+    .expect("flush bitmap seg");
+    let expect = BitmapSegmentExpect {
+        def: def.clone(),
+        positions: positions.clone(),
+    };
+    let reader =
+        BitmapSegmentReader::open(&vfs, &seg_ref, &expect, Arc::clone(&cache)).expect("open");
+    reader
+        .verify_all_blocks()
+        .expect("clean bitmap segment verifies");
+    let level0 = reader.level_trees(0);
+    assert!(
+        !level0.is_empty(),
+        "expected non-empty level_trees on pos 0"
+    );
+    let node = level0[0][0].clone();
+    let orig_lvl = reader
+        .read_level_node_uncached(&node)
+        .expect("read level node");
+    drop(reader);
+
+    // Subtest A: Swap one RowId inside level_trees[0][0] (preserving exact row_count and valid
+    // block CRC) — open + read_level_node_uncached succeed, verify_all_blocks MUST fail!
+    let fname = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let orig_bytes = vfs.open_read(&fname).unwrap().read_all().unwrap();
+    {
+        let mut swapped = orig_lvl.bitmap.clone();
+        let victim_row = swapped.iter().next().expect("non-empty level bitmap");
+        let mut victim_bm = Candidates::new();
+        victim_bm.insert(victim_row);
+        swapped.and_not_assign(&victim_bm);
+        // Pick a row in the same 16-bit container that is NOT present in this node.
+        let replacement = (0..65_535u64)
+            .find(|&r| r != victim_row && !swapped.contains(r))
+            .expect("spare row id");
+        swapped.insert(replacement);
+        assert_eq!(swapped.len(), node.row_count);
+
+        let mut w = rizzdb_log::codec::Writer::new();
+        super::container::put_candidates(&mut w, &swapped);
+        let new_payload = w.into_bytes();
+        let new_crc = crc32c(&new_payload);
+
+        assert_eq!(
+            new_payload.len(),
+            node.len as usize,
+            "same-container RowId swap must keep level node byte length identical"
+        );
+        let mut bad = orig_bytes.clone();
+        let off = node.offset as usize;
+        bad[off..off + new_payload.len()].copy_from_slice(&new_payload);
+        bad[off + new_payload.len()..off + new_payload.len() + 4]
+            .copy_from_slice(&new_crc.to_le_bytes());
+
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let bad_reader =
+            BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache)).expect("open");
+        // Individual block read still passes (CRC + row_count match!).
+        bad_reader
+            .read_level_node_uncached(&bad_reader.level_trees(0)[0][0])
+            .expect("level node CRC and row_count still valid");
+        let err = bad_reader
+            .verify_all_blocks()
+            .expect_err("swapped level_tree bitmap must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)),
+            "expected CheckpointCorrupted, got {err:?}"
+        );
+    }
+
+    // Subtest B: Tamper `add_distinct_values` in metadata with recomputed meta/footer CRCs.
+    {
+        let mut bad = orig_bytes.clone();
+        let flen = bad.len();
+        let footer_off = flen - super::container::FOOTER_LEN;
+        let meta_off =
+            u64::from_le_bytes(bad[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+        let meta_len =
+            u32::from_le_bytes(bad[footer_off + 8..footer_off + 12].try_into().unwrap()) as usize;
+        let want_distinct = 1_500u64.to_le_bytes();
+        let rel = bad[meta_off..meta_off + meta_len]
+            .windows(8)
+            .position(|w| w == want_distinct)
+            .expect("find add_distinct_values=1500 in meta");
+        let tampered = 1_501u64.to_le_bytes();
+        bad[meta_off + rel..meta_off + rel + 8].copy_from_slice(&tampered);
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let bad_reader =
+            BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache)).expect("open");
+        let err = bad_reader
+            .verify_all_blocks()
+            .expect_err("tampered add_distinct_values must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)),
+            "expected CheckpointCorrupted, got {err:?}"
+        );
+    }
+
+    // Subtest C: Out-of-domain BANDS key (band 9 when bounds.len() == 3 -> valid 0..=3).
+    {
+        let mut bad_delta = BitmapDelta::empty(2);
+        bad_delta.apply_row_changes(
+            Timestamp::new(1),
+            &[BitmapRowChange {
+                row_seq: 7,
+                old_codes: None,
+                new_codes: Some(vec![Value::Int64(1), Value::Int64(9)]),
+            }],
+        );
+        let bad_ref = flush_delta_to_segment(
+            &vfs,
+            FileId(2),
+            def.id,
+            def.table,
+            positions,
+            &bad_delta,
+            true,
+            Timestamp::ZERO,
+            Timestamp::ZERO,
+        )
+        .expect("write out-of-domain BANDS seg");
+        let bad_reader =
+            BitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache)).expect("open");
+        let err = bad_reader
+            .verify_all_blocks()
+            .expect_err("out-of-domain BANDS key must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)),
+            "expected CheckpointCorrupted, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn json_bitmap_verifier_rejects_corrupt_type_mask_and_counts_with_valid_crcs() {
+    use super::json_bitmap::{
+        JsonBitmapDelta, JsonBitmapSegmentReader, JsonRowChange, JsonSegmentExpect,
+        PreparedJsonKeySet, flush_json_delta_to_segment,
+    };
+    use rizzdb_core::Json;
+
+    let vfs = SimVfs::new(0x1504_0002);
+    let cache: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+    let mut delta = JsonBitmapDelta::empty();
+    for r in 0..10u64 {
+        let j = Json::parse(&format!(r#"{{"status":"ok","count":{r}}}"#)).expect("valid json");
+        let keys = PreparedJsonKeySet::from_json(Some(&j));
+        delta.apply_row_change(
+            Timestamp::new(1),
+            &JsonRowChange {
+                row_id: r,
+                old: None,
+                new: Some(keys),
+            },
+        );
+    }
+    let seg_ref = flush_json_delta_to_segment(
+        &vfs,
+        FileId(10),
+        IndexId::new(22),
+        TableId::new(1),
+        ColumnId::new(0),
+        &delta,
+        true,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+    )
+    .expect("flush json seg");
+    let expect = JsonSegmentExpect {
+        index: IndexId::new(22),
+        table: TableId::new(1),
+        column: ColumnId::new(0),
+        is_base: true,
+    };
+    let reader =
+        JsonBitmapSegmentReader::open(&vfs, &seg_ref, &expect, Arc::clone(&cache)).expect("open");
+    reader.verify_all_blocks().expect("clean json seg verifies");
+    let orig_mask = reader.meta().add_blocks[0].type_mask;
+    assert_ne!(orig_mask, 0);
+    drop(reader);
+
+    let fname = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let orig = vfs.open_read(&fname).unwrap().read_all().unwrap();
+    let flen = orig.len();
+    let footer_off = flen - super::container::FOOTER_LEN;
+    let meta_off =
+        u64::from_le_bytes(orig[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+    let meta_len =
+        u32::from_le_bytes(orig[footer_off + 8..footer_off + 12].try_into().unwrap()) as usize;
+
+    // 1. Corrupt `path_count` (at fixed offset right after header + column + ts_range).
+    let path_count_off = meta_off
+        + super::container::SEG_META_HEADER_LEN
+        + 2
+        + super::container::SEG_META_TS_RANGE_LEN;
+    assert_eq!(
+        u64::from_le_bytes(orig[path_count_off..path_count_off + 8].try_into().unwrap()),
+        2
+    );
+    {
+        let mut bad = orig.clone();
+        bad[path_count_off..path_count_off + 8].copy_from_slice(&99u64.to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = JsonBitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache))
+            .expect("open");
+        let err = r
+            .verify_all_blocks()
+            .expect_err("tampered path_count must fail");
+        assert!(matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)));
+    }
+
+    // 2. Corrupt `value_count` (immediately after `path_count`).
+    {
+        let mut bad = orig.clone();
+        let vc_off = path_count_off + 8;
+        bad[vc_off..vc_off + 8].copy_from_slice(&999u64.to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = JsonBitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache))
+            .expect("open");
+        let err = r
+            .verify_all_blocks()
+            .expect_err("tampered value_count must fail");
+        assert!(matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)));
+    }
+
+    // 3. Corrupt `add_blocks[0].type_mask` (tail of the block directory entry:
+    //    `type_mask: u8 | entry_count: u32 | row_sum: u64` right before `del_blocks` count=0 u32).
+    {
+        let mut bad = orig.clone();
+        // `del_blocks` count is the last 4 bytes of metadata (u32 = 0); before it is `row_sum`
+        // (8B), `entry_count` (4B), `type_mask` (1B).
+        let mask_off = meta_off + meta_len - 4 - 8 - 4 - 1;
+        assert_eq!(bad[mask_off], orig_mask);
+        bad[mask_off] ^= 0xFF;
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = JsonBitmapSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&cache))
+            .expect("open");
+        let err = r
+            .verify_all_blocks()
+            .expect_err("tampered type_mask must fail");
+        assert!(matches!(err, rizzdb_core::Error::CheckpointCorrupted(_)));
+    }
+}
+
+#[test]
+fn fts_verifier_rejects_semantic_corruptions_and_isolates_memory_class() {
+    use super::fulltext::format::FtsAllRef;
+    use super::fulltext::{
+        FtsDelta, FtsRowChange, FtsSegmentExpect, FtsSegmentReader,
+        decode_positions64_blob_metered, decode_posting64_blob_in, flush_fts_delta_to_segment,
+    };
+    use crate::fts::{FtsInsertScratch, PreparedFtsDoc, encode_uvarint, encode_uvarint64};
+    use rizzdb_core::{MemoryClass, MemoryManager, MemoryShares};
+    use rizzdb_log::crc32c;
+
+    let vfs = SimVfs::new(0xF75_0003);
+    let idx = IndexId::new(33);
+    let tbl = TableId::new(1);
+    let cols = vec![ColumnId::new(0), ColumnId::new(1)];
+    let mut delta = FtsDelta::empty();
+    let mut scratch = FtsInsertScratch::default();
+    // 140 contiguous docs -> Dense doc_len block with 2 WAND sub-blocks (128 + 12).
+    for d in 0..140u64 {
+        let title = if d % 2 == 0 { "rust guide" } else { "alpha" };
+        let body = format!("rust rust database engine doc{d}");
+        let doc = PreparedFtsDoc::from_text(title, &body, &mut scratch);
+        delta.apply_row_change(
+            Timestamp::new(1),
+            &FtsRowChange {
+                row_id: d,
+                old_doc_len: None,
+                new_doc: Some(doc),
+            },
+        );
+    }
+    let seg_ref = flush_fts_delta_to_segment(
+        &vfs,
+        FileId(20),
+        idx,
+        tbl,
+        &cols,
+        &delta,
+        true,
+        Timestamp::ZERO,
+        Timestamp::ZERO,
+    )
+    .expect("flush fts seg");
+    let expect = FtsSegmentExpect {
+        index: idx,
+        table: tbl,
+        columns: cols,
+        is_base: true,
+    };
+
+    // 1. MemoryClass isolation: open_in + verify_all_blocks MUST succeed with Query=0, Cache=0,
+    //    and MaintenanceRecovery sufficient, proving zero leakage to Query or Cache!
+    let isolated_shares = MemoryShares::from_budget(4 << 20)
+        .with_query(0)
+        .with_cache(0);
+    let isolated_mem = MemoryManager::with_shares(4 << 20, isolated_shares);
+    let isolated_cache: Arc<dyn SegmentCache> =
+        Arc::new(NoopSegmentCache::new(Arc::clone(&isolated_mem)));
+    let iso_reader = FtsSegmentReader::open_in(
+        &vfs,
+        &seg_ref,
+        &expect,
+        isolated_cache,
+        MemoryClass::MaintenanceRecovery,
+    )
+    .expect("FtsSegmentReader::open_in(MaintenanceRecovery) must succeed with Query=0, Cache=0");
+    iso_reader
+        .verify_all_blocks()
+        .expect("FtsSegmentReader::verify_all_blocks must succeed with Query=0, Cache=0");
+    assert_eq!(isolated_mem.used(MemoryClass::Query), 0);
+    assert_eq!(isolated_mem.used(MemoryClass::Cache), 0);
+
+    let dl_ref = iso_reader.meta().doc_len_dir[0];
+    let orig_global_min_dl = iso_reader.meta().global_min_dl;
+    let orig_bloom = iso_reader.meta().dict_dir[0].bloom.0;
+    drop(iso_reader);
+
+    let unlimited: Arc<dyn SegmentCache> = Arc::new(NoopSegmentCache::unlimited());
+    let clean_reader =
+        FtsSegmentReader::open(&vfs, &seg_ref, &expect, Arc::clone(&unlimited)).expect("open");
+    let (rust_dict_ref, rust_entry) = (0..clean_reader.meta().dict_dir.len())
+        .find_map(|bi| {
+            let e = clean_reader
+                .read_dict_block_uncached(bi)
+                .ok()?
+                .into_iter()
+                .find(|e| e.term.as_ref() == "rust")?;
+            Some((clean_reader.meta().dict_dir[bi].clone(), e))
+        })
+        .expect("find 'rust' term");
+    drop(clean_reader);
+
+    let fname = file_name(seg_ref.file.id, FileKind::IndexSegment);
+    let orig = vfs.open_read(&fname).unwrap().read_all().unwrap();
+    let flen = orig.len();
+    let footer_off = flen - super::container::FOOTER_LEN;
+    let meta_off =
+        u64::from_le_bytes(orig[footer_off..footer_off + 8].try_into().unwrap()) as usize;
+    let meta_len =
+        u32::from_le_bytes(orig[footer_off + 8..footer_off + 12].try_into().unwrap()) as usize;
+
+    // 1b. Corrupt `max_tf` on `rust` inside its dict block (with recomputed block CRC) -> rejected.
+    if let FtsAllRef::Range { max_tf, offset, .. } = rust_entry.all {
+        let mut bad = orig.clone();
+        let doff = rust_dict_ref.block_off as usize;
+        let dlen = rust_dict_ref.block_len as usize;
+        // Locate `[max_tf: u16][offset: u64]` inside the dict block containing `rust`.
+        let mut pat = Vec::with_capacity(10);
+        pat.extend_from_slice(&max_tf.to_le_bytes());
+        pat.extend_from_slice(&offset.to_le_bytes());
+        let rel = bad[doff..doff + dlen - 4]
+            .windows(pat.len())
+            .position(|w| w == pat.as_slice())
+            .expect("locate [max_tf][offset] in dict block");
+        bad[doff + rel..doff + rel + 2].copy_from_slice(&max_tf.wrapping_add(1).to_le_bytes());
+        let new_crc = crc32c(&bad[doff..doff + dlen - 4]);
+        bad[doff + dlen - 4..doff + dlen].copy_from_slice(&new_crc.to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = FtsSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&unlimited)).unwrap();
+        let err = r
+            .verify_all_blocks()
+            .expect_err("corrupt all max_tf must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::StorageCorrupted(_)),
+            "expected StorageCorrupted, got {err:?}"
+        );
+    } else {
+        panic!("expected FtsAllRef::Range for 'rust'");
+    }
+
+    // 2. Corrupt `sub_min_dl[0]` inside dense doc_len block (with recomputed block CRC).
+    {
+        let mut bad = orig.clone();
+        let off = dl_ref.block_off as usize;
+        let blen = dl_ref.block_len as usize;
+        // Dense doc_len layout: kind(1) + first_doc_id(8) + count(4) + count*2 + n_sub(2) + sub_min_dl(n_sub*2) + crc(4)
+        let sub0_off = off + 1 + 8 + 4 + (dl_ref.count as usize) * 2 + 2;
+        bad[sub0_off..sub0_off + 2].copy_from_slice(&1u16.to_le_bytes());
+        let new_crc = crc32c(&bad[off..off + blen - 4]);
+        bad[off + blen - 4..off + blen].copy_from_slice(&new_crc.to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = FtsSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&unlimited)).unwrap();
+        let err = r
+            .verify_all_blocks()
+            .expect_err("corrupt sub_min_dl must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::StorageCorrupted(_)),
+            "expected StorageCorrupted, got {err:?}"
+        );
+    }
+
+    // 3. Corrupt `global_min_dl` in metadata (with recomputed meta + footer CRCs).
+    {
+        let mut bad = orig.clone();
+        // Fixed meta offset: header + ts_range + col_count(4) + 2*col(8) + row_entries(8) + doc_count(8) + total_dl(8) + vocab_size(8)
+        let gmd_off = meta_off
+            + super::container::SEG_META_HEADER_LEN
+            + super::container::SEG_META_TS_RANGE_LEN
+            + 4
+            + 8
+            + 8
+            + 8
+            + 8
+            + 8;
+        assert_eq!(
+            u16::from_le_bytes(bad[gmd_off..gmd_off + 2].try_into().unwrap()),
+            orig_global_min_dl
+        );
+        bad[gmd_off..gmd_off + 2]
+            .copy_from_slice(&orig_global_min_dl.wrapping_add(1).to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = FtsSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&unlimited)).unwrap();
+        let err = r
+            .verify_all_blocks()
+            .expect_err("corrupt global_min_dl must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::StorageCorrupted(_)),
+            "expected StorageCorrupted, got {err:?}"
+        );
+    }
+
+    // 4. Corrupt `dict_dir[0].bloom` in metadata (with recomputed meta + footer CRCs).
+    {
+        let mut bad = orig.clone();
+        let rel = bad[meta_off..meta_off + meta_len]
+            .windows(orig_bloom.len())
+            .position(|w| w == orig_bloom)
+            .expect("find dict_dir[0].bloom in meta");
+        bad[meta_off + rel] ^= 0x01;
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = FtsSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&unlimited)).unwrap();
+        let err = r
+            .verify_all_blocks()
+            .expect_err("corrupt dict_dir bloom must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::StorageCorrupted(_)),
+            "expected StorageCorrupted, got {err:?}"
+        );
+    }
+
+    // 5. Corrupt `positions` blob (valid CRC, swapped doc_id) -> `verify_against_posting` rejects.
+    if let FtsAllRef::Range {
+        pos_offset,
+        pos_len,
+        ..
+    } = rust_entry.all
+    {
+        let mut bad = orig.clone();
+        let poff = pos_offset as usize;
+        let plen = pos_len as usize;
+        // Increment the first doc_id delta (originally 0 -> 1), shifting every doc_id by +1 while
+        // preserving exact byte length and valid CRC!
+        let mut cur = poff;
+        let _n_docs = crate::fts::decode_uvarint(&bad, &mut cur).unwrap();
+        assert_eq!(bad[cur], 0, "first doc_id delta should be 0");
+        bad[cur] = 1;
+        let new_crc = crc32c(&bad[poff..poff + plen - 4]);
+        bad[poff + plen - 4..poff + plen].copy_from_slice(&new_crc.to_le_bytes());
+        let bad_ref = rewrite_seg_recomputing_footer(&vfs, &seg_ref, bad);
+        let r = FtsSegmentReader::open(&vfs, &bad_ref, &expect, Arc::clone(&unlimited)).unwrap();
+        let err = r
+            .verify_all_blocks()
+            .expect_err("positions doc_id mismatch must fail verify_all_blocks");
+        assert!(
+            matches!(err, rizzdb_core::Error::StorageCorrupted(_)),
+            "expected StorageCorrupted, got {err:?}"
+        );
+    }
+
+    // 6. Direct blob decoder invariants: `extra_tf` doc absent from `bm`, `n_pos == 0`, and
+    //    duplicate positions (`pd == 0`) — all with valid CRCs.
+    let mem = MemoryManager::unlimited();
+    {
+        // extra_tf doc_id 99 absent from bm {1, 2}
+        let mut bm = Candidates::new();
+        bm.insert(1);
+        bm.insert(2);
+        let mut body = Vec::new();
+        encode_uvarint(1, &mut body); // 1 chunk
+        encode_uvarint64(0, &mut body); // hi = 0
+        let mut rb_bytes = Vec::new();
+        bm.chunks()
+            .next()
+            .unwrap()
+            .1
+            .serialize_into(&mut rb_bytes)
+            .unwrap();
+        encode_uvarint(rb_bytes.len() as u32, &mut body);
+        body.extend_from_slice(&rb_bytes);
+        encode_uvarint(1, &mut body); // 1 extra_tf entry
+        encode_uvarint64(99, &mut body); // doc_id = 99 (NOT in bm!)
+        encode_uvarint(1, &mut body); // tf = 3
+        let crc = crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        let err =
+            decode_posting64_blob_in("extra.seg", &body, &mem, MemoryClass::MaintenanceRecovery)
+                .expect_err("extra_tf doc_id absent from bm must fail");
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::StorageCorrupted(_)
+                    | rizzdb_core::Error::CheckpointCorrupted(_)
+            ),
+            "expected corruption error, got {err:?}"
+        );
+    }
+    {
+        // n_pos == 0
+        let mut body = Vec::new();
+        encode_uvarint(1, &mut body); // 1 doc
+        encode_uvarint64(5, &mut body); // doc_id = 5
+        encode_uvarint(0, &mut body); // n_pos = 0 (invalid!)
+        let crc = crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        let err = decode_positions64_blob_metered("zero_pos.seg", &body, &mem, MemoryClass::Query)
+            .expect_err("n_pos == 0 must fail");
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::StorageCorrupted(_)
+                    | rizzdb_core::Error::CheckpointCorrupted(_)
+            ),
+            "expected corruption error, got {err:?}"
+        );
+    }
+    {
+        // duplicate position (pd == 0 on j == 1)
+        let mut body = Vec::new();
+        encode_uvarint(1, &mut body); // 1 doc
+        encode_uvarint64(5, &mut body); // doc_id = 5
+        encode_uvarint(2, &mut body); // n_pos = 2
+        encode_uvarint(4, &mut body); // pos[0] = 4
+        encode_uvarint(0, &mut body); // pd = 0 -> duplicate pos 4!
+        let crc = crc32c(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        let err = decode_positions64_blob_metered("dup_pos.seg", &body, &mem, MemoryClass::Query)
+            .expect_err("duplicate position delta 0 must fail");
+        assert!(
+            matches!(
+                err,
+                rizzdb_core::Error::StorageCorrupted(_)
+                    | rizzdb_core::Error::CheckpointCorrupted(_)
+            ),
+            "expected corruption error, got {err:?}"
+        );
+    }
+}

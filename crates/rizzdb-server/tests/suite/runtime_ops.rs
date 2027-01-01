@@ -373,7 +373,10 @@ fn cooperative_cancel_on_maintenance_commands() {
         Err(Error::QueryCancelled { .. })
     ));
     assert!(matches!(
-        engine.verify_cancellable(VerifyOptions::default(), Some(&cancel)),
+        engine.verify_cancellable(
+            VerifyOptions::default(),
+            Some(Arc::new(AtomicBool::new(true)))
+        ),
         Err(Error::QueryCancelled { .. })
     ));
     assert!(matches!(

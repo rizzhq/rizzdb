@@ -894,6 +894,13 @@ impl Candidates {
         usize::try_from(self.heap_bytes()).unwrap_or(usize::MAX)
     }
 
+    /// Compresses contiguous runs in every chunk into Roaring run containers.
+    pub fn run_optimize(&mut self) {
+        for c in self.chunks.values_mut() {
+            c.optimize();
+        }
+    }
+
     /// The values in ascending order.
     pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
         self.chunks

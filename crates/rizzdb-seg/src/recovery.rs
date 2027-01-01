@@ -619,7 +619,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     ///   maintenance retries).
     #[allow(clippy::too_many_arguments)]
     pub fn finalize_step_5b<FTable>(
-        mut self,
+        self,
         live_indexes: &[(IndexId, IndexDef)],
         table_defs: &BTreeMap<TableId, TableDef>,
         table_lookup: FTable,
@@ -637,10 +637,52 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
     where
         FTable: Fn(TableId) -> Option<(Arc<dyn TableReader>, Option<Arc<LsmAuthority>>)>,
     {
+        self.finalize_step_5b_cancellable(
+            live_indexes,
+            table_defs,
+            table_lookup,
+            visible_ts,
+            needed,
+            load_reps,
+            plan_manifest,
+            vfs,
+            manifest,
+            cache,
+            max_delta_bytes,
+            work_batch,
+            &|| Ok(()),
+            acc,
+        )
+    }
+
+    /// Cooperative-cancel variant of [`Self::finalize_step_5b`], polling `check_cancel` before
+    /// every index finalize/rebuild and immediately after rebuilds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_step_5b_cancellable<FTable>(
+        mut self,
+        live_indexes: &[(IndexId, IndexDef)],
+        table_defs: &BTreeMap<TableId, TableDef>,
+        table_lookup: FTable,
+        visible_ts: Timestamp,
+        needed: bool,
+        load_reps: bool,
+        plan_manifest: &ManifestV2,
+        vfs: &dyn Vfs,
+        manifest: &ManifestMutex,
+        cache: &Arc<dyn SegmentCache>,
+        max_delta_bytes: u64,
+        work_batch: usize,
+        check_cancel: &dyn Fn() -> Result<()>,
+        acc: &mut Step5bAcc,
+    ) -> Result<Vec<RecoveredSegLive<F>>>
+    where
+        FTable: Fn(TableId) -> Option<(Arc<dyn TableReader>, Option<Arc<LsmAuthority>>)>,
+    {
         let mut recovered = Vec::new();
         let never_closing: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
 
         for (idx_id, def) in live_indexes {
+            check_cancel()?;
             let idx_id = *idx_id;
             if let Some(seg) = self.active.remove(&idx_id) {
                 let live =
@@ -663,6 +705,7 @@ impl<F: SegmentFamily> RecoveredSegMap<F> {
                 &never_closing,
                 acc,
             )? {
+                check_cancel()?;
                 recovered.push(live);
             }
         }
