@@ -433,7 +433,11 @@ impl SharedMemoryLedger {
     /// in `used[MemoryClass::Cache]` and `total_used` without updating peaks/drift until
     /// [`Self::commit_arb_cache_claim`] confirms `ArbitratorAccounting` admission.
     #[cfg(feature = "std")]
-    pub(super) fn preclaim_arb_cache(&self, bytes: u64) -> Result<(i64, i64), PreclaimError> {
+    pub(super) fn preclaim_arb_cache(
+        &self,
+        bytes: u64,
+        include_free_list: bool,
+    ) -> Result<(i64, i64), PreclaimError> {
         if bytes == 0 {
             return Ok((0, 0));
         }
@@ -475,7 +479,7 @@ impl SharedMemoryLedger {
                 }
             }
         };
-        let Some(after_total) = self.cas_total_used(delta, bytes, false) else {
+        let Some(after_total) = self.cas_total_used(delta, bytes, include_free_list) else {
             slot.fetch_sub(delta, Ordering::Relaxed);
             return Err(PreclaimError::BudgetExhausted);
         };

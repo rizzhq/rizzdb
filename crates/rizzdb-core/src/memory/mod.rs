@@ -36,6 +36,7 @@ use loom::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 mod accounting_vec;
 pub mod alloc;
 pub mod arbitrator;
+mod arbitrator_accounting;
 pub mod collections;
 #[cfg(feature = "std")]
 pub mod drift;
@@ -1058,7 +1059,7 @@ impl MemoryManager {
         #[cfg(feature = "std")]
         {
             let trimmed = self.trim_free_list_if_pressured(bytes, soft_exceeded);
-            if trimmed > 0 && retry() {
+            if (trimmed > 0 || free_list_reclaimable) && retry() {
                 return true;
             }
             let Some(hook) = self.ledger.reclaim_hook.get() else {
@@ -2721,6 +2722,37 @@ mod tests {
                 <= tiny_budget
         );
         drop(g);
+
+        // `try_claim_cache_large` and `try_charge_cache_meta` back fresh OS heap allocations and
+        // must trim `FreeSlabPool` to enforce `total_used + free_list_bytes <= total_budget` even
+        // when `soft_process_limit == 0`.
+        let mgr3 = MemoryManager::with_shares(
+            budget,
+            MemoryShares::from_budget(budget).with_cache(7 * slab),
+        );
+        let arb3 = mgr3.arbitrator();
+        let slabs3: Vec<Slab> = (0..7)
+            .map(|_| arb3.try_claim_cache_slab().expect("slab3"))
+            .collect();
+        for s in slabs3 {
+            arb3.return_cache_slab(s);
+        }
+        assert_eq!(arb3.snapshot().free_list_slabs, 7);
+        arb3.try_claim_cache_large(5 * slab)
+            .expect("try_claim_cache_large must trim free_pool");
+        arb3.try_charge_cache_meta(slab)
+            .expect("try_charge_cache_meta must trim free_pool");
+        let snap3 = arb3.snapshot();
+        assert!(
+            mgr3.total_used().saturating_add(snap3.free_list_bytes) <= budget,
+            "cache_large/meta {} + free_list {} exceeded total_budget {}",
+            mgr3.total_used(),
+            snap3.free_list_bytes,
+            budget
+        );
+        assert!(snap3.free_list_slabs <= 2);
+        arb3.release_cache_meta(slab);
+        arb3.release_cache_large(5 * slab);
     }
 
     #[cfg(feature = "std")]

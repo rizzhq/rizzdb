@@ -391,6 +391,24 @@ impl SequenceDef {
                 ),
             });
         }
+        if self.last_value < self.min_value {
+            return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: format!(
+                    "RESTART value ({}) cannot be less than MINVALUE ({})",
+                    self.last_value, self.min_value
+                ),
+            });
+        }
+        if self.last_value > self.max_value {
+            return Err(Error::InvalidQuery {
+                kind: crate::QueryErrorKind::Syntax,
+                message: format!(
+                    "RESTART value ({}) cannot be greater than MAXVALUE ({})",
+                    self.last_value, self.max_value
+                ),
+            });
+        }
         if self.cache < 1 {
             return Err(Error::InvalidQuery {
                 kind: crate::QueryErrorKind::Syntax,
@@ -409,7 +427,7 @@ impl SequenceDef {
         let next = self.last_value.checked_add(self.increment);
         let candidate = if self.increment > 0 {
             match next {
-                Some(v) if v <= self.max_value => v,
+                Some(v) if v >= self.min_value && v <= self.max_value => v,
                 _ if self.cycle => self.min_value,
                 _ => {
                     return Err(Error::InvalidQuery {
@@ -423,7 +441,7 @@ impl SequenceDef {
             }
         } else {
             match next {
-                Some(v) if v >= self.min_value => v,
+                Some(v) if v >= self.min_value && v <= self.max_value => v,
                 _ if self.cycle => self.max_value,
                 _ => {
                     return Err(Error::InvalidQuery {
