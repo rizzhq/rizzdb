@@ -36,6 +36,5 @@ runs:
           sudo apt-get install -y -qq ${PG_PACKAGES}
         fi
         if [ -n "${PIP_PACKAGES}" ]; then
-          # shellcheck disable=SC2086
-          python3 -m pip install --quiet ${PIP_PACKAGES}
+          python3 -c 'import os, shlex, subprocess, sys; subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", *shlex.split(os.environ["PIP_PACKAGES"])], check=True)'
         fi

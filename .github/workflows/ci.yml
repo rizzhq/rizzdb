@@ -106,5 +106,5 @@ jobs:
       - uses: ./.github/actions/setup-pg19
         with:
           pip-packages: >-
-            "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
+            psycopg[binary]>=3.2 psycopg_pool>=3.2 sqlalchemy>=2.0 alembic>=1.14 pytest>=8.0
       - run: scripts/compat-smoke.py --require

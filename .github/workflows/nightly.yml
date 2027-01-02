@@ -256,7 +256,7 @@ jobs:
       - run: chmod +x target/release-checked/rizzdb-server-type-oracle
       - uses: ./.github/actions/setup-pg19
         with:
-          pip-packages: '"psycopg[binary]>=3.2"'
+          pip-packages: psycopg[binary]>=3.2
       - name: Run live PostgreSQL 19 differential, TLP/4-way, negative-diff, isolation, and pgwire suite (fixed + rotating seeds)
         run: |
           python3 scripts/verify-pg-compat.py \
@@ -298,7 +298,7 @@ jobs:
           packages: postgresql-client-19
           check-bin: psql
           pip-packages: >-
-            "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
+            psycopg[binary]>=3.2 psycopg_pool>=3.2 sqlalchemy>=2.0 alembic>=1.14 pytest>=8.0
       - name: Run ORM compatibility verification suite
         run: python3 scripts/verify-orm-compat.py --server-bin target/release-checked/rizzdb-server --require-all
 
