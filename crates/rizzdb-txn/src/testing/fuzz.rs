@@ -2341,8 +2341,8 @@ fn fuzz_core_type_parsers(
 
     if let Ok(val) = dt.parse_pg_text_param_with_enums(text, tz, enum_lookup) {
         assert!(
-            dt.admits(&val),
-            "{dt:?}.parse_pg_text_param_with_enums({text:?}) returned unadmitted {val:?}"
+            dt.admits_param(&val),
+            "{dt:?}.parse_pg_text_param_with_enums({text:?}) returned unadmitted param {val:?}"
         );
     }
     let _ = DataType::decode_pg_binary_oid_with_enums(dt.pg_oid(), payload, enum_lookup);
