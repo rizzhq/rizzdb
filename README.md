@@ -5,6 +5,8 @@
 One transactional engine with per-table row or column storage, built-in BM25 full-text search, and
 faceted bitmaps — no Elasticsearch, no ClickHouse, no CDC sync lag.
 
+**[Documentation](docs/user/README.md)** · **[PostgreSQL Compatibility](docs/user/reference/postgresql-compatibility.md)** · **[Architecture](docs/internals/architecture.md)** · **[ADRs](docs/adr/README.md)** · **[Roadmap](https://github.com/rizzhq/rizzdb/issues/views/MDQ6VmlldzQ3NDkw)**
+
 > **Status: Alpha (pre-1.0).** Suitable for evaluation, local development, testing, and
 > non-critical workloads. The on-disk format is not yet frozen, and replication/HA and PITR are
 > still ahead of v1.0.
