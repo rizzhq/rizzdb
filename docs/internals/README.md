@@ -49,6 +49,6 @@ cap (excluding blank lines and `mermaid` diagram blocks).
 - **[Testing & Verification](testing.md)** — verification pyramid, deterministic simulation
   (`SimVfs`/`SimClock`), oracles, differentials, fuzzing, concurrency models (`loom`/`shuttle`),
   and local test commands.
-- **[Contributing](contributing.md)** — how RizzDB is developed, what feedback is most helpful, and
-  how to build and run the verification suite locally.
+- **[Local Build & Verification](contributing.md)** — toolchain requirements and local build/check
+  commands (see [`CONTRIBUTING.md`](../../CONTRIBUTING.md) for contribution and security policy).
 - **[Architecture Decision Records](../adr/README.md)** — lasting engine design decisions.

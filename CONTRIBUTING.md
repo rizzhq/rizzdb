@@ -22,7 +22,8 @@ The highest-leverage ways to help improve RizzDB are:
 
 Please open an issue on [GitHub Issues](https://github.com/rizzhq/rizzdb/issues/new/choose) using
 the bug report or feature request template. Including a minimal SQL reproducer and client/driver
-version makes issues much faster to investigate and fix.
+version makes issues much faster to investigate and fix. To build and run the local verification
+suite yourself, see [Local Build & Verification](docs/internals/contributing.md).
 
 ## Security Vulnerabilities
 
