@@ -3,6 +3,7 @@
 - **Status:** accepted
 - **Created:** 2026-12-28
 - **Amends:** [ADR-0088](0088-unified-memorymanager-for-engine-query-txn-spill.md), [ADR-0113](0113-per-collection-rust-1-100-allocator-integration.md)
+- **Amended by:** [ADR-0139](0139-unified-sharedmemoryledger-coupling.md)
 - **Related:** [ADR-0014](0014-lsm-row-store.md), [ADR-0118](0118-offline-cargo-kani-formal-verification-scope-and.md), [ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md), [ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)
 
 ## Context
@@ -71,3 +72,9 @@ and `Query` consumers under tight hard caps.
   `SizeClassSlabCache` ([ADR-0122](0122-sizeclassslabcache-and-unified-blockcache.md)) and `io_uring` `IoBatch` ([ADR-0123](0123-closure-scoped-io-uring-iobatch-over-workslabs.md)).
 
 *Current specification:* [Memory & I/O](../internals/memory-and-io.md).
+
+## Amendments
+
+### 2027-01-02 — [ADR-0139](0139-unified-sharedmemoryledger-coupling.md)
+
+Couples `MemoryManager` and `MemoryArbitrator` through one atomic `SharedMemoryLedger` and trims `FreeSlabPool` after `reclaim_hook()`.

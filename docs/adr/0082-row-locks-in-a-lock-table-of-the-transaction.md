@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-15
+- **Amended by:** [ADR-0137](0137-four-mode-postgresql-row-lock-matrix.md)
 - **Related:** [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0019](0019-lock-hold-invariant.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md), [ADR-0080](0080-explicit-query-context-one-memory-reservation.md), [ADR-0081](0081-large-transactions-are-wal-chunks-with-a-commit.md)
 
 ## Context
@@ -81,3 +82,9 @@ isolation.
   table-level in practice.
 
 *Current specification:* [MVCC & Transactions](../internals/mvcc-and-transactions.md).
+
+## Amendments
+
+### 2027-01-02 — [ADR-0137](0137-four-mode-postgresql-row-lock-matrix.md)
+
+Replaces the 2-mode (`Exclusive`/`Shared`) row-lock mapping with the 4-mode PostgreSQL matrix (`KeyShare`, `Share`, `NoKeyUpdate`, `Update`).

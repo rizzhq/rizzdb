@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Created:** 2026-12-12
+- **Amended by:** [ADR-0138](0138-speculative-staged-catalog-ids-chunked-ddl.md)
 - **Related:** [ADR-0002](0002-logical-only-wal.md), [ADR-0003](0003-single-commit-sequencer.md), [ADR-0005](0005-snapshot-isolation-first-committer-wins.md), [ADR-0020](0020-stable-column-ids-and-schema-evolution.md), [ADR-0058](0058-layered-sql-dialect-postgresql-compatibility.md)
 
 ## Context
@@ -62,3 +63,9 @@ DDL atomically just like DML.
   histories; future work could relax non-conflicting concurrent `CREATE TABLE` if needed.
 - WAL readers recognize `KIND_CATALOG_AND_COMMIT = 3` (`MIXED_KIND_VERSION_1 = 1`); single-record
   `KIND_COMMIT` and `KIND_CATALOG` frames remain byte-identical.
+
+## Amendments
+
+### 2027-01-02 — [ADR-0138](0138-speculative-staged-catalog-ids-chunked-ddl.md)
+
+Isolates speculative staged IDs via `STAGED_ID_BIT`, supports chunked WAL commits for spilled staged DDL, and rebases non-restarted `ALTER SEQUENCE` over concurrent advances.
