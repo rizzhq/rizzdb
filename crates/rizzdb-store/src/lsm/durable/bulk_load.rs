@@ -165,6 +165,8 @@ impl LsmAuthority {
         let mut blob_entries: Vec<rizzdb_log::manifest::BlobEntry> = Vec::new();
         let mut key_sorter = BulkKeySorter::new(
             &*self.env.vfs,
+            std::sync::Arc::clone(&self.env.files),
+            std::sync::Arc::clone(&self.env.cache),
             self.def.id,
             def.primary_key_index.map(Tree::Index),
             slot_count,

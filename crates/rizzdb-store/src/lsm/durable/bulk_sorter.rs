@@ -33,15 +33,24 @@ impl PartialOrd for SpillMergeItem {
     }
 }
 
+/// Generation-tiered spill run for `O(N log_F N)` external primary-key merge sorting.
+struct TieredSpillRun {
+    tier: u8,
+    run: rizzdb_log::manifest::RunRef,
+}
+
 /// Bounded-memory primary-key sorter for [`LsmAuthority::bulk_load_write`].
 ///
 /// Accumulates `(Key, RowSeq)` pairs up to `key_buf_cap` bytes; when exceeded, sorts the buffer,
 /// checks intra-chunk duplicates, and spills a sorted `Tree::Index(pk_id)` run to disk (entries
-/// encoded as `enc(pk) || seq_be_8 -> seq_le_8`), compacting older spill runs whenever fan-in
-/// reaches the adaptive memory/FD ceiling so peak RAM and open file descriptors remain strictly
-/// bounded even for multi-gigabyte streams with megabyte-scale keys.
+/// encoded as `enc(pk) || seq_be_8 -> seq_le_8`), compacting full generations in `O(N log_F N)`
+/// tiers through the shared [`rizzdb_lsm::RunFiles`] (`FilePool`) and [`rizzdb_lsm::BlockCache`]
+/// so peak RAM, write amplification, and open file descriptors remain strictly bounded even for
+/// multi-gigabyte out-of-order key streams.
 pub(super) struct BulkKeySorter<'a> {
     vfs: &'a dyn rizzdb_log::Vfs,
+    files: std::sync::Arc<rizzdb_lsm::RunFiles>,
+    cache: std::sync::Arc<rizzdb_lsm::BlockCache>,
     table_id: rizzdb_core::TableId,
     pk_tree: Option<Tree>,
     slot_count: u32,
@@ -57,7 +66,7 @@ pub(super) struct BulkKeySorter<'a> {
     keys_bytes: usize,
     max_entry_bytes: usize,
     strictly_ascending: bool,
-    spill_runs: Vec<rizzdb_log::manifest::RunRef>,
+    spill_runs: Vec<TieredSpillRun>,
     /// Direct-streamed runs written while keys arrive in strictly ascending order across buffers.
     streamed_runs: Vec<rizzdb_log::manifest::RunRef>,
     streamed_files: Vec<FileId>,
@@ -69,6 +78,8 @@ impl<'a> BulkKeySorter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         vfs: &'a dyn rizzdb_log::Vfs,
+        files: std::sync::Arc<rizzdb_lsm::RunFiles>,
+        cache: std::sync::Arc<rizzdb_lsm::BlockCache>,
         table_id: rizzdb_core::TableId,
         pk_tree: Option<Tree>,
         slot_count: u32,
@@ -83,6 +94,8 @@ impl<'a> BulkKeySorter<'a> {
     ) -> Self {
         Self {
             vfs,
+            files,
+            cache,
             table_id,
             pk_tree,
             slot_count,
@@ -113,9 +126,13 @@ impl<'a> BulkKeySorter<'a> {
         Ok(())
     }
 
+    /// Adaptive merge fan-in bounded by both `key_buf_cap` and `FilePool` FD capacity
+    /// (`[2, MAX_BULK_KEY_SPILL_FANIN]`).
     pub(super) fn adaptive_fanin(&self) -> usize {
         let per_cursor = self.max_entry_bytes.max(4096);
-        (self.key_buf_cap / per_cursor).clamp(2, MAX_BULK_KEY_SPILL_FANIN)
+        let mem_fanin = (self.key_buf_cap / per_cursor).clamp(2, MAX_BULK_KEY_SPILL_FANIN);
+        let pool_fanin = self.files.pool().stats().capacity.max(2);
+        mem_fanin.min(pool_fanin)
     }
 
     pub(super) fn push(&mut self, key: rizzdb_core::Key, seq: u64) -> Result<()> {
@@ -157,7 +174,9 @@ impl<'a> BulkKeySorter<'a> {
             self.streamed_runs.push(w.finish_unsynced()?);
         }
         if !self.streamed_runs.is_empty() {
-            self.spill_runs.append(&mut self.streamed_runs);
+            for run in self.streamed_runs.drain(..) {
+                self.spill_runs.push(TieredSpillRun { tier: 0, run });
+            }
         }
         // `streamed_files` were already registered in `self.spill_files`, so cleanup and
         // compaction ownership transfers seamlessly without duplicates.
@@ -257,35 +276,95 @@ impl<'a> BulkKeySorter<'a> {
         self.keys.shrink_to(0);
         self.keys_bytes = 0;
         self.strictly_ascending = true;
-        self.spill_runs.push(run_ref);
+        self.spill_runs.push(TieredSpillRun {
+            tier: 0,
+            run: run_ref,
+        });
 
-        let fanin = self.adaptive_fanin();
-        if self.spill_runs.len() >= fanin {
-            self.compact_spill_runs()?;
+        self.compact_full_tiers()?;
+        Ok(())
+    }
+
+    fn merge_and_retire_batch(&mut self, batch: Vec<TieredSpillRun>, out_tier: u8) -> Result<()> {
+        let inputs: Vec<rizzdb_log::manifest::RunRef> =
+            batch.iter().map(|s| s.run.clone()).collect();
+        let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
+        let mut out_ids = Vec::new();
+        let merged_res = self.merge_runs(&inputs, None, &mut out_ids);
+        // Register any newly written output files before propagating an error so Drop always
+        // retires them instead of leaking orphaned `.run` files on DuplicateKey or cancellation.
+        self.spill_files.extend(out_ids);
+        let merged = match merged_res {
+            Ok(runs) => runs,
+            Err(e) => {
+                self.spill_runs.extend(batch);
+                return Err(e);
+            }
+        };
+        // Immediately retire superseded intermediate spill files to keep disk usage bounded.
+        self.spill_files.retain(|id| !old_ids.contains(id));
+        self.retire_queue.retire_all(
+            old_ids
+                .into_iter()
+                .map(|id| (id, rizzdb_log::files::FileKind::Run)),
+        );
+        for run in merged {
+            self.spill_runs.push(TieredSpillRun {
+                tier: out_tier,
+                run,
+            });
         }
         Ok(())
     }
 
-    pub(super) fn compact_spill_runs(&mut self) -> Result<()> {
+    /// Generation-tiered `O(N log_F N)` compaction: whenever any tier `t` accumulates `fanin`
+    /// runs, merges **only those `fanin` runs of tier `t`** into one tier `t + 1` run, never
+    /// re-merging a large higher-tier run with small tier-0 spills.
+    pub(super) fn compact_full_tiers(&mut self) -> Result<()> {
         let fanin = self.adaptive_fanin();
-        while self.spill_runs.len() >= fanin {
-            let count = fanin.min(self.spill_runs.len());
-            let inputs: Vec<_> = self.spill_runs.drain(..count).collect();
-            let old_ids: Vec<FileId> = inputs.iter().map(|r| r.file.id).collect();
-            let mut out_ids = Vec::new();
-            let merged_res = self.merge_runs(&inputs, None, &mut out_ids);
-            // Register any newly written output files before propagating an error so Drop always
-            // retires them instead of leaking orphaned `.run` files on DuplicateKey or cancellation.
-            self.spill_files.extend(out_ids);
-            let merged = merged_res?;
-            // Immediately retire superseded intermediate spill files to keep disk usage bounded.
-            self.spill_files.retain(|id| !old_ids.contains(id));
-            self.retire_queue.retire_all(
-                old_ids
-                    .into_iter()
-                    .map(|id| (id, rizzdb_log::files::FileKind::Run)),
-            );
-            self.spill_runs.extend(merged);
+        loop {
+            let mut tier_counts: rizzdb_core::FxMap<u8, usize> = rizzdb_core::FxMap::new();
+            for s in &self.spill_runs {
+                *tier_counts.entry(s.tier).or_insert(0) += 1;
+            }
+            let Some(target_tier) = tier_counts
+                .into_iter()
+                .filter(|&(_, count)| count >= fanin)
+                .map(|(tier, _)| tier)
+                .min()
+            else {
+                break;
+            };
+            let mut batch = Vec::with_capacity(fanin.min(MAX_BULK_KEY_SPILL_FANIN));
+            // alloc-bounded: bounded by active tiered spill count (<= fanin * log_F(N))
+            let mut remaining = Vec::with_capacity(self.spill_runs.len().saturating_sub(fanin));
+            for s in self.spill_runs.drain(..) {
+                if s.tier == target_tier && batch.len() < fanin {
+                    batch.push(s);
+                } else {
+                    remaining.push(s);
+                }
+            }
+            self.spill_runs = remaining;
+            self.merge_and_retire_batch(batch, target_tier.saturating_add(1))?;
+        }
+        Ok(())
+    }
+
+    /// Reduces `self.spill_runs.len()` to at most `fanin` before the final merge by merging the
+    /// `fanin` smallest runs per pass (minimizing rewritten bytes).
+    fn compact_for_final_merge(&mut self) -> Result<()> {
+        let fanin = self.adaptive_fanin();
+        while self.spill_runs.len() > fanin {
+            self.spill_runs.sort_by_key(|s| s.run.file.len);
+            let batch: Vec<TieredSpillRun> = self.spill_runs.drain(..fanin).collect();
+            let next_tier = batch
+                .iter()
+                .map(|s| s.tier)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            self.merge_and_retire_batch(batch, next_tier)?;
         }
         Ok(())
     }
@@ -305,12 +384,11 @@ impl<'a> BulkKeySorter<'a> {
         let mut heap: BinaryHeap<Reverse<SpillMergeItem>> = BinaryHeap::with_capacity(inputs.len());
         for (run_idx, r) in inputs.iter().enumerate() {
             self.check_cancel()?;
-            let handle = std::sync::Arc::new(rizzdb_lsm::RunHandle::open(
-                self.vfs,
-                r,
-                pk_tree,
-                self.table_id,
-            )?);
+            let handle = std::sync::Arc::new(
+                rizzdb_lsm::RunHandle::open(self.vfs, r, pk_tree, self.table_id)?
+                    .with_cache(std::sync::Arc::clone(&self.cache))
+                    .with_files(std::sync::Arc::clone(&self.files)),
+            );
             let cursor = rizzdb_lsm::RunCursor::seek_isolated(handle, rizzdb_lsm::Seek::First)?;
             if let Some(entry) = cursor.entry() {
                 let owner = match entry.value() {
@@ -481,8 +559,10 @@ impl<'a> BulkKeySorter<'a> {
         if !self.keys.is_empty() {
             self.spill_buffer()?;
         }
-        self.compact_spill_runs()?;
-        let inputs = std::mem::take(&mut self.spill_runs);
+        self.compact_full_tiers()?;
+        self.compact_for_final_merge()?;
+        let inputs: Vec<rizzdb_log::manifest::RunRef> =
+            self.spill_runs.drain(..).map(|s| s.run).collect();
         self.merge_runs(&inputs, Some(self.target_run_bytes), final_files)
     }
 }
@@ -571,5 +651,119 @@ impl<T> OneShotReceiver<T> {
                 Err(TryRecv::Empty)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use rizzdb_core::{IndexId, Key, MemoryClass, MemoryManager, TableId, Timestamp};
+    use rizzdb_log::checkpoint::{Checkpointer, RetireQueue};
+    use rizzdb_log::files::{FileId, FileRef};
+    use rizzdb_log::manifest::{ManifestV2, SystemEntry};
+    use rizzdb_log::{FilePool, SimVfs, Vfs};
+    use rizzdb_lsm::{BlockCache, RunCursor, RunFiles, RunHandle, RunOptions, Seek, Tree};
+
+    use super::*;
+
+    #[test]
+    fn bulk_key_sorter_uses_tiered_compaction_and_respects_file_pool_cap() {
+        let vfs = Arc::new(SimVfs::new(42));
+        let vfs_dyn: Arc<dyn Vfs> = vfs.clone();
+        let memory = MemoryManager::new(16 * 1024 * 1024);
+        let pool = Arc::new(FilePool::new(Arc::clone(&vfs_dyn), 4));
+        let blobs: Arc<dyn rizzdb_core::BlobReader> = Arc::new(
+            rizzdb_log::blob::VfsBlobReader::with_pool(Arc::clone(&pool), Arc::clone(&memory)),
+        );
+        let files = Arc::new(RunFiles::with_pool(Arc::clone(&pool), blobs));
+        let cache = Arc::new(BlockCache::new(
+            1024 * 1024,
+            memory.slot(MemoryClass::Cache),
+        ));
+        let empty_manifest = ManifestV2 {
+            n: 0,
+            checkpoint_ts: Timestamp::ZERO,
+            next_file_id: FileId(2),
+            system: SystemEntry {
+                replay_from: Timestamp::ZERO,
+                file: Some(FileRef {
+                    id: FileId(1),
+                    len: 0,
+                    footer_crc: 0,
+                }),
+            },
+            tables: BTreeMap::new(),
+            derived: BTreeMap::new(),
+            index_segments: BTreeMap::new(),
+            blobs: BTreeMap::new(),
+        };
+        let manifest: ManifestMutex = rizzdb_sync::locks::RankedEngineMutex::new(
+            Checkpointer::recovered(Arc::clone(&vfs_dyn), empty_manifest, &[]),
+        );
+        let retire = RetireQueue::default();
+        let mut spill_files = Vec::new();
+        let mut final_files = Vec::new();
+
+        // Small key_buf_cap (4 KiB) forces ~20 out-of-order spills with fanin clamped to 4 by
+        // FilePool capacity (4), exercising multi-tier generation compaction.
+        let pk_tree = Tree::Index(IndexId::new(1));
+        let mut sorter = BulkKeySorter::new(
+            vfs.as_ref(),
+            Arc::clone(&files),
+            Arc::clone(&cache),
+            TableId::new(1),
+            Some(pk_tree),
+            1,
+            Timestamp::new(1),
+            RunOptions::default(),
+            64 * 1024,
+            4096,
+            &manifest,
+            &retire,
+            &mut spill_files,
+            None,
+        );
+        assert!(sorter.adaptive_fanin() <= 4);
+
+        let n = 1000u64;
+        for i in (0..n).rev() {
+            let key = Key::from_bytes(&i.to_be_bytes());
+            sorter.push(key, i).expect("push");
+            assert!(
+                pool.stats().open <= 4,
+                "FilePool open FDs {} exceeded capacity 4",
+                pool.stats().open
+            );
+        }
+        // Tiered compaction must promote runs beyond tier 0 without collapsing into a single
+        // quadratic head run on every spill.
+        assert!(
+            sorter.spill_runs.iter().any(|s| s.tier >= 1),
+            "expected generation-tiered spill promotion"
+        );
+        let runs = sorter.finish(&mut final_files).expect("finish");
+        assert!(pool.stats().open <= 4);
+        assert!(!runs.is_empty());
+
+        // Verify exact sorted order across all emitted keys.
+        let mut seen = 0u64;
+        for r in &runs {
+            let handle = Arc::new(
+                RunHandle::open(vfs.as_ref(), r, pk_tree, TableId::new(1))
+                    .expect("open")
+                    .with_cache(Arc::clone(&cache))
+                    .with_files(Arc::clone(&files)),
+            );
+            let mut cursor = RunCursor::seek_isolated(handle, Seek::First).expect("seek");
+            while let Some(e) = cursor.entry() {
+                let got_key = u64::from_be_bytes(e.key[..8].try_into().expect("8-byte key"));
+                assert_eq!(got_key, seen);
+                seen += 1;
+                cursor.advance().expect("advance");
+            }
+        }
+        assert_eq!(seen, n);
     }
 }
