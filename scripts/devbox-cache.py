@@ -406,7 +406,7 @@ def tar_unpack_cmd(*, archive: Path, dest: Path) -> list[str]:
     return [
         "tar",
         "-I",
-        "zstd -d",
+        "zstd -d -T0",
         "-xf",
         str(archive),
         "-C",

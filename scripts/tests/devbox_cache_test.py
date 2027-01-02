@@ -233,7 +233,7 @@ class DevboxCacheTests(unittest.TestCase):
         unpack = mod.tar_unpack_cmd(archive=Path("/tmp/target.tar.zst"), dest=Path("/repo"))
         self.assertEqual(
             unpack,
-            ["tar", "-I", "zstd -d", "-xf", "/tmp/target.tar.zst", "-C", "/repo"],
+            ["tar", "-I", "zstd -d -T0", "-xf", "/tmp/target.tar.zst", "-C", "/repo"],
         )
 
     def test_restore_skips_populated_target_unless_forced(self) -> None:

@@ -306,7 +306,7 @@ def compile_only_groups(
                 (
                     f"{name} (--no-default-features)",
                     ["cargo", "check", "-p", name, "--no-default-features", "--lib"],
-                    f"{COMPILE_ONLY_TARGET_DIR}/{name}",
+                    COMPILE_ONLY_TARGET_DIR,
                 )
             )
         else:
@@ -317,7 +317,7 @@ def compile_only_groups(
             (
                 ", ".join(default_crates),
                 ["cargo", "check", *pkgs, "--lib"],
-                f"{COMPILE_ONLY_TARGET_DIR}/default",
+                COMPILE_ONLY_TARGET_DIR,
             )
         )
     return groups

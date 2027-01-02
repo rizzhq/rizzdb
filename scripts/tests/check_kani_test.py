@@ -95,6 +95,7 @@ class CheckKaniTest(unittest.TestCase):
         self.assertIn("rizzdb-server (--no-default-features)", labels)
         default_group = [g for g in groups if "--no-default-features" not in g[0]]
         self.assertEqual(len(default_group), 1)
+        self.assertEqual({tdir for _, _, tdir in groups}, {mod.COMPILE_ONLY_TARGET_DIR})
         for pkg in (
             "rizzdb-wire",
             "rizzdb-log",

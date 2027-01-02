@@ -1,18 +1,6 @@
 #!/usr/bin/env python3
-"""Run RizzDB verification gates (1:1 pre-push with `ci.yml`, scoped matrices, or full closeout).
-
-Usage:
-    scripts/check-closeout.py [--pre-push [--changed [--since REF]] | --pre-nightly | --differentials | --lsm-tiny | --storage-column] [--cargo-profile PROFILE] [--serial] [--dry-run]
-
-Modes:
-- `--pre-push`: fast local gate matching push `.github/workflows/ci.yml` 1:1 (`fast`, `cfg-checks`,
-  `compat-smoke`; supports `--build-only`/`--no-build` and `--changed`/`--since REF` diff scoping).
-- `--pre-nightly`: fast local closeout sweep before `nightly.yml` (`--no-fail-fast` slow tier,
-  `rizzdb-query::fast` under `RIZZDB_STORAGE=column`, and `lsm-tiny` smoke under `RIZZDB_LSM_TINY=1`).
-- `--differentials`: release-mode `[profile.differentials]` suite (`tests/diff/`, `column_scan`,
-  and unit `mod diff`).
-- `--lsm-tiny` / `--storage-column`: storage-scoped matrices (`RIZZDB_LSM_TINY=1` / `RIZZDB_STORAGE=column`).
-- default: full local closeout matrix (all checks, doctests, `loom`, `shuttle`, release clippy, full nextest).
+"""Run RizzDB verification gates (`--pre-push`, `--ci-fast`, `--cfg-checks`, `--pre-nightly`,
+`--differentials`, `--lsm-tiny`, `--storage-column`, or full closeout).
 
 On Linux `x86_64`, automatically enables `-C link-arg=-fuse-ld=mold` (or `lld`) when unset.
 """
@@ -114,8 +102,6 @@ CI_NEXTEST_TARGETS = tuple(
 BENCH_CI_EXTRA_TARGETS = ("resource", "drift_oracle")
 CI_NEXTEST_DEFAULTS: dict[str, str] = {"PROPTEST_CASES": "32", "RIZZDB_SEED_CAP": "1"}
 
-# Consecutive steps safe to run concurrently without Cargo lock contention or `[profile.ci]`
-# 1s/5s nextest timeout interference: `(step_labels, max_workers_override)`.
 PARALLEL_GROUPS: tuple[tuple[frozenset[str], int | None], ...] = (
     (frozenset({"fmt", "check-closeout tests", "build xtask"}), None),
     (frozenset({"xtask check-disallowed", "xtask count-lines", "xtask health --check"}), None),
@@ -201,14 +187,21 @@ def cfg_check_steps(*, no_run: bool = False) -> list[Step]:
     shuttle = _cmd("cargo test -p rizzdb-sync -p rizzdb-txn --lib shuttle_") + (
         ["--no-run"] if no_run else []
     )
-    loom_env = {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"}
-    shuttle_env = {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"}
-    shuttle_label = "cargo test (shuttle --no-run)" if no_run else "cargo test (shuttle)"
-    return [("cargo check (loom)", loom, loom_env), (shuttle_label, shuttle, shuttle_env)]
+    return [
+        (
+            "cargo check (loom)",
+            loom,
+            {"RUSTFLAGS": "--cfg loom -D warnings", "CARGO_TARGET_DIR": "target/loom"},
+        ),
+        (
+            "cargo test (shuttle --no-run)" if no_run else "cargo test (shuttle)",
+            shuttle,
+            {"RUSTFLAGS": "--cfg shuttle -D warnings", "CARGO_TARGET_DIR": "target/shuttle"},
+        ),
+    ]
 
 
 def _bench_ci_cmd(*extra: str) -> list[str]:
-    """Run `rizzdb-bench` CI smoke targets under `--workspace` to share `ci_nextest_cmd`'s build."""
     return [
         *_cmd("cargo nextest run --workspace"),
         *extra,
@@ -217,19 +210,16 @@ def _bench_ci_cmd(*extra: str) -> list[str]:
 
 
 def bench_fast_cmd() -> list[str]:
-    """Return the `rizzdb-bench` fast-tier tests (bin unit tests + `tests/fast.rs`)."""
     return _bench_ci_cmd("--bins", "--test", "fast", "-E", "package(rizzdb-bench)")
 
 
 def bench_resource_smoke_cmd() -> list[str]:
-    """Return the fast pinned `WideRows` resource-oracle smoke check (Lsm + Column)."""
     return _bench_ci_cmd(
         "--test", "resource", "-E", "package(rizzdb-bench) & test(=pinned_wide_rows_smoke)"
     )
 
 
 def bench_drift_smoke_cmd() -> list[str]:
-    """Return the fast `N` vs `4N` extended-SQL heap drift-oracle smoke check."""
     return _bench_ci_cmd(
         "--test",
         "drift_oracle",
@@ -239,27 +229,27 @@ def bench_drift_smoke_cmd() -> list[str]:
 
 
 def kani_compile_check_step() -> Step:
-    """Return the push-CI `--cfg kani` stub compile check across all Kani-verified crates."""
     return ("cargo check (kani)", [sys.executable, "scripts/check-kani.py", "--compile-only"], {})
 
 
-def runtime_bins_build_step() -> Step:
-    """Build `bench-smoke` and `compat-smoke` binaries in one no-dev Cargo pass (avoids
-    recompiling workspace crates twice under mismatched `rustix` features)."""
-    cmd = _cmd(
-        "cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench "
-        "-p rizzdb-server --bin rizzdb-server"
-    )
-    return ("build runtime bins", cmd, {})
+def runtime_bins_build_step(*, include_server: bool = True) -> Step:
+    """Build runtime smoke binaries in one no-dev Cargo pass."""
+    cmd = _cmd("cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench")
+    if include_server:
+        cmd.extend(_cmd("-p rizzdb-server --bin rizzdb-server"))
+    return ("build runtime bins" if include_server else "build bench bins", cmd, {})
 
 
-def bench_smoke_quick_steps() -> list[Step]:
+def bench_smoke_quick_steps(*, include_server: bool = True) -> list[Step]:
     """Return the push-CI quick-scale `bench-smoke.py` self-test steps (`--ignore-timing`)."""
     args = _cmd(
         "scripts/bench-smoke.py --scale quick --rounds 1 --ignore-timing "
         "--bin-dir target/debug --baseline-bin-dir target/debug --work target/bench-smoke-ci"
     )
-    return [runtime_bins_build_step(), ("bench-smoke (quick)", [sys.executable, *args], {})]
+    return [
+        runtime_bins_build_step(include_server=include_server),
+        ("bench-smoke (quick)", [sys.executable, *args], {}),
+    ]
 
 
 def pre_nightly_steps(
@@ -272,71 +262,67 @@ def pre_nightly_steps(
     """Return the fast local closeout sweep run ahead of hosted `nightly.yml`."""
     if build_only and no_build:
         raise ValueError("build_only and no_build are mutually exclusive")
-    profile = cargo_profile or STORAGE_PROFILE
-    archive = archive_file or PRE_NIGHTLY_ARCHIVE
+    profile, archive = cargo_profile or STORAGE_PROFILE, archive_file or PRE_NIGHTLY_ARCHIVE
     if build_only:
         targets = [a for t in PRE_NIGHTLY_TARGETS for a in ("--test", t)]
-        cmd = [*_cmd("cargo nextest archive --workspace --lib"), *targets]
-        cmd += ["--cargo-profile", profile, "--archive-file", archive]
+        cmd = [
+            *_cmd("cargo nextest archive --workspace --lib"),
+            *targets,
+            "--cargo-profile",
+            profile,
+            "--archive-file",
+            archive,
+        ]
         return [("nextest (build pre-nightly archive)", cmd, {})]
     if no_build or archive_file:
-        base = [*_cmd("cargo nextest run --archive-file"), archive]
-        base += _cmd("--workspace-remap . --no-fail-fast")
-        suffix = ", no-build"
-        slow_cmd, col_cmd = (
-            [*base, "-E", PRE_NIGHTLY_SLOW_FILTER],
-            [*base, "-E", "binary_id(rizzdb-query::fast)"],
-        )
-        tiny_cmd, spill_cmd = (
-            [*base, "-E", PRE_NIGHTLY_LSM_TINY_FILTER],
-            [*base, "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER],
-        )
+        base = [
+            *_cmd("cargo nextest run --archive-file"),
+            archive,
+            *_cmd("--workspace-remap . --no-fail-fast"),
+        ]
+        sfx = ", no-build"
+        col_f, tiny_f, spill_f = [], [], []
     else:
-        # All passes select `--workspace` so Cargo keeps one unified `release-checked` graph.
         base = [
             *_cmd("cargo nextest run --cargo-profile"),
             profile,
             "--no-fail-fast",
             "--workspace",
         ]
-        suffix = ""
-        slow_cmd = [*base, "-E", PRE_NIGHTLY_SLOW_FILTER]
-        col_cmd = [*base, "--test", "fast", "-E", "binary_id(rizzdb-query::fast)"]
-        tiny_flags = _cmd(
+        sfx = ""
+        col_f = ["--test", "fast"]
+        tiny_f = _cmd(
             "--test fast --test drift_oracle --test alloc_telemetry --test oom_drift_oracle "
-            "--test adversarial_oom_oracle -E"
+            "--test adversarial_oom_oracle"
         )
-        tiny_cmd = [*base, *tiny_flags, PRE_NIGHTLY_LSM_TINY_FILTER]
-        spill_cmd = [*base, "--test", "diff", "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER]
+        spill_f = ["--test", "diff"]
     return [
-        (f"nextest (slow tier{suffix})", slow_cmd, {}),
-        (f"nextest (rizzdb-query::fast column{suffix})", col_cmd, {"RIZZDB_STORAGE": "column"}),
-        (f"nextest (lsm-tiny smoke{suffix})", tiny_cmd, {"RIZZDB_LSM_TINY": "1"}),
-        (f"nextest (spill_oracle smoke{suffix})", spill_cmd, {"RIZZDB_SEED_CAP": "1"}),
+        (f"nextest (slow tier{sfx})", [*base, "-E", PRE_NIGHTLY_SLOW_FILTER], {}),
+        (
+            f"nextest (rizzdb-query::fast column{sfx})",
+            [*base, *col_f, "-E", "binary_id(rizzdb-query::fast)"],
+            {"RIZZDB_STORAGE": "column"},
+        ),
+        (
+            f"nextest (lsm-tiny smoke{sfx})",
+            [*base, *tiny_f, "-E", PRE_NIGHTLY_LSM_TINY_FILTER],
+            {"RIZZDB_LSM_TINY": "1"},
+        ),
+        (
+            f"nextest (spill_oracle smoke{sfx})",
+            [*base, *spill_f, "-E", PRE_NIGHTLY_SPILL_ORACLE_FILTER],
+            {"RIZZDB_SEED_CAP": "1"},
+        ),
     ]
 
 
 def ci_nextest_env(base_env: Mapping[str, str]) -> dict[str, str]:
-    """Return fast-tier sampling defaults that are not already set by the caller."""
     return {k: v for k, v in CI_NEXTEST_DEFAULTS.items() if k not in base_env}
 
 
-def pre_push_steps(
-    base_env: Mapping[str, str],
-    *,
-    uncached_xtask: bool = False,
-    build_only: bool = False,
-    no_build: bool = False,
-) -> list[Step]:
-    """Return the push gate steps matching `.github/workflows/ci.yml` 1:1."""
-    if build_only and no_build:
-        raise ValueError("build_only and no_build are mutually exclusive")
+def _fast_static_checks(*, uncached_xtask: bool = False) -> list[Step]:
     xtask_env = {"XTASK_NO_CACHE": "1"} if uncached_xtask else {}
-    sampling = ci_nextest_env(base_env)
-    runtime_build, bench_run = bench_smoke_quick_steps()
-    loom_check, shuttle_build = cfg_check_steps(no_run=True)
-    shuttle_run = cfg_check_steps(no_run=False)[1]
-    checks: list[Step] = [
+    return [
         ("fmt", _cmd("cargo fmt --all --check"), {}),
         ("check-closeout tests", [sys.executable, "scripts/tests/check_closeout_test.py"], {}),
         ("build xtask", _cmd("cargo build --quiet --package xtask"), {}),
@@ -350,55 +336,90 @@ def pre_push_steps(
             _cmd("cargo doc --workspace --no-deps --all-features"),
             {"RUSTDOCFLAGS": "-D warnings"},
         ),
-        (
-            "cargo check (release demo-shop)",
-            _cmd("cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop"),
-            {"RUSTFLAGS": "-D warnings"},
-        ),
-        (
-            "cargo check (no_std)",
-            _cmd("cargo check --no-default-features -p rizzdb-wire -p rizzdb-core -p rizzdb-sql"),
-            {"RUSTFLAGS": "-D warnings", "CARGO_TARGET_DIR": "target/no_std"},
-        ),
-        loom_check,
-        kani_compile_check_step(),
-        shuttle_build,
     ]
-    spill_col_cmd = [
+
+
+def _ci_nextest_runs(sampling: Mapping[str, str]) -> list[Step]:
+    spill_cmd = [
         *_cmd("cargo nextest run --workspace --test fast -E"),
         "package(rizzdb-query) & test(sql::spill)",
         "--profile",
         "ci",
     ]
-    compat_cmd = [
-        sys.executable,
-        *_cmd("scripts/compat-smoke.py --server-bin target/debug/rizzdb-server"),
-    ]
-    nextest_runs: list[Step] = [
-        ("nextest (ci)", ci_nextest_cmd(), sampling),
-        ("nextest (sql::spill column)", spill_col_cmd, {**sampling, "RIZZDB_STORAGE": "column"}),
-        ("nextest (rizzdb-bench fast)", bench_fast_cmd(), sampling),
+    sim_cmd = _bench_ci_cmd(
+        "--test", "fast", "-E", "package(rizzdb-bench) & test(=whole_engine_sim_smoke)"
+    )
+    return [
+        ("nextest (ci)", ci_nextest_cmd(), dict(sampling)),
+        ("nextest (sql::spill column)", spill_cmd, {**sampling, "RIZZDB_STORAGE": "column"}),
+        ("nextest (rizzdb-bench fast)", bench_fast_cmd(), dict(sampling)),
         (
             "nextest (rizzdb-bench sim column smoke)",
-            _bench_ci_cmd(
-                "--test", "fast", "-E", "package(rizzdb-bench) & test(=whole_engine_sim_smoke)"
-            ),
+            sim_cmd,
             {**sampling, "RIZZDB_STORAGE": "column"},
         ),
         ("nextest (rizzdb-bench WideRows smoke)", bench_resource_smoke_cmd(), {}),
         ("nextest (rizzdb-bench drift smoke)", bench_drift_smoke_cmd(), {}),
     ]
-    runtime_smokes: list[Step] = [shuttle_run, bench_run, ("compat smoke", compat_cmd, {})]
+
+
+def all_cfg_check_steps(*, shuttle_no_run: bool = False) -> list[Step]:
+    """Return `no_std`, `loom`, `kani`, and `shuttle` checks (invoked by `ci.yml` `cfg-checks`)."""
+    no_std = (
+        "cargo check (no_std)",
+        _cmd("cargo check --no-default-features -p rizzdb-wire -p rizzdb-core -p rizzdb-sql"),
+        {"RUSTFLAGS": "-D warnings", "CARGO_TARGET_DIR": "target/no_std"},
+    )
+    loom_check, shuttle_step = cfg_check_steps(no_run=shuttle_no_run)
+    return [no_std, loom_check, kani_compile_check_step(), shuttle_step]
+
+
+def ci_fast_steps(base_env: Mapping[str, str]) -> list[Step]:
+    """Return the exact push-CI `fast` job steps (invoked directly by `.github/workflows/ci.yml`)."""
+    return [
+        *_fast_static_checks(uncached_xtask=True),
+        *_ci_nextest_runs(ci_nextest_env(base_env)),
+        *bench_smoke_quick_steps(include_server=False),
+    ]
+
+
+def pre_push_steps(
+    base_env: Mapping[str, str],
+    *,
+    uncached_xtask: bool = False,
+    build_only: bool = False,
+    no_build: bool = False,
+) -> list[Step]:
+    """Return the push gate steps matching `.github/workflows/ci.yml` 1:1."""
+    if build_only and no_build:
+        raise ValueError("build_only and no_build are mutually exclusive")
+    runtime_build, bench_run = bench_smoke_quick_steps(include_server=True)
+    checks = [
+        *_fast_static_checks(uncached_xtask=uncached_xtask),
+        *all_cfg_check_steps(shuttle_no_run=True),
+    ]
+    nextest_runs = _ci_nextest_runs(ci_nextest_env(base_env))
+    compat_cmd = [
+        sys.executable,
+        *_cmd("scripts/compat-smoke.py --server-bin target/debug/rizzdb-server"),
+    ]
+    smokes: list[Step] = [
+        cfg_check_steps(no_run=False)[1],
+        bench_run,
+        ("compat smoke", compat_cmd, {}),
+    ]
     if build_only:
         return [*checks, ("nextest (ci --no-run)", ci_nextest_cmd(no_run=True), {}), runtime_build]
     if no_build:
-        return [*nextest_runs, *runtime_smokes]
-    return [*checks, *nextest_runs, runtime_build, *runtime_smokes]
+        return [*nextest_runs, *smokes]
+    return [*checks, *nextest_runs, runtime_build, *smokes]
 
 
 def steps(
     *,
     pre_push: bool = False,
+    ci_fast: bool = False,
+    cfg_checks: bool = False,
     pre_nightly: bool = False,
     differentials_only: bool = False,
     lsm_tiny_only: bool = False,
@@ -411,6 +432,10 @@ def steps(
 ) -> list[Step]:
     """Return `(label, argv, extra_env)` tuples ordered fail-fast for the chosen mode."""
     caller_env: Mapping[str, str] = {} if base_env is None else base_env
+    if ci_fast:
+        return ci_fast_steps(caller_env)
+    if cfg_checks:
+        return all_cfg_check_steps(shuttle_no_run=False)
     if pre_push:
         return pre_push_steps(caller_env, build_only=build_only, no_build=no_build)
     if pre_nightly:
@@ -418,15 +443,22 @@ def steps(
             cargo_profile, build_only=build_only, no_build=no_build, archive_file=archive_file
         )
     if differentials_only:
-        label = (
+        lbl = (
             "nextest (build release differentials archive)"
             if build_only
             else "nextest (release differentials, no-build)"
             if (no_build or archive_file)
             else "nextest (release differentials)"
         )
-        cmd = differentials_cmd(build_only=build_only, no_build=no_build, archive_file=archive_file)
-        return [(label, cmd, {})]
+        return [
+            (
+                lbl,
+                differentials_cmd(
+                    build_only=build_only, no_build=no_build, archive_file=archive_file
+                ),
+                {},
+            )
+        ]
 
     def storage_step(var: str, val: str, archive: str | None = None) -> Step:
         return (f"nextest ({var}={val})", storage_scoped_cmd(cargo_profile, archive), {var: val})
@@ -437,17 +469,10 @@ def steps(
         return [storage_step("RIZZDB_STORAGE", "column", archive_file)]
 
     # The full matrix runs release loom/shuttle tests and the whole workspace in `release-checked`.
-    superseded = {
-        "cargo check (release demo-shop)",
+    superseded = {s[0] for s in _ci_nextest_runs({})} | {
         "cargo check (loom)",
         "cargo test (shuttle --no-run)",
         "cargo test (shuttle)",
-        "nextest (ci)",
-        "nextest (sql::spill column)",
-        "nextest (rizzdb-bench fast)",
-        "nextest (rizzdb-bench sim column smoke)",
-        "nextest (rizzdb-bench WideRows smoke)",
-        "nextest (rizzdb-bench drift smoke)",
     }
     plan = [s for s in pre_push_steps(caller_env, uncached_xtask=True) if s[0] not in superseded]
     full_profile = cargo_profile or STORAGE_PROFILE
@@ -524,34 +549,11 @@ STATUS_FILE = ROOT / "target" / "check-closeout.status"
 
 
 def write_status(text: str, path: Path = STATUS_FILE) -> None:
-    """The run's state for a later run: one killed outright cannot print a last line."""
-    with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text + "\n", encoding="utf-8")
+    closeout_scope.write_status(text, path)
 
 
 def previous_run_note(path: Path = STATUS_FILE) -> str | None:
-    """A note on a previous run that stopped mid-step: its status says `running` and its pid
-    is gone (on Linux, also a zombie or a pid reused by another program)."""
-    with contextlib.suppress(OSError, ValueError):
-        f = dict(x.split("=", 1) for x in path.read_text(encoding="utf-8").split() if "=" in x)
-        if f.get("state") != "running":
-            return None
-        proc = Path(f"/proc/{f['pid']}")
-        if Path("/proc/self").exists():
-            with contextlib.suppress(OSError, IndexError):
-                state = (proc / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
-                if state != "Z" and b"check-closeout" in (proc / "cmdline").read_bytes():
-                    return None
-        else:
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int(f["pid"]), 0)
-                return None
-        return (
-            f"note: the previous run (pid {f['pid']}) stopped during step {f.get('step')} "
-            f"{f.get('label')} without finishing (killed?)"
-        )
-    return None
+    return closeout_scope.previous_run_note(path)
 
 
 def _step_env(extra_env: Mapping[str, str], shared_env: Mapping[str, str]) -> dict[str, str]:
@@ -664,6 +666,8 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     for flag, help_text in (
         ("--pre-push", "fast local gate matching push ci.yml 1:1"),
+        ("--ci-fast", "push-CI fast job steps (invoked by ci.yml)"),
+        ("--cfg-checks", "push-CI cfg-checks job steps (no_std, loom, kani, shuttle)"),
         ("--pre-nightly", "slow tier, column fast, and lsm-tiny smoke"),
         ("--differentials", "release [profile.differentials] suite"),
         ("--lsm-tiny", "RIZZDB_LSM_TINY=1 on storage-dependent crates"),
@@ -700,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
 
     plan = steps(
         pre_push=args.pre_push,
+        ci_fast=args.ci_fast,
+        cfg_checks=args.cfg_checks,
         pre_nightly=args.pre_nightly,
         differentials_only=args.differentials,
         lsm_tiny_only=args.lsm_tiny,

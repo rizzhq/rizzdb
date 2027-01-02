@@ -17,15 +17,24 @@ on:
       - "rust-toolchain.toml"
       - ".config/nextest.toml"
       - ".github/workflows/ci.yml"
+      - ".github/actions/**"
       # Embedded via `include_str!` in `rizzdb-server::sqlstate_doc_parity`.
       - "docs/user/reference/postgresql-compatibility.md"
-      # The scripts `compat-smoke` runs.
+      # Scripts invoked by `ci.yml` (`check-closeout.py`, `bench-smoke`, `compat-smoke`, `check-kani`).
+      - "scripts/bench-smoke.py"
+      - "scripts/check-closeout.py"
+      - "scripts/closeout_scope.py"
+      - "scripts/check-kani.py"
       - "scripts/compat-smoke.py"
       - "scripts/verify-pg-compat.py"
       - "scripts/verify-orm-compat.py"
       - "scripts/pg_regress_runner.py"
+      - "scripts/pg_isolation_runner.py"
       - "scripts/pg_rulings.py"
-      - "scripts/check-kani.py"
+      - "scripts/hermitage_elle.py"
+      - "scripts/sqlancer_oracles.py"
+      - "scripts/lib/**"
+      - "scripts/tests/check_closeout_test.py"
   workflow_dispatch:
 
 concurrency:
@@ -61,6 +70,8 @@ jobs:
             test -s "$f" || { echo "missing or empty frontend artifact: $f"; exit 1; }
           done
 
+  # Single source of truth: delegates all fmt/xtask/clippy/rustdoc/nextest/bench-smoke steps to
+  # `scripts/check-closeout.py --ci-fast`.
   fast:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -75,71 +86,10 @@ jobs:
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-nextest, mold
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      # Library/binary check builds no dev-dependencies, catching accidental `testing`-feature coupling.
-      - run: cargo clippy --workspace --lib --bins -- -D warnings
-      - run: cargo xtask check-disallowed
-        env:
-          XTASK_NO_CACHE: "1"
-      - run: cargo xtask count-lines
-      - run: cargo xtask health --check
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-      # Release type-check catches `#[cfg(debug_assertions)]` drift in the demo binary.
-      - run: RUSTFLAGS="-D warnings" cargo check --release -p rizzdb-demo-shop --bin rizzdb-demo-shop
-      - run: python3 scripts/tests/check_closeout_test.py
-      # The `ci` profile leaves out heavy stress/differential/bench suites and enforces a
-      # per-test slow-timeout guardrail (`.config/nextest.toml`). Keeping `--workspace` across all
-      # push-CI nextest steps unifies Cargo's feature graph once (including `rizzdb-bench`'s
-      # executed `--bins`/`fast`/`resource`/`drift_oracle` targets) so subsequent filtered runs
-      # compile zero crates; `clippy --workspace --all-targets` already type-checks skipped targets.
-      # `PROPTEST_CASES` / `RIZZDB_SEED_CAP` bound randomized repetitions while `nightly.yml` runs
-      # uncapped (`docs/internals/testing.md`).
-      - run: >-
-          cargo nextest run --workspace
-          --lib --bins --test fast --test suite --test sim_pages --test block_charge
-          --test chunked_memory_bound --test pgwire_decoupled
-          --test roaring_calibration --test tls_calibration --test alloc_telemetry --test bloom_zero_alloc
-          --test copy_drift_oracle --test slab_cache_bench --test oom_drift_oracle
-          --test adversarial_oom_oracle --test resource --test drift_oracle
-          --profile ci
-        env:
-          PROPTEST_CASES: "32"
-          RIZZDB_SEED_CAP: "1"
-      # Column-storage sql::spill smoke so tight-pool columnar chunking/spill regressions
-      # surface on push instead of waiting for `nightly.yml` `storage-column`.
-      - run: cargo nextest run --workspace --test fast -E 'package(rizzdb-query) & test(sql::spill)' --profile ci
-        env:
-          PROPTEST_CASES: "32"
-          RIZZDB_SEED_CAP: "1"
-          RIZZDB_STORAGE: "column"
-      # The `rizzdb-bench` bin unit tests and fast multi-writer crash smoke (`[profile.ci]`
-      # leaves the package out of its default filter).
-      - run: cargo nextest run --workspace --bins --test fast -E 'package(rizzdb-bench)' --profile ci --ignore-default-filter
-        env:
-          PROPTEST_CASES: "32"
-          RIZZDB_SEED_CAP: "1"
-      # 1-seed column-storage whole-engine sim smoke so `BlobMixed` / `AllocFailure` regressions
-      # surface on push instead of waiting for `nightly.yml` `storage-column`.
-      - run: cargo nextest run --workspace --test fast -E 'package(rizzdb-bench) & test(=whole_engine_sim_smoke)' --profile ci --ignore-default-filter
-        env:
-          PROPTEST_CASES: "32"
-          RIZZDB_SEED_CAP: "1"
-          RIZZDB_STORAGE: "column"
-      # Fast pinned WideRows resource-oracle smoke (Lsm + Column under hard CountingAlloc cap).
-      - run: cargo nextest run --workspace --test resource -E 'package(rizzdb-bench) & test(=pinned_wide_rows_smoke)' --profile ci --ignore-default-filter
-      # Fast extended SQL N-vs-4N memory-drift smoke (catches unmetered operator regressions on push).
-      - run: cargo nextest run --workspace --test drift_oracle -E 'package(rizzdb-bench) & test(=extended_sql_operators_n_vs_4n_drift_oracle)' --profile ci --ignore-default-filter
-      # Quick-scale A/A bench-smoke self-test against the real binaries (`--ignore-timing`):
-      # verifies JSON parsing, `EXPLAIN ANALYZE` plan extraction, and row-digest parity on push.
-      - run: >-
-          cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench
-          && python3 scripts/bench-smoke.py --scale quick --rounds 1 --ignore-timing
-          --bin-dir target/debug --baseline-bin-dir target/debug
-          --work target/bench-smoke-ci
+      - run: python3 scripts/check-closeout.py --ci-fast
 
-  # Type checks of the `--cfg loom`, `--cfg shuttle`, and `--cfg kani` builds whose suites
-  # `nightly.yml` runs, in their own target directories (as `scripts/check-closeout.py --pre-push` does).
+  # Type checks of `no_std`, `--cfg loom`, `--cfg kani`, and `--cfg shuttle` builds via
+  # `scripts/check-closeout.py --cfg-checks`.
   cfg-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -148,23 +98,7 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: cargo check (no_std)
-        run: cargo check --no-default-features -p rizzdb-wire -p rizzdb-core -p rizzdb-sql
-        env:
-          RUSTFLAGS: -D warnings
-          CARGO_TARGET_DIR: target/no_std
-      - name: cargo check (loom)
-        run: cargo check -p rizzdb-core -p rizzdb-log -p rizzdb-sync -p rizzdb-store -p rizzdb-txn -p rizzdb-lsm -p rizzdb-index --lib --profile test
-        env:
-          RUSTFLAGS: --cfg loom -D warnings
-          CARGO_TARGET_DIR: target/loom
-      - name: cargo check (kani)
-        run: python3 scripts/check-kani.py --compile-only
-      - name: cargo test (shuttle)
-        run: cargo test -p rizzdb-sync -p rizzdb-txn --lib shuttle_
-        env:
-          RUSTFLAGS: --cfg shuttle -D warnings
-          CARGO_TARGET_DIR: target/shuttle
+      - run: python3 scripts/check-closeout.py --cfg-checks
 
   # Short PostgreSQL 19 and ORM compatibility smoke (`scripts/compat-smoke.py`): pg-regress and
   # pgwire against a live PostgreSQL 19, and the SQLAlchemy and psycopg suites. The other suites

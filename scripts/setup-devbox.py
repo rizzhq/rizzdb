@@ -3,7 +3,7 @@
 
 Idempotently installs the exact PostgreSQL 19 server/client binaries and Python packages required
 by `scripts/compat-smoke.py`, `scripts/verify-pg-compat.py`, and `scripts/verify-orm-compat.py` so
-`scripts/check-closeout.py --pre-push` runs step 18 (`compat-smoke`) locally with zero skips.
+`scripts/check-closeout.py --pre-push` runs `compat-smoke` locally with zero skips.
 
 Usage:
   scripts/setup-devbox.py                 # install PostgreSQL 19 + psql + Python compat clients

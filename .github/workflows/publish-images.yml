@@ -154,7 +154,7 @@ jobs:
         if: steps.target.outputs.skip != 'true'
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold -D warnings
         run: |
           cargo build --release --locked \
             -p rizzdb-server --bin rizzdb-server \

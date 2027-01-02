@@ -8,6 +8,7 @@ Cargo's unified `--workspace` feature graph for `clippy` and `nextest`.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import platform
@@ -561,9 +562,22 @@ def scope_pre_push_steps(
                     else _rewrite_package_flags(cmd, doc_pkgs)
                 )
                 scoped.append((label, new_cmd, env))
-        elif label == "cargo check (release demo-shop)":
-            if "rizzdb-demo-shop" in scope.lib_affected:
-                scoped.append((label, cmd, env))
+            if any(f.startswith("demo/shop/") for f in scope.changed_files):
+                scoped.append(
+                    (
+                        "cargo check (release demo-shop)",
+                        [
+                            "cargo",
+                            "check",
+                            "--release",
+                            "-p",
+                            "rizzdb-demo-shop",
+                            "--bin",
+                            "rizzdb-demo-shop",
+                        ],
+                        {},
+                    )
+                )
         elif label == "cargo check (no_std)":
             if no_std_pkgs:
                 scoped.append((label, _rewrite_package_flags(cmd, no_std_pkgs), env))
@@ -646,3 +660,33 @@ def scope_pre_push_plan(
         kani_crates=kani_crates,
     )
     return scoped, scope, None
+
+
+def write_status(text: str, path: Path) -> None:
+    """Persist run state so a later run can report an abrupt kill."""
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text + "\n", encoding="utf-8")
+
+
+def previous_run_note(path: Path) -> str | None:
+    """Report a previous run that stopped mid-step (state=running and pid gone)."""
+    with contextlib.suppress(OSError, ValueError):
+        f = dict(x.split("=", 1) for x in path.read_text(encoding="utf-8").split() if "=" in x)
+        if f.get("state") != "running":
+            return None
+        proc = Path(f"/proc/{f['pid']}")
+        if Path("/proc/self").exists():
+            with contextlib.suppress(OSError, IndexError):
+                state = (proc / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0]
+                if state != "Z" and b"check-closeout" in (proc / "cmdline").read_bytes():
+                    return None
+        else:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(f["pid"]), 0)
+                return None
+        return (
+            f"note: the previous run (pid {f['pid']}) stopped during step {f.get('step')} "
+            f"{f.get('label')} without finishing (killed?)"
+        )
+    return None

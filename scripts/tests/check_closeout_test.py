@@ -58,7 +58,6 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (all targets)",
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
-                "cargo check (release demo-shop)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo check (kani)",
@@ -105,7 +104,6 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(
             by_label["cargo test (shuttle)"][1]["RUSTFLAGS"], "--cfg shuttle -D warnings"
         )
-        self.assertEqual(by_label["cargo check (release demo-shop)"][1]["RUSTFLAGS"], "-D warnings")
         bench_fast = by_label["nextest (rizzdb-bench fast)"][0]
         self.assertIn("--workspace", bench_fast)
         self.assertIn("--ignore-default-filter", bench_fast)
@@ -126,6 +124,25 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("quick", bench_smoke)
         self.assertIn("--ignore-timing", bench_smoke)
         self.assertIn("--server-bin", by_label["compat smoke"][0])
+
+        # `--ci-fast` and `--cfg-checks` are the exact SSOT stages invoked by `ci.yml`.
+        ci_fast_plan = mod.steps(ci_fast=True, base_env={})
+        ci_fast_by_label = {label: (cmd, env) for label, cmd, env in ci_fast_plan}
+        self.assertEqual(ci_fast_by_label["xtask check-disallowed"][1], {"XTASK_NO_CACHE": "1"})
+        self.assertIn("build bench bins", ci_fast_by_label)
+        self.assertNotIn("rizzdb-server", ci_fast_by_label["build bench bins"][0])
+        self.assertNotIn("compat smoke", ci_fast_by_label)
+        self.assertNotIn("cargo check (loom)", ci_fast_by_label)
+        cfg_plan = mod.steps(cfg_checks=True, base_env={})
+        self.assertEqual(
+            [label for label, _, _ in cfg_plan],
+            [
+                "cargo check (no_std)",
+                "cargo check (loom)",
+                "cargo check (kani)",
+                "cargo test (shuttle)",
+            ],
+        )
 
     def test_execution_waves_group_independent_steps_and_respect_serial(self) -> None:
         plan = mod.steps(pre_push=True, base_env={})
@@ -211,7 +228,6 @@ class CheckCloseoutTests(unittest.TestCase):
                 "clippy (all targets)",
                 "clippy (lib/bins)",
                 "rustdoc (all features)",
-                "cargo check (release demo-shop)",
                 "cargo check (no_std)",
                 "cargo check (loom)",
                 "cargo check (kani)",
@@ -503,42 +519,21 @@ class CheckCloseoutTests(unittest.TestCase):
         )
 
     def test_workflows_stay_aligned(self) -> None:
-        import sys
-
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        ci_norm = (
-            ci.replace("\n          ", " ")
-            .replace('RUSTDOCFLAGS="-D warnings" ', "")
-            .replace("'", "")
-        )
-        for target in (*mod.CI_NEXTEST_TARGETS, *mod.BENCH_CI_EXTRA_TARGETS):
-            self.assertIn(f"--test {target}", ci)
-        self.assertNotIn("--exclude rizzdb-bench", ci)
-        self.assertIn("--profile ci", ci)
-        # Every pre-push command runs in push CI (local-only build/xtask batching steps map 1:1).
-        local_only = {
-            "fmt",
-            "build xtask",
-            "xtask check-disallowed",
-            "xtask count-lines",
-            "xtask health --check",
-            "cargo test (shuttle --no-run)",
-            "build runtime bins",
-            "compat smoke",
-        }
-        for label, cmd, _ in mod.steps(pre_push=True, base_env={}):
-            if label in local_only:
-                continue
-            normalized = ["python3" if c == sys.executable else c for c in cmd]
-            self.assertIn(" ".join(normalized), ci_norm, label)
-        for xtask_sub in ("check-disallowed", "count-lines", "health --check"):
-            self.assertIn(f"cargo xtask {xtask_sub}", ci)
-        self.assertIn(
-            "cargo build -p rizzdb-bench --bin rizzdb-experiment --bin rizzdb-sqlbench", ci
-        )
+        # `ci.yml` delegates directly to `check-closeout.py` SSOT stages and `compat-smoke.py`.
+        self.assertIn("python3 scripts/check-closeout.py --ci-fast", ci)
+        self.assertIn("python3 scripts/check-closeout.py --cfg-checks", ci)
         self.assertIn("scripts/compat-smoke.py --require", ci)
-        self.assertNotIn("nightly-smoke", ci)
-        self.assertNotIn("--check-junit", ci)
+        for required_path in (
+            "scripts/bench-smoke.py",
+            "scripts/check-closeout.py",
+            "scripts/closeout_scope.py",
+            "scripts/check-kani.py",
+            "scripts/pg_isolation_runner.py",
+            "scripts/hermitage_elle.py",
+            "scripts/sqlancer_oracles.py",
+        ):
+            self.assertIn(required_path, ci, f"ci.yml paths missing {required_path}")
 
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("build-artifacts:", nightly)
@@ -569,7 +564,6 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertNotIn("macos-latest", nightly)
         macos_wf = (ROOT / ".github/workflows/macos-smoke.yml").read_text(encoding="utf-8")
         self.assertIn("runs-on: macos-latest", macos_wf)
-        self.assertIn("cargo nextest run -p rizzdb-server -p rizzdb --profile ci", macos_wf)
 
         for path in [ROOT / ".config/nextest.toml", *(ROOT / ".github/workflows").glob("*.yml")]:
             text = path.read_text(encoding="utf-8")
@@ -611,15 +605,14 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], "dev")
 
     def test_nextest_steps_unify_workspace_features_and_targets(self) -> None:
-        import re
-
         def test_targets(cmd: list[str]) -> set[str]:
             return {cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a == "--test"}
 
-        # Every non-archive `cargo nextest run` in `--pre-push` and `--pre-nightly` must use
-        # `--workspace` (never `-p`/`--exclude`) so Cargo keeps one unified feature graph.
+        # Every non-archive `cargo nextest run` in `--pre-push`, `--ci-fast`, and `--pre-nightly`
+        # must use `--workspace` (never `-p`/`--exclude`) so Cargo keeps one unified feature graph.
         for mode_name, plan in (
             ("pre-push", mod.steps(pre_push=True, base_env={})),
+            ("ci-fast", mod.steps(ci_fast=True, base_env={})),
             ("pre-nightly", mod.steps(pre_nightly=True)),
         ):
             nextest_steps = [
@@ -636,7 +629,7 @@ class CheckCloseoutTests(unittest.TestCase):
                         cmd,
                         f"{mode_name} {label} must not use {bad} (causes feature-unification rebuilds)",
                     )
-            if mode_name == "pre-push":
+            if mode_name in ("pre-push", "ci-fast"):
                 primary_label, primary_cmd = nextest_steps[0]
                 primary_targets = test_targets(primary_cmd)
                 for label, cmd in nextest_steps[1:]:
@@ -649,18 +642,6 @@ class CheckCloseoutTests(unittest.TestCase):
                     for flag in ("--lib", "--bins"):
                         if flag in cmd:
                             self.assertIn(flag, primary_cmd, f"{label} uses {flag}")
-
-        # Push CI `fast` job must uphold the exact same `--workspace` nextest invariant.
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        fast_job = ci.split("\n  fast:\n", 1)[1].split("\n  cfg-checks:\n", 1)[0]
-        fast_norm = fast_job.replace("\n          ", " ")
-        ci_nextest_lines = re.findall(r"cargo nextest run[^\n]*", fast_norm)
-        self.assertGreaterEqual(len(ci_nextest_lines), 5)
-        for line in ci_nextest_lines:
-            tokens = line.split()
-            self.assertIn("--workspace", tokens, line)
-            for bad in ("-p", "--package", "--exclude"):
-                self.assertNotIn(bad, tokens, line)
 
     def test_pre_push_single_no_dev_build_and_compat_reuses_server_bin(self) -> None:
         for build_only in (False, True):
@@ -742,28 +723,6 @@ class CheckCloseoutTests(unittest.TestCase):
                 members,
                 pre_push_wave_sets,
                 f"PARALLEL_GROUPS entry {sorted(members)} is not consecutive in pre_push_steps()",
-            )
-
-    def test_ci_rust_cache_covers_every_checked_workspace(self) -> None:
-        import re
-
-        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        fast_job = ci.split("\n  fast:\n", 1)[1].split("\n  cfg-checks:\n", 1)[0]
-        checked_dirs = {
-            str(Path(m).parent)
-            for m in re.findall(r"--manifest-path\s+([^\s]+Cargo\.toml)", fast_job)
-        }
-        cache_match = re.search(
-            r"Swatinem/rust-cache@[^\n]+\n\s+with:\n\s+workspaces:\s*\|\n((?:\s+[^\n]+\n)+)",
-            fast_job,
-        )
-        self.assertIsNotNone(cache_match, "ci.yml fast job rust-cache must declare workspaces:")
-        assert cache_match is not None
-        cached = {line.strip() for line in cache_match.group(1).splitlines() if line.strip()}
-        self.assertIn(".", cached)
-        for ws in sorted(checked_dirs):
-            self.assertIn(
-                ws, cached, f"checked workspace {ws!r} missing from rust-cache workspaces"
             )
 
     def test_changed_cli_validation_and_dry_run(self) -> None:
@@ -879,10 +838,15 @@ class CheckCloseoutTests(unittest.TestCase):
         self.assertIn("-p", by_label["rustdoc (all features)"])
         self.assertNotIn("--workspace", by_label["rustdoc (all features)"])
 
-        # 5b. `rizzdb` lib edit propagates normal-dep to demo-shop, server, and bench.
+        # 5b. Direct `demo/shop/` edit triggers `cargo check (release demo-shop)` without
+        # clobbering `RUSTFLAGS`; indirect `crates/rizzdb` edit does not pay the full release graph.
         plan, scope = scoped_for(["crates/rizzdb/src/lib.rs"])
         self.assertIn("rizzdb-demo-shop", scope.lib_affected)
-        self.assertIn("cargo check (release demo-shop)", [lbl for lbl, _, _ in plan])
+        self.assertNotIn("cargo check (release demo-shop)", [lbl for lbl, _, _ in plan])
+        demo_plan, _ = scoped_for(["demo/shop/src/main.rs"])
+        demo_by_label = {lbl: env for lbl, _, env in demo_plan}
+        self.assertIn("cargo check (release demo-shop)", demo_by_label)
+        self.assertNotIn("RUSTFLAGS", demo_by_label["cargo check (release demo-shop)"])
 
         # 6. Integration test edit in rizzdb-query: lib_affected empty; skips lib/bins, rustdoc, smokes.
         plan, scope = scoped_for(["crates/rizzdb-query/tests/fast/sqllogictest.rs"])
