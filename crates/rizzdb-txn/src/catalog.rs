@@ -305,6 +305,20 @@ impl Catalog {
             .all(|e| e.value_only)
     }
 
+    /// Returns `true` if sequence `id` received a committed value-only advance (`nextval` /
+    /// `setval`) strictly after catalog version `since`.
+    pub fn sequence_had_value_only_advance_since(
+        &self,
+        id: rizzdb_core::SequenceId,
+        since: CatalogVersion,
+    ) -> bool {
+        self.sequences
+            .iter()
+            .rev()
+            .take_while(|e| e.version > since)
+            .any(|e| e.id == id && e.value_only)
+    }
+
     /// Records a user-defined `ENUM` create or alter step (`docs/internals/sql-and-types.md`).
     pub fn add_enum(&mut self, entry: EnumEntry) {
         self.enums.push(entry);

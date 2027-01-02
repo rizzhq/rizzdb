@@ -525,7 +525,7 @@ fn exec_alter_sequence_in_txn(txn: &mut Txn<'_>, alt: &AlterSequence) -> Result<
         }
         None => {}
     }
-    txn.alter_sequence(next)
+    txn.alter_sequence_with_restart(next, opts.restart.is_some())
 }
 
 fn exec_drop_sequences_in_txn(

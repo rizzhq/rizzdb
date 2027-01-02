@@ -812,7 +812,7 @@ fn txn_core_r4_savepoint_seq_overlay_blob_and_bounds() {
         altered.start_value = 100;
         altered.last_value = 100;
         altered.is_called = false;
-        tx.alter_sequence(altered).unwrap();
+        tx.alter_sequence_with_restart(altered, true).unwrap();
         assert_eq!(
             tx.advance_sequence(&rizzdb_core::ObjectName::in_public("s_alter"))
                 .unwrap(),

@@ -448,22 +448,13 @@ impl<'e> Txn<'e> {
             }
         }
 
-        // Fold uncommitted `nextval`/`setval` advances on staged sequences into `commit_ops`.
+        // Fold uncommitted `nextval`/`setval` advances and rebase non-restarted `AlterSequence`
+        // ops onto any committed value-only sequence advances after `base_version`.
         let mut commit_ops = staged.ops.clone();
-        if let Ok(overrides) = staged.staged_seq_overrides.lock() {
-            for (key, updated_def) in overrides.iter() {
-                for op in commit_ops.iter_mut().rev() {
-                    match op {
-                        CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d)
-                            if d.name == *key =>
-                        {
-                            *d = updated_def.clone();
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        if let Err(e) =
+            super::finalize_staged_sequence_ops(staged, &section.catalog.catalog, &mut commit_ops)
+        {
+            return abort_and_return(section, wal_hold, e);
         }
 
         let cat_ts = section.durable.meta().visible_ts.next();

@@ -97,6 +97,14 @@ pub(crate) struct StagedCatalog {
             std::collections::BTreeMap<rizzdb_core::ObjectName, rizzdb_core::SequenceDef>,
         >,
     >,
+    /// Sequences that explicitly executed `ALTER SEQUENCE ... RESTART` within this transaction
+    /// (their `(last_value, is_called)` is authoritative and must not be rebased onto prior
+    /// committed `nextval`/`setval` advances).
+    pub(crate) staged_seq_restarted: BTreeSet<rizzdb_core::SequenceId>,
+    /// Latest committed `CatalogVersion` observed when seeding a non-restarted `AlterSequence`
+    /// from the live committed catalog; commit-time rebase checks for concurrent `value_only`
+    /// advances strictly after this version.
+    pub(crate) staged_seq_seeded_ver: BTreeMap<rizzdb_core::SequenceId, CatalogVersion>,
     /// External FK parent tables resolved at the exact step each `VALIDATE CONSTRAINT` op ran
     /// (immune to subsequent `RENAME CONSTRAINT` / `RENAME TABLE` / `RENAME COLUMN` in the same
     /// transaction).
@@ -152,6 +160,10 @@ pub(crate) struct DdlUndoMark {
     attached_ephemeral_index: Option<(TableId, IndexId)>,
     /// Transaction-local staged sequence overrides specifically removed by this DDL op (restored on undo).
     removed_seq_overrides: Vec<(rizzdb_core::ObjectName, rizzdb_core::SequenceDef)>,
+    /// Sequence newly added to `staged_seq_restarted` by this DDL op (removed on undo).
+    added_restarted_seq: Option<rizzdb_core::SequenceId>,
+    /// Previous `staged_seq_seeded_ver` entry overwritten by this DDL op (restored on undo).
+    prev_seq_seeded_ver: Option<(rizzdb_core::SequenceId, Option<CatalogVersion>)>,
 }
 
 impl<'e> Txn<'e> {
@@ -304,6 +316,16 @@ impl<'e> Txn<'e> {
                     def.remap_staged_ids(base_t, base_s).ok_or_else(overflow)?;
                 }
             }
+            let mut new_restarted = BTreeSet::new();
+            for sid in std::mem::take(&mut staged.staged_seq_restarted) {
+                new_restarted.insert(sid.remap_staged(base_s).ok_or_else(overflow)?);
+            }
+            staged.staged_seq_restarted = new_restarted;
+            let mut new_seeded = BTreeMap::new();
+            for (sid, ver) in std::mem::take(&mut staged.staged_seq_seeded_ver) {
+                new_seeded.insert(sid.remap_staged(base_s).ok_or_else(overflow)?, ver);
+            }
+            staged.staged_seq_seeded_ver = new_seeded;
             for t in &mut staged.validated_fk_parents {
                 *t = t.remap_staged(base_t).ok_or_else(overflow)?;
             }
@@ -531,6 +553,8 @@ impl<'e> Txn<'e> {
                 staged_seq_overrides: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::BTreeMap::new(),
                 )),
+                staged_seq_restarted: BTreeSet::new(),
+                staged_seq_seeded_ver: BTreeMap::new(),
                 validated_fk_parents: Vec::new(),
             }));
         }
@@ -576,6 +600,8 @@ impl<'e> Txn<'e> {
             added_unique_index: None,
             attached_ephemeral_index: None,
             removed_seq_overrides: Vec::new(),
+            added_restarted_seq: None,
+            prev_seq_seeded_ver: None,
         }
     }
 
@@ -645,6 +671,19 @@ impl<'e> Txn<'e> {
                 guard.insert(k, v);
             }
         }
+        if let Some(sid) = mark.added_restarted_seq {
+            s.staged_seq_restarted.remove(&sid);
+        }
+        if let Some((sid, prev_ver)) = mark.prev_seq_seeded_ver {
+            match prev_ver {
+                Some(v) => {
+                    s.staged_seq_seeded_ver.insert(sid, v);
+                }
+                None => {
+                    s.staged_seq_seeded_ver.remove(&sid);
+                }
+            }
+        }
         if s.ops.is_empty() {
             self.state.staged_ddl = None;
         }
@@ -654,4 +693,71 @@ impl<'e> Txn<'e> {
                 && (!idx.is_staged() || idx.get() < prev_next_index)
         });
     }
+}
+
+/// Folds transaction-local `staged_seq_overrides` into `commit_ops` and rebases non-restarted
+/// `AlterSequence` ops onto any committed non-transactional `nextval`/`setval` advances that
+/// landed after the sequence was staged (`commit.rs` and `commit_chunked.rs` single authority).
+pub(super) fn finalize_staged_sequence_ops(
+    staged: &StagedCatalog,
+    catalog: &crate::catalog::Catalog,
+    commit_ops: &mut [CatalogChange],
+) -> Result<()> {
+    let mut local_override_ids: BTreeSet<rizzdb_core::SequenceId> = BTreeSet::new();
+    if let Ok(overrides) = staged.staged_seq_overrides.lock() {
+        for (key, updated_def) in overrides.iter() {
+            local_override_ids.insert(updated_def.id);
+            for op in commit_ops.iter_mut().rev() {
+                match op {
+                    CatalogChange::CreateSequence(d) | CatalogChange::AlterSequence(d)
+                        if d.name == *key =>
+                    {
+                        *d = updated_def.clone();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let latest_ver = catalog.latest_catalog_version();
+    if latest_ver == staged.base_version {
+        return Ok(());
+    }
+    for op in commit_ops.iter_mut() {
+        let CatalogChange::AlterSequence(def) = op else {
+            continue;
+        };
+        if staged.staged_seq_restarted.contains(&def.id) {
+            continue;
+        }
+        let since = staged
+            .staged_seq_seeded_ver
+            .get(&def.id)
+            .copied()
+            .unwrap_or(staged.base_version);
+        if !catalog.sequence_had_value_only_advance_since(def.id, since) {
+            continue;
+        }
+        if local_override_ids.contains(&def.id) {
+            // Both this transaction (post-ALTER) and a concurrent session advanced the same
+            // sequence; abort with SQLSTATE 40001 rather than silently dropping either advance.
+            return Err(Error::WriteConflict {
+                table: TableId::new(0),
+                target: rizzdb_core::ConflictTarget::Row(RowId::new(0)),
+            });
+        }
+        if let Some(live) = catalog.sequence_by_id(latest_ver, def.id) {
+            def.last_value = live.last_value;
+            def.is_called = live.is_called;
+            if def.validate().is_err() {
+                return Err(Error::WriteConflict {
+                    table: TableId::new(0),
+                    target: rizzdb_core::ConflictTarget::Row(RowId::new(0)),
+                });
+            }
+        }
+    }
+    Ok(())
 }

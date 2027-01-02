@@ -738,7 +738,7 @@ fn savepoint_rollback_restores_staged_sequence_overrides_without_clobbering_othe
     let mut restarted = seq;
     restarted.last_value = 100;
     restarted.is_called = false;
-    tx.alter_sequence(restarted).unwrap();
+    tx.alter_sequence_with_restart(restarted, true).unwrap();
     assert_eq!(
         tx.sequence_accessor()
             .advance(&rizzdb_core::ObjectName::in_public("other_seq"))
@@ -881,5 +881,111 @@ fn four_mode_row_lock_matrix_escalation_and_skip_locked_upgrade_rollback() {
             "SKIP LOCKED upgrade rollback must preserve TX1's pre-existing KeyShare lock"
         );
         drop((tx3, tx1));
+    }
+}
+
+#[test]
+fn staged_alter_sequence_preserves_non_transactional_advances() {
+    let e = Engine::create(Arc::new(SimVfs::new(42)), EngineConfig::default()).unwrap();
+    let seq_name = rizzdb_core::ObjectName::in_public("s_mono");
+    {
+        let mut tx = e.begin();
+        let def =
+            rizzdb_core::SequenceDef::new_default(seq_name.clone(), DataType::Int64, None, None)
+                .unwrap();
+        tx.create_sequence(def, false).unwrap();
+        tx.commit().unwrap();
+    }
+
+    // 1. 1-session: `BEGIN; nextval(s); ALTER SEQUENCE s INCREMENT BY 2; nextval(s); COMMIT;`
+    {
+        let mut tx = e.begin();
+        assert_eq!(tx.advance_sequence(&seq_name).unwrap(), 1);
+        let mut alt = (*tx.sequence_def(&seq_name).unwrap()).clone();
+        alt.increment = 2;
+        tx.alter_sequence(alt).unwrap();
+        // Post-ALTER advance inside the same transaction must continue from 1 -> 3, not 1.
+        assert_eq!(tx.advance_sequence(&seq_name).unwrap(), 3);
+        tx.commit().unwrap();
+    }
+    {
+        let tx = e.begin();
+        assert_eq!(
+            tx.advance_sequence(&seq_name).unwrap(),
+            5,
+            "committed AlterSequence must preserve pre-ALTER and post-ALTER advances"
+        );
+    }
+
+    // 2. 2-session rebase: Session A stages metadata-only AlterSequence (e.g. RENAME/INCREMENT)
+    // while Session B advances the sequence non-transactionally before Session A commits.
+    {
+        let mut tx_a = e.begin();
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.increment = 1;
+        tx_a.alter_sequence(alt).unwrap();
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 7);
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 9);
+        tx_b.commit().unwrap();
+
+        tx_a.commit().unwrap();
+    }
+    {
+        let tx = e.begin();
+        assert_eq!(
+            tx.advance_sequence(&seq_name).unwrap(),
+            10,
+            "2-session metadata AlterSequence must rebase onto concurrent nextval advances"
+        );
+    }
+
+    // 3. 2-session concurrent advance conflict: Session A advances post-ALTER locally AND
+    // Session B advances concurrently -> commit must fail with WriteConflict (40001).
+    {
+        let mut tx_a = e.begin();
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.cache = 4;
+        tx_a.alter_sequence(alt).unwrap();
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 11);
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 11);
+        tx_b.commit().unwrap();
+
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "conflicting post-ALTER local advance + concurrent advance must return WriteConflict"
+        );
+    }
+
+    // 4. Savepoint rollback of explicit RESTART restores non-restarted rebase semantics.
+    {
+        let mut tx_a = e.begin();
+        let sp = tx_a.savepoint();
+        let mut restarted = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        restarted.last_value = 1;
+        restarted.is_called = false;
+        tx_a.alter_sequence_with_restart(restarted, true).unwrap();
+        tx_a.rollback_to(sp);
+
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.cache = 2;
+        tx_a.alter_sequence(alt).unwrap();
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 12);
+        tx_b.commit().unwrap();
+
+        tx_a.commit().unwrap();
+    }
+    {
+        let tx = e.begin();
+        assert_eq!(
+            tx.advance_sequence(&seq_name).unwrap(),
+            13,
+            "rolling back RESTART savepoint must re-enable commit-time rebase"
+        );
     }
 }

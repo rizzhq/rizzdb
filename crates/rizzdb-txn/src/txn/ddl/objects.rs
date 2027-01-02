@@ -374,17 +374,66 @@ impl<'e> Txn<'e> {
         Ok(Some(seq_id))
     }
 
+    /// Stages a metadata-only `ALTER SEQUENCE` inside this transaction, preserving any committed
+    /// non-transactional `nextval`/`setval` advances.
+    pub fn alter_sequence(&mut self, def: rizzdb_core::SequenceDef) -> Result<()> {
+        self.alter_sequence_with_restart(def, false)
+    }
+
     /// Stages `ALTER SEQUENCE` inside this transaction.
-    pub fn alter_sequence(&mut self, mut def: rizzdb_core::SequenceDef) -> Result<()> {
+    ///
+    /// When `restarted` is `false`, `(last_value, is_called)` is seeded from any prior
+    /// transaction-local override or the latest committed catalog value so prior non-transactional
+    /// `nextval`/`setval` advances are never rewound, and commit-time rebase preserves any further
+    /// concurrent advances. When `restarted` is `true` (`ALTER SEQUENCE ... RESTART`), `def`'s
+    /// `(last_value, is_called)` is authoritative.
+    pub fn alter_sequence_with_restart(
+        &mut self,
+        mut def: rizzdb_core::SequenceDef,
+        restarted: bool,
+    ) -> Result<()> {
         self.writable()?;
         self.enter()?;
-        def.validate()?;
         let Some(existing) = self.sequence_def(&def.name) else {
             return Err(Error::UnknownTableName {
                 name: def.name.display_sql(),
             });
         };
         def.id = existing.id;
+
+        // If this ALTER does not explicitly RESTART an existing committed sequence (and the
+        // sequence was not already explicitly restarted earlier in this transaction), seed
+        // `(last_value, is_called)` from the newest committed state unless a local override is
+        // already active so neither intra-transaction nor pre-ALTER `nextval`/`setval` advances
+        // are ever rewound.
+        let already_restarted = self
+            .state
+            .staged_ddl
+            .as_deref()
+            .is_some_and(|s| s.staged_seq_restarted.contains(&def.id));
+        let mut live_seeded_ver: Option<rizzdb_core::CatalogVersion> = None;
+        if !restarted && !def.id.is_staged() && !already_restarted {
+            let local_override = self.state.staged_ddl.as_deref().and_then(|s| {
+                s.staged_seq_overrides
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&def.name).cloned())
+            });
+            if let Some(ov) = local_override {
+                def.last_value = ov.last_value;
+                def.is_called = ov.is_called;
+            } else {
+                let live_snap = self.engine.catalog.load(&self.engine.locks);
+                let live_ver = live_snap.catalog.latest_catalog_version();
+                if let Some(live) = live_snap.catalog.sequence_by_id(live_ver, def.id) {
+                    def.last_value = live.last_value;
+                    def.is_called = live.is_called;
+                    live_seeded_ver = Some(live_ver);
+                }
+            }
+        }
+        def.validate()?;
+
         let record_undo = !self.state.savepoints.is_empty();
         let read_ts = self.snapshot.read_ts;
         self.check_staged_ddl_op_limit()?;
@@ -402,6 +451,16 @@ impl<'e> Txn<'e> {
             && let Some(m) = mark.as_mut()
         {
             m.removed_seq_overrides.push((def.name.clone(), prev));
+        }
+        if restarted && s.staged_seq_restarted.insert(def.id) {
+            if let Some(m) = mark.as_mut() {
+                m.added_restarted_seq = Some(def.id);
+            }
+        } else if let Some(ver) = live_seeded_ver {
+            let prev = s.staged_seq_seeded_ver.insert(def.id, ver);
+            if let Some(m) = mark.as_mut() {
+                m.prev_seq_seeded_ver = Some((def.id, prev));
+            }
         }
         s.overlay
             .catalog
