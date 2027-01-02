@@ -99,6 +99,22 @@ impl Drop for CacheShedGuard<'_> {
     }
 }
 
+/// Constructs a `std::sync::Mutex` and eagerly initializes its OS primitive.
+///
+/// On platforms where `std::sync::Mutex` lazily boxes its underlying `pthread_mutex_t` on the
+/// first `.lock()` via `OnceBox` (such as macOS), locking for the first time inside a fallible
+/// OOM or reclaim path would allocate on the global heap and abort via `handle_alloc_error`.
+/// Touching `.lock()` once during construction guarantees every subsequent lock/unlock on OOM
+/// and reclaim paths is allocation-free.
+#[cfg(all(feature = "std", not(loom)))]
+#[inline]
+pub(super) fn eager_mutex<T>(value: T) -> std::sync::Mutex<T> {
+    // lock: leaf helper wrapping std::sync::Mutex for eager OnceBox initialization on macOS/BSD
+    let mutex = std::sync::Mutex::new(value);
+    drop(mutex.lock());
+    mutex
+}
+
 #[inline]
 pub(super) fn clamp_non_neg(v: i64) -> u64 {
     if v <= 0 { 0 } else { v as u64 }
@@ -146,11 +162,15 @@ impl SharedMemoryLedger {
     pub(super) fn new(total_budget: u64, cache_ceiling: u64) -> Self {
         #[cfg(all(feature = "std", not(loom)))]
         // lock: leaf mutex (tracks active reclaimer ThreadId; released before calling reclaim_hook)
-        let reclaim_owner = std::sync::Mutex::new(None);
+        let reclaim_owner = eager_mutex(None);
         #[cfg(all(feature = "std", loom))]
         let reclaim_owner = loom::sync::Mutex::new(None);
         #[cfg(all(feature = "std", not(loom)))]
-        let reclaim_cv = std::sync::Condvar::new();
+        let reclaim_cv = {
+            let cv = std::sync::Condvar::new();
+            cv.notify_all();
+            cv
+        };
         #[cfg(all(feature = "std", loom))]
         let reclaim_cv = loom::sync::Condvar::new();
         Self {

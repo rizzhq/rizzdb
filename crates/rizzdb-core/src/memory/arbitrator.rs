@@ -59,7 +59,7 @@ impl FreeSlabPool {
         {
             Self {
                 // lock: leaf mutex (O(1) stack push/pop; slabs are always dropped outside this lock)
-                stack: std::sync::Mutex::new(Vec::new()),
+                stack: super::ledger::eager_mutex(Vec::new()),
             }
         }
         #[cfg(loom)]
@@ -280,7 +280,7 @@ impl MemoryArbitrator {
         );
         #[cfg(not(loom))]
         // lock: leaf mutex (O(1) integer transitions on ArbitratorAccounting; never allocates or calls out)
-        let state = std::sync::Mutex::new(acct);
+        let state = super::ledger::eager_mutex(acct);
         #[cfg(loom)]
         let state = loom::sync::Mutex::new(acct);
         Arc::new(Self {
