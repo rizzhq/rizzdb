@@ -662,7 +662,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         for seq in owned {
-            self.alter_sequence(seq)?;
+            self.alter_sequence_with_restart(seq, true)?;
         }
         Ok(())
     }
@@ -683,7 +683,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
         for seq in owned {
-            self.alter_sequence(seq)?;
+            self.alter_sequence_with_restart(seq, true)?;
         }
         Ok(())
     }
