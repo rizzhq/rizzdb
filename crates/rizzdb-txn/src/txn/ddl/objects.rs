@@ -417,7 +417,6 @@ impl<'e> Txn<'e> {
                 )
             });
         let mut live_seeded_ver: Option<rizzdb_core::CatalogVersion> = None;
-        let mut absorbed_local_override = false;
         if !restarted && !def.id.is_staged() && !already_restarted {
             let local_override = self.state.staged_ddl.as_deref().and_then(|s| {
                 s.staged_seq_overrides
@@ -428,7 +427,6 @@ impl<'e> Txn<'e> {
             if let Some(ov) = local_override {
                 def.last_value = ov.last_value;
                 def.is_called = ov.is_called;
-                absorbed_local_override = true;
             } else if !already_locally_advanced {
                 let live_snap = self.engine.catalog.load(&self.engine.locks);
                 let live_ver = live_snap.catalog.latest_catalog_version();
@@ -453,36 +451,15 @@ impl<'e> Txn<'e> {
             .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
-        let removed_override = s
-            .staged_seq_overrides
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(&def.name));
-        let had_override = removed_override.is_some();
-        if let Some(prev) = removed_override
-            && let Some(m) = mark.as_mut()
-        {
-            m.removed_seq_overrides.push((def.name.clone(), prev));
-        }
+        let _ = s.remove_seq_override(&def.name, mark.as_mut());
         if restarted && s.staged_seq_restarted.insert(def.id) {
             if let Some(m) = mark.as_mut() {
                 m.added_restarted_seq = Some(def.id);
             }
-        } else {
-            if !restarted
-                && !def.id.is_staged()
-                && !already_restarted
-                && (absorbed_local_override || had_override)
-                && s.staged_seq_locally_advanced.insert(def.id)
-                && let Some(m) = mark.as_mut()
-            {
-                m.added_locally_advanced_seq = Some(def.id);
-            }
-            if let Some(ver) = live_seeded_ver {
-                let prev = s.staged_seq_seeded_ver.insert(def.id, ver);
-                if let Some(m) = mark.as_mut() {
-                    m.prev_seq_seeded_ver = Some((def.id, prev));
-                }
+        } else if let Some(ver) = live_seeded_ver {
+            let prev = s.staged_seq_seeded_ver.insert(def.id, ver);
+            if let Some(m) = mark.as_mut() {
+                m.prev_seq_seeded_ver = Some((def.id, prev));
             }
         }
         s.overlay
@@ -637,12 +614,7 @@ impl<'e> Txn<'e> {
             .expect("staged initialized");
         let next_ver = s.version.next();
         s.version = next_ver;
-        if let Ok(mut guard) = s.staged_seq_overrides.lock()
-            && let Some(prev) = guard.remove(name)
-            && let Some(m) = mark.as_mut()
-        {
-            m.removed_seq_overrides.push((name.clone(), prev));
-        }
+        let _ = s.remove_seq_override(name, mark.as_mut());
         s.overlay
             .catalog
             .add_sequence(crate::catalog::SequenceEntry {

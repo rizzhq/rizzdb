@@ -137,6 +137,32 @@ impl StagedCatalog {
         }
         Ok(())
     }
+
+    /// Single-authority removal of a transaction-local `staged_seq_overrides` entry (on
+    /// subsequent `ALTER SEQUENCE`, `ALTER SEQUENCE ... RESTART`, `DROP SEQUENCE`, or `DROP
+    /// TABLE`). Preserves savepoint undo and records the sequence ID in
+    /// `staged_seq_locally_advanced` whenever an existing committed sequence was locally
+    /// advanced so commit-time conflict validation never loses track of duplicate `nextval`s.
+    pub(super) fn remove_seq_override(
+        &mut self,
+        name: &rizzdb_core::ObjectName,
+        mark: Option<&mut DdlUndoMark>,
+    ) -> Option<rizzdb_core::SequenceDef> {
+        let prev = self
+            .staged_seq_overrides
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(name))?;
+        let newly_advanced =
+            !prev.id.is_staged() && self.staged_seq_locally_advanced.insert(prev.id);
+        if let Some(m) = mark {
+            if newly_advanced {
+                m.added_locally_advanced_seq.push(prev.id);
+            }
+            m.removed_seq_overrides.push((name.clone(), prev.clone()));
+        }
+        Some(prev)
+    }
 }
 
 /// Reversible truncation mark for one staged DDL mutation in `Txn::undo`.
@@ -169,8 +195,8 @@ pub(crate) struct DdlUndoMark {
     added_restarted_seq: Option<rizzdb_core::SequenceId>,
     /// Previous `staged_seq_seeded_ver` entry overwritten by this DDL op (restored on undo).
     prev_seq_seeded_ver: Option<(rizzdb_core::SequenceId, Option<CatalogVersion>)>,
-    /// Sequence newly added to `staged_seq_locally_advanced` by this DDL op (removed on undo).
-    added_locally_advanced_seq: Option<rizzdb_core::SequenceId>,
+    /// Sequences newly added to `staged_seq_locally_advanced` by this DDL op (removed on undo).
+    added_locally_advanced_seq: Vec<rizzdb_core::SequenceId>,
 }
 
 impl<'e> Txn<'e> {
@@ -615,7 +641,7 @@ impl<'e> Txn<'e> {
             removed_seq_overrides: Vec::new(),
             added_restarted_seq: None,
             prev_seq_seeded_ver: None,
-            added_locally_advanced_seq: None,
+            added_locally_advanced_seq: Vec::new(),
         }
     }
 
@@ -688,7 +714,7 @@ impl<'e> Txn<'e> {
         if let Some(sid) = mark.added_restarted_seq {
             s.staged_seq_restarted.remove(&sid);
         }
-        if let Some(sid) = mark.added_locally_advanced_seq {
+        for sid in mark.added_locally_advanced_seq {
             s.staged_seq_locally_advanced.remove(&sid);
         }
         if let Some((sid, prev_ver)) = mark.prev_seq_seeded_ver {
@@ -742,6 +768,27 @@ pub(super) fn finalize_staged_sequence_ops(
     if latest_ver == staged.base_version {
         return Ok(());
     }
+    // Unconditional conflict check: if this transaction locally advanced an existing committed
+    // sequence (via `staged_seq_overrides`, even if later absorbed by `ALTER`, `RESTART`,
+    // `TRUNCATE RESTART IDENTITY`, `DROP SEQUENCE`, or `DROP TABLE`) AND a concurrent session
+    // also committed a `value_only` advance since this sequence was staged, abort with 40001 so
+    // both transactions never commit having observed duplicate `nextval` outputs.
+    for sid in local_override_ids
+        .iter()
+        .chain(staged.staged_seq_locally_advanced.iter())
+    {
+        let since = staged
+            .staged_seq_seeded_ver
+            .get(sid)
+            .copied()
+            .unwrap_or(staged.base_version);
+        if catalog.sequence_had_value_only_advance_since(*sid, since) {
+            return Err(Error::WriteConflict {
+                table: TableId::new(0),
+                target: rizzdb_core::ConflictTarget::Row(RowId::new(0)),
+            });
+        }
+    }
     for op in commit_ops.iter_mut() {
         let CatalogChange::AlterSequence(def) = op else {
             continue;
@@ -756,16 +803,6 @@ pub(super) fn finalize_staged_sequence_ops(
             .unwrap_or(staged.base_version);
         if !catalog.sequence_had_value_only_advance_since(def.id, since) {
             continue;
-        }
-        if local_override_ids.contains(&def.id)
-            || staged.staged_seq_locally_advanced.contains(&def.id)
-        {
-            // Both this transaction (post-ALTER) and a concurrent session advanced the same
-            // sequence; abort with SQLSTATE 40001 rather than silently dropping either advance.
-            return Err(Error::WriteConflict {
-                table: TableId::new(0),
-                target: rizzdb_core::ConflictTarget::Row(RowId::new(0)),
-            });
         }
         if let Some(live) = catalog.sequence_by_id(latest_ver, def.id) {
             def.last_value = live.last_value;

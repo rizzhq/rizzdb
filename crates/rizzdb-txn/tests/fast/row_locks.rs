@@ -1047,4 +1047,79 @@ fn staged_alter_sequence_preserves_non_transactional_advances() {
             "absorbed local advance must survive subsequent metadata-only ALTERs"
         );
     }
+
+    // 7. Local nextval after ALTER followed by explicit RESTART must STILL conflict with a
+    // concurrent nextval so both transactions never commit having observed duplicate outputs.
+    {
+        let mut tx_a = e.begin();
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.cache = 2;
+        tx_a.alter_sequence(alt).unwrap();
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 30);
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 30);
+        tx_b.commit().unwrap();
+
+        let mut restarted = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        restarted.last_value = 100;
+        restarted.is_called = false;
+        tx_a.alter_sequence_with_restart(restarted, true).unwrap();
+
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "local nextval followed by RESTART must conflict with concurrent nextval"
+        );
+    }
+
+    // 8. Local nextval after ALTER followed by DROP SEQUENCE must STILL conflict with a
+    // concurrent nextval.
+    {
+        let mut tx_a = e.begin();
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.cache = 3;
+        tx_a.alter_sequence(alt).unwrap();
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 35);
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 35);
+        tx_b.commit().unwrap();
+
+        tx_a.drop_sequence(&seq_name, false).unwrap();
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "local nextval followed by DROP SEQUENCE must conflict with concurrent nextval"
+        );
+    }
+
+    // 9. Commit-time rebase onto concurrent setval outside the altered MAXVALUE must fail
+    // validation and abort with WriteConflict instead of committing an invalid SequenceDef.
+    {
+        let mut tx_a = e.begin();
+        let mut alt = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt.max_value = 40;
+        tx_a.alter_sequence(alt).unwrap();
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.set_sequence_value(&seq_name, 50, false).unwrap(), 50);
+        tx_b.commit().unwrap();
+
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "rebasing onto out-of-bounds concurrent setval must abort with WriteConflict"
+        );
+    }
+
+    // 10. Direct SequenceDef::validate rejects out-of-bounds last_value (RESTART > MAXVALUE).
+    {
+        let mut tx = e.begin();
+        let mut bad = (*tx.sequence_def(&seq_name).unwrap()).clone();
+        bad.max_value = 100;
+        bad.last_value = 500;
+        bad.is_called = false;
+        assert!(
+            tx.alter_sequence_with_restart(bad, true).is_err(),
+            "SequenceDef::validate must reject last_value > max_value"
+        );
+    }
 }

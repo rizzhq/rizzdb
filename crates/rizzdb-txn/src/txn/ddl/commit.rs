@@ -373,7 +373,7 @@ impl<'e> Txn<'e> {
                     }
                     for idx_def in indexes {
                         if table.sink.index_added(idx_def, def, cat_ts).is_err() {
-                            engine.close.poison();
+                            engine.poison();
                             return (Err(Error::CommitOutcomeUnknown), Some(trace));
                         }
                         table.sink.index_backfilled(idx_def.id);
@@ -415,7 +415,7 @@ impl<'e> Txn<'e> {
                                 .index_added(idx_def, &table_def, cat_ts)
                                 .is_err()
                             {
-                                engine.close.poison();
+                                engine.poison();
                                 return (Err(Error::CommitOutcomeUnknown), Some(trace));
                             }
                             if is_created {

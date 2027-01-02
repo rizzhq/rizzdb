@@ -1156,12 +1156,7 @@ impl<'e> Txn<'e> {
                     def: None,
                     value_only: false,
                 });
-            if let Ok(mut guard) = s.staged_seq_overrides.lock()
-                && let Some(prev) = guard.remove(&seq_name)
-                && let Some(m) = mark.as_mut()
-            {
-                m.removed_seq_overrides.push((seq_name.clone(), prev));
-            }
+            let _ = s.remove_seq_override(&seq_name, mark.as_mut());
             s.ops.push(CatalogChange::DropSequence {
                 id: seq_id,
                 name: seq_name,
