@@ -39,12 +39,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
+          tools: mold
       - name: Resolve first seed
         env:
           INPUT_FIRST_SEED: ${{ inputs.first_seed }}
@@ -83,12 +80,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
+          tools: mold
       - name: Resolve first seed
         env:
           INPUT_FIRST_SEED: ${{ inputs.first_seed }}

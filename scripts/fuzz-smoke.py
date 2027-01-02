@@ -54,6 +54,7 @@ TARGET_SUITES: tuple[tuple[str, str, str], ...] = (
 # penetrate past magic/header/CRC validation into real payload decoding.
 COVERAGE_GATES: tuple[tuple[str, tuple[str, ...], int], ...] = (
     ("sql_frontend", ("crates/rizzdb-sql/src/",), 2000),
+    ("sql_structured", ("crates/rizzdb-query/src/", "crates/rizzdb-exec/src/"), 1500),
     ("pgwire_protocol", ("crates/rizzdb-server/src/wire/", "crates/rizzdb-wire/src/"), 300),
     ("http_request", ("demo/shop/src/",), 100),
     ("lsm_run", ("crates/rizzdb-lsm/src/run",), 400),

@@ -30,12 +30,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: cargo-nextest, mold
+          tools: cargo-nextest, mold
       - name: Build release-checked workspace nextest archive
         run: >-
           cargo nextest archive --workspace --cargo-profile release-checked
@@ -69,12 +66,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: cargo-nextest, mold
+          tools: cargo-nextest, mold
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: release-checked-tests
@@ -151,12 +145,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: cargo-nextest, mold
+          tools: cargo-nextest, mold
       - run: scripts/check-closeout.py --differentials
 
   # Column-primary default storage (`RIZZDB_STORAGE=column`, read by `testing`-feature builds),
@@ -183,14 +174,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain and llvm-tools-preview from rust-toolchain.toml
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
+          components: llvm-tools-preview
+          tools: mold
       - name: Run time-bounded decoder and wire-protocol fuzz smoke + llvm-cov coverage gate
         run: python3 scripts/fuzz-smoke.py --seconds-per-target 5 --check-coverage
 
@@ -202,12 +189,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
+          tools: mold
       - name: Build rizzdb-memory (release)
         run: cargo build --release -p rizzdb-bench --bin rizzdb-memory
       - name: Run larger-than-memory oracle (64 MiB budget / 2,048 MiB data)
@@ -227,12 +211,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
+          tools: mold
       - name: Build rizzdb-experiment (release-checked, verify)
         run: cargo build --profile release-checked --features verify -p rizzdb-bench --bin rizzdb-experiment
       - name: Run >= 1M-op whole-engine deterministic simulation sweep
@@ -291,17 +272,9 @@ jobs:
           name: rizzdb-server-type-oracle-bin
           path: target/release-checked
       - run: chmod +x target/release-checked/rizzdb-server-type-oracle
-      - name: Ensure PostgreSQL 19 server binaries and psycopg v3 are installed
-        run: |
-          if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
-            # The runner image's Microsoft source is not needed and has failed `apt-get update`.
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql-common ca-certificates
-            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y -qq postgresql-19
-          fi
-          python3 -m pip install --quiet "psycopg[binary]>=3.2"
+      - uses: ./.github/actions/setup-pg19
+        with:
+          pip-packages: '"psycopg[binary]>=3.2"'
       - name: Run live PostgreSQL 19 differential, TLP/4-way, negative-diff, isolation, and pgwire suite (fixed + rotating seeds)
         run: |
           python3 scripts/verify-pg-compat.py \
@@ -338,17 +311,12 @@ jobs:
           key: ${{ runner.os }}-go-pgx-${{ hashFiles('tests/held_out/pgx/go.sum') }}
           restore-keys: |
             ${{ runner.os }}-go-pgx-
-      - name: Install ORM test dependencies (psql 19, SQLAlchemy, Alembic, pytest, psycopg)
-        run: |
-          if [ ! -x /usr/lib/postgresql/19/bin/psql ]; then
-            # The runner image's Microsoft source is not needed and has failed `apt-get update`.
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql-common ca-certificates
-            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y -qq postgresql-client-19
-          fi
-          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
+      - uses: ./.github/actions/setup-pg19
+        with:
+          packages: postgresql-client-19
+          check-bin: psql
+          pip-packages: >-
+            "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
       - name: Run ORM compatibility verification suite
         run: python3 scripts/verify-orm-compat.py --server-bin target/release-checked/rizzdb-server --require-all
 
@@ -403,7 +371,7 @@ jobs:
           fi
 
   # AddressSanitizer + LeakSanitizer over the fast-tier engine/server crates (`release-checked`,
-  # `[profile.sanitizer]`).
+  # `[profile.sanitizer]`), including `rizzdb-core` and `rizzdb-log` (the two `unsafe` crates).
   sanitizers-asan:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -413,25 +381,22 @@ jobs:
       ASAN_OPTIONS: detect_leaks=1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: asan
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest
-      - name: Run ASan/LSan across fast-tier engine and server crates
+          toolchain: nightly
+          cache-key: asan
+          tools: cargo-nextest
+      - name: Run ASan/LSan across core, WAL/VFS, engine, and server crates
         run: >-
           cargo +nightly nextest run
           --profile sanitizer
           --cargo-profile release-checked
           --target x86_64-unknown-linux-gnu
-          -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
+          -p rizzdb-core -p rizzdb-log -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
           --test fast --test suite --lib
 
-  # ThreadSanitizer (`-Zbuild-std`) over the fast-tier engine/server crates to catch data races
-  # across multi-threaded server and transaction paths.
+  # ThreadSanitizer (`-Zbuild-std`) over the fast-tier engine/server crates, including `rizzdb-core`
+  # and `rizzdb-log`, to catch data races across multi-threaded allocator, VFS, server, and txn paths.
   sanitizers-tsan:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -441,25 +406,24 @@ jobs:
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install nightly toolchain with rust-src
-        run: rustup toolchain install nightly --profile minimal --component rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: tsan
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest
-      - name: Run TSan across fast-tier engine and server crates
+          toolchain: nightly
+          components: rust-src
+          cache-key: tsan
+          tools: cargo-nextest
+      - name: Run TSan across core, WAL/VFS, engine, and server crates
         run: >-
           cargo +nightly nextest run
           --profile sanitizer
           --cargo-profile release-checked
           -Zbuild-std
           --target x86_64-unknown-linux-gnu
-          -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
+          -p rizzdb-core -p rizzdb-log -p rizzdb-store -p rizzdb-lsm -p rizzdb-exec -p rizzdb-txn -p rizzdb-server
           --test fast --test suite --lib
 
-  # Focused Miri check on `CountingAlloc` — the repository's sole `unsafe` impl (`ADR-0028`).
+  # Focused Miri check over the audited `unsafe` allocator implementations in `rizzdb-core`
+  # (`CountingAlloc`, `AccountingAlloc`, `BoundedAlloc`, `TrackedBuf`, `TrackedVec`) and `rizzdb-bench`.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -467,13 +431,15 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install nightly toolchain with miri and rust-src
-        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: miri
-      - name: Run Miri on CountingAlloc
-        run: "cargo +nightly miri test -p rizzdb-bench --lib peak::"
+          toolchain: nightly
+          components: miri,rust-src
+          cache-key: miri
+      - name: Run Miri on unsafe allocator implementations
+        run: |
+          cargo +nightly miri test -p rizzdb-core --lib memory::alloc::tests::
+          cargo +nightly miri test -p rizzdb-bench --lib peak::
 
   # Offline bit-precise CBMC formal verification across all 5 proof families (`ADR-0118`).
   kani:
@@ -481,30 +447,8 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
-      KANI_VERSION: "0.69.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: kani-${{ env.KANI_VERSION }}
-      - name: Cache kani-verifier toolchain and binaries
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.rustup/toolchains/beta-*
-          key: kani-verifier-${{ runner.os }}-${{ env.KANI_VERSION }}
-      - name: Install and set up kani-verifier
-        run: |
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier --version "${KANI_VERSION}"
-          fi
-          if [ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]; then
-            cargo kani setup
-          fi
+      - uses: ./.github/actions/setup-kani
       - name: Run Kani proofs (scripts/check-kani.py)
         run: python3 scripts/check-kani.py --timeout 300

@@ -1,0 +1,74 @@
+name: Setup Rust toolchain, cache, and tools
+description: Install pinned or nightly Rust toolchain, restore rust-cache, and install requested cargo tools.
+
+inputs:
+  toolchain:
+    description: "Optional explicit toolchain (e.g. nightly); blank uses rust-toolchain.toml"
+    required: false
+    default: ""
+  components:
+    description: "Optional comma-separated rustup components (e.g. llvm-tools-preview, rust-src, miri,rust-src)"
+    required: false
+    default: ""
+  tools:
+    description: "Optional comma-separated taiki-e/install-action tools (e.g. cargo-nextest, mold)"
+    required: false
+    default: ""
+  cache-key:
+    description: "Optional Swatinem/rust-cache key"
+    required: false
+    default: ""
+  shared-key:
+    description: "Optional Swatinem/rust-cache shared-key"
+    required: false
+    default: ""
+  workspaces:
+    description: "Optional Swatinem/rust-cache workspaces"
+    required: false
+    default: "."
+  cache-workspace-crates:
+    description: "Whether to cache workspace crates in Swatinem/rust-cache"
+    required: false
+    default: "false"
+  cache-directories:
+    description: "Optional extra cache-directories for Swatinem/rust-cache"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        INPUT_TOOLCHAIN: ${{ inputs.toolchain }}
+        INPUT_COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_TOOLCHAIN" ]; then
+          if [ -n "$INPUT_COMPONENTS" ]; then
+            rustup toolchain install "$INPUT_TOOLCHAIN" --profile minimal --component "$INPUT_COMPONENTS"
+          else
+            rustup toolchain install "$INPUT_TOOLCHAIN" --profile minimal
+          fi
+        else
+          rustup show active-toolchain || rustup toolchain install
+          if [ -n "$INPUT_COMPONENTS" ]; then
+            IFS=',' read -ra comps <<< "$INPUT_COMPONENTS"
+            rustup component add "${comps[@]}"
+          fi
+        fi
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        key: ${{ inputs.cache-key }}
+        shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
+        cache-workspace-crates: ${{ inputs.cache-workspace-crates }}
+        cache-directories: ${{ inputs.cache-directories }}
+
+    - name: Install prebuilt cargo tools
+      if: inputs.tools != ''
+      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      with:
+        tool: ${{ inputs.tools }}

@@ -23,6 +23,8 @@ class FuzzSmokeTest(unittest.TestCase):
     def test_repo_fuzz_layout_is_valid(self) -> None:
         mod = load_fuzz_smoke()
         mod.validate_layout(REPO_ROOT)
+        gated = {name for name, _, _ in mod.COVERAGE_GATES}
+        self.assertEqual(gated, set(mod.EXPECTED_TARGETS))
 
     def test_validate_layout_rejects_empty_corpus(self) -> None:
         mod = load_fuzz_smoke()

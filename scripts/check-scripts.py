@@ -103,7 +103,7 @@ def check_workflow_python(workflows_dir: Path, cache_dir: str) -> tuple[int, boo
 
 
 def check_workflow_yaml(workflows_dir: Path) -> tuple[int, bool]:
-    """Validate YAML syntax for every `.yml`/`.yaml` file under `workflows_dir`.
+    """Validate YAML syntax for every `.yml`/`.yaml` file under `workflows_dir` (recursive).
 
     Uses `PyYAML` when available, otherwise falls back to `ruby -ryaml`. A missing parser is an
     error so broken workflow YAML never slips past silently. Returns `(file_count, ok)`.
@@ -111,7 +111,7 @@ def check_workflow_yaml(workflows_dir: Path) -> tuple[int, bool]:
     if not workflows_dir.is_dir():
         return 0, True
     files = sorted(
-        p for p in workflows_dir.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+        p for p in workflows_dir.rglob("*") if p.is_file() and p.suffix in {".yml", ".yaml"}
     )
     if not files:
         return 0, True
@@ -246,10 +246,13 @@ def main() -> int:
         print(
             f"check-scripts: ruff check, ruff format --check, and py_compile on {len(python_files)} Python files"
         )
-        yaml_count, yaml_ok = check_workflow_yaml(ROOT / ".github" / "workflows")
-        if not yaml_ok:
+        wf_yaml_count, wf_yaml_ok = check_workflow_yaml(ROOT / ".github" / "workflows")
+        act_yaml_count, act_yaml_ok = check_workflow_yaml(ROOT / ".github" / "actions")
+        if not (wf_yaml_ok and act_yaml_ok):
             failed = True
-        print(f"check-scripts: YAML syntax ok on {yaml_count} workflow file(s)")
+        print(
+            f"check-scripts: YAML syntax ok on {wf_yaml_count} workflow and {act_yaml_count} action file(s)"
+        )
         wf_count, wf_ok = check_workflow_python(ROOT / ".github" / "workflows", cache)
         if not wf_ok:
             failed = True

@@ -48,65 +48,24 @@ jobs:
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          CI_RUN_NUMBER: ${{ github.event.workflow_run.run_number || 0 }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || '' }}
-        run: |
-          sha=$(git rev-parse HEAD)
-          {
-            echo "sha=$sha"
-            echo "release_tag=$RELEASE_TAG"
-          } >>"$GITHUB_OUTPUT"
-          if [[ "$EVENT_NAME" != "workflow_run" ]]; then
-            exit 0
-          fi
-          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=20" > ci_runs.json
-          python3 - "$CI_RUN_NUMBER" "$sha" <<'PY'
-          import json
-          import os
-          import sys
+        run: >-
+          python3 scripts/ci-check-superseded.py
+          --event-name "${{ github.event_name }}"
+          --ci-run-number "${{ github.event.workflow_run.run_number || 0 }}"
+          --release-tag "${{ github.event.release.tag_name || '' }}"
+          --label "image publish"
 
-          cur_num = int(sys.argv[1])
-          cur_sha = sys.argv[2]
-          with open("ci_runs.json", encoding="utf-8") as f:
-              runs = json.load(f).get("workflow_runs", [])
-          newer = [
-              r
-              for r in runs
-              if r.get("run_number", 0) > cur_num
-              and (r.get("status") != "completed" or r.get("conclusion") == "success")
-          ]
-          if newer:
-              top = max(newer, key=lambda r: r["run_number"])
-              print(
-                  f"::notice::CI run #{cur_num} ({cur_sha[:7]}) is superseded by "
-                  f"CI run #{top['run_number']} ({top['head_sha'][:7]}, "
-                  f"status={top['status']}, conclusion={top.get('conclusion')}); skipping image publish"
-              )
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-                  out.write("skip=true\n")
-          PY
-          rm -f ci_runs.json
-
-      - name: Install toolchain from rust-toolchain.toml
-        if: steps.target.outputs.skip != 'true'
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         if: steps.target.outputs.skip != 'true'
         with:
-          cache-workspace-crates: true
+          cache-workspace-crates: "true"
           cache-directories: ~/.rizzdb-images
+          tools: mold
 
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: steps.target.outputs.skip != 'true'
         with:
-          tool: mold
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: steps.target.outputs.skip != 'true'
-        with:
-          node-version: "22"
+          node-version-file: demo/web/.nvmrc
           cache: npm
           cache-dependency-path: demo/web/package-lock.json
 

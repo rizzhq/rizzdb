@@ -2,7 +2,7 @@ name: Kani
 
 # On-demand CBMC formal verification workflow (`gh workflow run kani.yml` or
 # `gh workflow run kani.yml -f crates=rizzdb-core`) so proof edits can be verified in ~1–5 min
-# without waiting for the full 17-job `nightly.yml` matrix.
+# without waiting for the full `nightly.yml` matrix.
 on:
   workflow_dispatch:
     inputs:
@@ -24,31 +24,9 @@ jobs:
     timeout-minutes: 30
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
-      KANI_VERSION: "0.69.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: kani-${{ env.KANI_VERSION }}
-      - name: Cache kani-verifier toolchain and binaries
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.kani
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.rustup/toolchains/beta-*
-          key: kani-verifier-${{ runner.os }}-${{ env.KANI_VERSION }}
-      - name: Install and set up kani-verifier
-        run: |
-          if ! command -v cargo-kani >/dev/null 2>&1; then
-            cargo install --locked kani-verifier --version "${KANI_VERSION}"
-          fi
-          if [ ! -x "${HOME}/.kani/kani-${KANI_VERSION}/toolchain/bin/rustc" ]; then
-            cargo kani setup
-          fi
+      - uses: ./.github/actions/setup-kani
       - name: Run Kani proofs (scripts/check-kani.py)
         env:
           KANI_CRATES: ${{ inputs.crates }}

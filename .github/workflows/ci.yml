@@ -77,15 +77,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          workspaces: |
-            .
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest, mold
+          tools: cargo-nextest, mold
       - run: python3 scripts/check-closeout.py --ci-fast
 
   # Type checks of `no_std`, `--cfg loom`, `--cfg kani`, and `--cfg shuttle` builds via
@@ -95,9 +89,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
       - run: python3 scripts/check-closeout.py --cfg-checks
 
   # Short PostgreSQL 19 and ORM compatibility smoke (`scripts/compat-smoke.py`): pg-regress and
@@ -108,21 +100,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          tool: mold
-      - name: Ensure PostgreSQL 19 and the Python clients are installed
-        run: |
-          if [ ! -x /usr/lib/postgresql/19/bin/postgres ]; then
-            # The runner image's Microsoft source is not needed and has failed `apt-get update`.
-            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq postgresql-common ca-certificates
-            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-            sudo apt-get install -y -qq postgresql-19
-          fi
-          python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
+          tools: mold
+      - uses: ./.github/actions/setup-pg19
+        with:
+          pip-packages: >-
+            "psycopg[binary]>=3.2" "psycopg_pool>=3.2" "sqlalchemy>=2.0" "alembic>=1.14" "pytest>=8.0"
       - run: scripts/compat-smoke.py --require

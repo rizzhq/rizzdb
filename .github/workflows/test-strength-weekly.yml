@@ -22,14 +22,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install nightly toolchain with llvm-tools
-        run: rustup toolchain install nightly --profile minimal --component llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: llvm-cov
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest,cargo-llvm-cov
+          toolchain: nightly
+          components: llvm-tools-preview
+          cache-key: llvm-cov
+          tools: cargo-nextest,cargo-llvm-cov
       - name: Measure branch coverage across core recovery and spill crates
         env:
           PROPTEST_CASES: "32"
@@ -86,14 +84,10 @@ jobs:
             filter: test(/spill|chunk/)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: ./.github/actions/setup-rust
         with:
-          key: mutants-${{ matrix.label }}
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
-        with:
-          tool: cargo-nextest,cargo-mutants,mold
+          cache-key: mutants-${{ matrix.label }}
+          tools: cargo-nextest,cargo-mutants,mold
       - name: Run targeted cargo-mutants campaign
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold

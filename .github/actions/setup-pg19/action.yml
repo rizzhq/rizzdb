@@ -1,0 +1,41 @@
+name: Setup PostgreSQL 19 and Python compat clients
+description: Install PostgreSQL 19 server or client packages from PGDG and optional Python test dependencies.
+
+inputs:
+  packages:
+    description: "Debian PGDG package(s) to install (e.g. postgresql-19 or postgresql-client-19)"
+    required: false
+    default: "postgresql-19"
+  check-bin:
+    description: "Binary under /usr/lib/postgresql/19/bin whose presence skips apt install"
+    required: false
+    default: "postgres"
+  pip-packages:
+    description: "Optional space-separated pip specifiers to install"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure PostgreSQL 19 and Python clients are installed
+      shell: bash
+      env:
+        PG_PACKAGES: ${{ inputs.packages }}
+        PG_CHECK_BIN: ${{ inputs.check-bin }}
+        PIP_PACKAGES: ${{ inputs.pip-packages }}
+      run: |
+        set -euo pipefail
+        if [ ! -x "/usr/lib/postgresql/19/bin/${PG_CHECK_BIN}" ]; then
+          # The runner image's Microsoft source is not needed and has failed `apt-get update`.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -qq ${PG_PACKAGES}
+        fi
+        if [ -n "${PIP_PACKAGES}" ]; then
+          # shellcheck disable=SC2086
+          python3 -m pip install --quiet ${PIP_PACKAGES}
+        fi
