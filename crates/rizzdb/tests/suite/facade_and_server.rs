@@ -1537,8 +1537,8 @@ fn an_index_built_over_rows_of_two_shapes_holds_the_added_columns_default() {
 #[test]
 #[allow(clippy::disallowed_methods)] // verifies per-OS-thread isolation of thread-local counter
 fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
 
     let db = Arc::new(Database::in_memory().unwrap());
     db.execute("CREATE TABLE items (id BIGINT PRIMARY KEY, score BIGINT NOT NULL)")
@@ -1566,21 +1566,34 @@ fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
 
     // Run continuous ordered-index scans on a background thread while this thread runs plain
     // PK/full-scan queries; this thread must never observe cross-thread ordered_entries_asked.
+    // Synchronize startup with a barrier and require at least 3 completed background scans so
+    // fast column COUNT(*) loops cannot set `stop` before the worker thread is scheduled.
     let stop = Arc::new(AtomicBool::new(false));
+    let bg_iters = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(2));
     let db_bg = Arc::clone(&db);
     let stop_bg = Arc::clone(&stop);
+    let bg_iters_bg = Arc::clone(&bg_iters);
+    let start_bg = Arc::clone(&start);
     let handle = std::thread::spawn(move || {
         let mut total_asked = 0usize;
-        while !stop_bg.load(Ordering::Relaxed) {
+        start_bg.wait();
+        loop {
             let (_, st) = db_bg
                 .query_with_stats("SELECT id, score FROM items ORDER BY score ASC, id ASC LIMIT 50")
                 .unwrap();
             total_asked += st.ordered_entries_asked;
+            bg_iters_bg.fetch_add(1, Ordering::Release);
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
         }
         total_asked
     });
 
-    for _ in 0..30 {
+    start.wait();
+    let mut fg_iters = 0usize;
+    while fg_iters < 30 || bg_iters.load(Ordering::Acquire) < 3 {
         let (_, plain_stats) = db
             .query_with_stats("SELECT COUNT(*) AS c FROM items")
             .unwrap();
@@ -1588,8 +1601,12 @@ fn query_with_stats_ordered_entries_asked_is_isolated_per_thread() {
             plain_stats.ordered_entries_asked, 0,
             "plain COUNT(*) must not inherit concurrent thread's ordered_entries_asked"
         );
+        fg_iters += 1;
+        if fg_iters >= 30 {
+            std::thread::yield_now();
+        }
     }
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     let bg_asked = handle.join().unwrap();
     assert!(bg_asked > 0);
 }
