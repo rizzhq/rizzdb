@@ -199,12 +199,14 @@ fn bounded_alloc_query_backing_is_lock_free_and_reclaims_outside_allocator() {
     let reclaimed = Arc::new(AtomicUsize::new(0));
     let cache = Arc::new(mgr.slot(MemoryClass::Cache));
     cache.set(16 * 1024);
-    let cache_for_hook = Arc::clone(&cache);
+    let cache_for_hook = Arc::downgrade(&cache);
     let reclaimed_for_hook = Arc::clone(&reclaimed);
     let proc_for_reclaim = Arc::clone(&proc_alloc);
     mgr.set_reclaim_hook(Arc::new(move || {
         reclaimed_for_hook.fetch_add(1, Ordering::Relaxed);
-        cache_for_hook.set(0);
+        if let Some(cache) = cache_for_hook.upgrade() {
+            cache.set(0);
+        }
         proc_for_reclaim.store(16 * 1024, Ordering::Relaxed);
     }));
     mgr.set_soft_process_limit(24 * 1024);

@@ -2301,10 +2301,13 @@ mod tests {
         let observed_pressure = Arc::new(AtomicU64::new(0));
         let cache_steal_succeeded = Arc::new(core::sync::atomic::AtomicBool::new(false));
         {
-            let m = Arc::clone(&mgr);
+            let m = Arc::downgrade(&mgr);
             let obs = Arc::clone(&observed_pressure);
             let steal = Arc::clone(&cache_steal_succeeded);
             mgr.set_reclaim_hook(Arc::new(move || {
+                let Some(m) = m.upgrade() else {
+                    return;
+                };
                 obs.store(m.arbitrator().pending_pressure_bytes(), Ordering::Release);
                 let target = m.cache_target(48 * 1024, 0);
                 let cur = m.used(MemoryClass::Cache);

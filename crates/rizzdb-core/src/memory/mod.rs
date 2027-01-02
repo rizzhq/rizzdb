@@ -2011,10 +2011,13 @@ mod tests {
         cache.set(idle_cap);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&calls);
-        let mgr_hook = Arc::clone(&mgr);
+        let mgr_hook = Arc::downgrade(&mgr);
         let cache_evicted = Arc::new(AtomicU64::new(0));
         let evicted_hook = Arc::clone(&cache_evicted);
         mgr.set_reclaim_hook(Arc::new(move || {
+            let Some(mgr_hook) = mgr_hook.upgrade() else {
+                return;
+            };
             calls_hook.fetch_add(1, Ordering::Relaxed);
             let target = mgr_hook.cache_target(idle_cap, 192);
             let cur = mgr_hook.used(MemoryClass::Cache);
@@ -2087,10 +2090,12 @@ mod tests {
         let mgr = MemoryManager::new(1024);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls2 = Arc::clone(&calls);
-        let mgr2 = Arc::clone(&mgr);
+        let mgr2 = Arc::downgrade(&mgr);
         mgr.set_reclaim_hook(Arc::new(move || {
             calls2.fetch_add(1, Ordering::Relaxed);
-            mgr2.reclaim();
+            if let Some(mgr2) = mgr2.upgrade() {
+                mgr2.reclaim();
+            }
         }));
         mgr.reclaim();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -2191,11 +2196,14 @@ mod tests {
         assert_eq!(cache_target_before, 1024);
         let seen_shrunk_target = Arc::new(AtomicU64::new(u64::MAX));
         let seen_shrunk_hook = Arc::clone(&seen_shrunk_target);
-        let mgr_hook = Arc::clone(&mgr);
+        let mgr_hook = Arc::downgrade(&mgr);
         let reclaim_calls = Arc::new(AtomicUsize::new(0));
         let reclaim_calls_hook = Arc::clone(&reclaim_calls);
         let reclaim_live = Arc::clone(&simulated_live);
         mgr.set_reclaim_hook(Arc::new(move || {
+            let Some(mgr_hook) = mgr_hook.upgrade() else {
+                return;
+            };
             reclaim_calls_hook.fetch_add(1, Ordering::Relaxed);
             seen_shrunk_hook.store(mgr_hook.cache_target(1024, 0), Ordering::Release);
             // Evict 250 B on first reclaim pass.
@@ -2241,8 +2249,11 @@ mod tests {
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_hook = Arc::clone(&calls);
-        let mgr_hook = Arc::clone(&mgr);
+        let mgr_hook = Arc::downgrade(&mgr);
         mgr.set_reclaim_hook(Arc::new(move || {
+            let Some(mgr_hook) = mgr_hook.upgrade() else {
+                return;
+            };
             calls_hook.fetch_add(1, Ordering::Relaxed);
             let target = mgr_hook.cache_target(idle_cap, 0);
             let cur = mgr_hook.used(MemoryClass::Cache);
@@ -2279,9 +2290,12 @@ mod tests {
 
         let in_hook = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(std::sync::Barrier::new(2));
-        let mgr_hook = Arc::clone(&mgr);
+        let mgr_hook = Arc::downgrade(&mgr);
         let in_hook_c = Arc::clone(&in_hook);
         mgr.set_reclaim_hook(Arc::new(move || {
+            let Some(mgr_hook) = mgr_hook.upgrade() else {
+                return;
+            };
             assert!(
                 !in_hook_c.swap(true, Ordering::AcqRel),
                 "reclaim hook executed concurrently"
@@ -2330,9 +2344,12 @@ mod tests {
         let mgr = MemoryManager::with_shares(1024, shares);
         let reclaims = Arc::new(AtomicUsize::new(0));
         {
-            let m = Arc::clone(&mgr);
+            let m = Arc::downgrade(&mgr);
             let r = Arc::clone(&reclaims);
             mgr.set_reclaim_hook(Arc::new(move || {
+                let Some(m) = m.upgrade() else {
+                    return;
+                };
                 r.fetch_add(1, Ordering::Relaxed);
                 let cur = m.used(MemoryClass::Cache);
                 if cur > 0 {
@@ -2390,8 +2407,11 @@ mod tests {
 
         mgr.add_bytes(MemoryClass::Cache, ceiling);
         {
-            let m = Arc::clone(&mgr);
+            let m = Arc::downgrade(&mgr);
             mgr.set_reclaim_hook(Arc::new(move || {
+                let Some(m) = m.upgrade() else {
+                    return;
+                };
                 let target = m.cache_target(ceiling, 0);
                 let cur = m.used(MemoryClass::Cache);
                 if cur > target {
@@ -2503,8 +2523,11 @@ mod tests {
         //    into idle 90% headroom, without consuming `MemoryShares::query`.
         let held_cache = Arc::new(std::sync::Mutex::new(vec![cs1, cs2, cs3]));
         let held_hook = Arc::clone(&held_cache);
-        let arb_hook = Arc::clone(&arb);
+        let arb_hook = Arc::downgrade(&arb);
         mgr.set_reclaim_hook(Arc::new(move || {
+            let Some(arb_hook) = arb_hook.upgrade() else {
+                return;
+            };
             let tgt = arb_hook.available_cache_target_bytes();
             let mut slabs = held_hook.lock().unwrap();
             while (slabs.len() as u64) * slab > tgt {
@@ -2585,18 +2608,23 @@ mod tests {
 
         {
             let count = Arc::clone(&held_count);
-            let arb_hook = Arc::clone(arb);
+            let arb_hook = Arc::downgrade(arb);
             mgr.set_process_allocated_hook(Arc::new(move || {
                 let cache_n = count.load(Ordering::Acquire);
-                let free_n = arb_hook.free_list_slabs_atomic() as u64;
+                let free_n = arb_hook
+                    .upgrade()
+                    .map_or(0, |a| a.free_list_slabs_atomic() as u64);
                 (cache_n + free_n) * slab
             }));
         }
         {
             let held = Arc::clone(&held_slabs);
             let count = Arc::clone(&held_count);
-            let arb_hook = Arc::clone(arb);
+            let arb_hook = Arc::downgrade(arb);
             mgr.set_reclaim_hook(Arc::new(move || {
+                let Some(arb_hook) = arb_hook.upgrade() else {
+                    return;
+                };
                 let evicted: Vec<Slab> = held.lock().unwrap().drain(..).collect();
                 count.store(0, Ordering::Release);
                 for s in evicted {
@@ -2651,8 +2679,11 @@ mod tests {
         ));
         {
             let held = Arc::clone(&held_slabs);
-            let arb_hook = Arc::clone(arb);
+            let arb_hook = Arc::downgrade(arb);
             mgr.set_reclaim_hook(Arc::new(move || {
+                let Some(arb_hook) = arb_hook.upgrade() else {
+                    return;
+                };
                 let evicted: Vec<Slab> = held.lock().unwrap().drain(..).collect();
                 for s in evicted {
                     arb_hook.return_cache_slab(s);

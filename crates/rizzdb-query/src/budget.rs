@@ -1464,9 +1464,11 @@ mod tests {
         let mgr = MemoryManager::with_shares(40_000, shares);
         let cache = Arc::new(mgr.slot(MemoryClass::Cache));
         cache.set(18_000);
-        let cache_for_hook = Arc::clone(&cache);
+        let cache_for_hook = Arc::downgrade(&cache);
         mgr.set_reclaim_hook(Arc::new(move || {
-            cache_for_hook.set(0);
+            if let Some(cache) = cache_for_hook.upgrade() {
+                cache.set(0);
+            }
         }));
 
         // Even with a larger local pool limit (8_000), the manager's fixed Query share (6_000)
