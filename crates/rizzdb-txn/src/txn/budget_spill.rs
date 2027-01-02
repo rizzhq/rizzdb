@@ -327,7 +327,7 @@ impl<'e> Txn<'e> {
         // bucket overhead, and auxiliary transaction state (`delete_preimages_bytes`, `key_refs_bytes`,
         // `TxnIndexes`, `undo_bytes`) alongside encoded payload bytes so the spill trigger and
         // `MemoryManager` reservation reflect actual RAM without over-splitting into tiny runs.
-        const WRITE_ENTRY_OVERHEAD: usize = 96;
+        const WRITE_ENTRY_OVERHEAD: usize = 128;
         const OWN_KEY_ENTRY_OVERHEAD: usize = 32;
         const CHARGE_QUANTUM: usize = 16 * 1024;
 
