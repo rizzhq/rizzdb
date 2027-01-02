@@ -1,5 +1,7 @@
 //! PostgreSQL `to_char` (temporal & interval), `to_date`, and `to_timestamp` built-ins.
 
+#![deny(clippy::indexing_slicing)]
+
 use std::fmt::Write as _;
 
 use rizzdb_core::ctx::{Reservation, Resources};
@@ -8,6 +10,18 @@ use rizzdb_core::{Error, Result, Value};
 
 use super::num_fmt::eval_to_char_number;
 use super::{MAX_SCALAR_STRING_BYTES, invalid, reserve_scalar_bytes, value_data_type};
+
+#[inline]
+fn matches_ascii_ci(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+    bytes
+        .get(i..i.saturating_add(pat.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(pat))
+}
+
+#[inline]
+fn matches_ascii_exact(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+    bytes.get(i..i.saturating_add(pat.len())) == Some(pat)
+}
 
 const MONTHS_FULL: [&str; 12] = [
     "January",
@@ -56,24 +70,24 @@ pub(super) fn try_eval(name: &str, args: &[Value], rc: &dyn Resources) -> Option
 }
 
 fn eval_to_char(args: &[Value], rc: &dyn Resources) -> Result<Value> {
-    if args.len() != 2 {
+    let [arg0, arg1] = args else {
         return Err(invalid("TO_CHAR requires exactly 2 arguments"));
-    }
-    if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+    };
+    if matches!(arg0, Value::Null) || matches!(arg1, Value::Null) {
         return Ok(Value::Null);
     }
-    let Value::Text(fmt) = &args[1] else {
+    let Value::Text(fmt) = arg1 else {
         return Err(invalid(format!(
             "TO_CHAR format must be text, found {:?}",
-            value_data_type(&args[1])
+            value_data_type(arg1)
         )));
     };
-    if let Some(d) = args[0].as_date() {
+    if let Some(d) = arg0.as_date() {
         let fields = TemporalParts::from_date(d);
         let out = format_dch(&fields, fmt, rc)?;
         return Ok(Value::text(&out));
     }
-    if let Some((ts, with_tz)) = args[0].as_timestamp_micros() {
+    if let Some((ts, with_tz)) = arg0.as_timestamp_micros() {
         let fields = if with_tz {
             TemporalParts::from_timestamptz(ts, rc.time_zone())?
         } else {
@@ -82,17 +96,17 @@ fn eval_to_char(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         let out = format_dch(&fields, fmt, rc)?;
         return Ok(Value::text(&out));
     }
-    if let Some(iv) = args[0].as_interval() {
+    if let Some(iv) = arg0.as_interval() {
         let out = format_interval_dch(iv, fmt, rc)?;
         return Ok(Value::text(&out));
     }
-    if args[0].numeric_to_f64().is_some() {
-        let out = eval_to_char_number(&args[0], fmt, rc)?;
+    if arg0.numeric_to_f64().is_some() {
+        let out = eval_to_char_number(arg0, fmt, rc)?;
         return Ok(Value::text(&out));
     }
     Err(invalid(format!(
         "TO_CHAR does not support argument type {:?}",
-        value_data_type(&args[0])
+        value_data_type(arg0)
     )))
 }
 
@@ -421,29 +435,33 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
     let bytes = fmt.as_bytes();
     let mut i = 0usize;
     let mut steps = 0u64;
-    while i < bytes.len() {
+    while let Some(&b) = bytes.get(i) {
         if (steps & 0xff) == 0 {
             rc.check_cancel()?;
         }
         steps = steps.wrapping_add(1);
-        if bytes[i] == b'"' {
+        if b == b'"' {
             i += 1;
-            while i < bytes.len() {
+            while let Some(&qb) = bytes.get(i) {
                 if (steps & 0xff) == 0 {
                     rc.check_cancel()?;
                 }
                 steps = steps.wrapping_add(1);
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if qb == b'\\' && i + 1 < bytes.len() {
                     i += 1;
-                    let ch = fmt[i..].chars().next().expect("valid utf8");
+                    let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                        break;
+                    };
                     ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
                     out.push(ch);
                     i += ch.len_utf8();
-                } else if bytes[i] == b'"' {
+                } else if qb == b'"' {
                     i += 1;
                     break;
                 } else {
-                    let ch = fmt[i..].chars().next().expect("valid utf8");
+                    let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                        break;
+                    };
                     ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
                     out.push(ch);
                     i += ch.len_utf8();
@@ -451,9 +469,11 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
             }
             continue;
         }
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        if b == b'\\' && i + 1 < bytes.len() {
             i += 1;
-            let ch = fmt[i..].chars().next().expect("valid utf8");
+            let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
             out.push(ch);
             i += ch.len_utf8();
@@ -462,28 +482,26 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
 
         let mut fm = false;
         let save_mod = i;
-        while i + 2 <= bytes.len() {
+        while matches_ascii_ci(bytes, i, b"FM") || matches_ascii_ci(bytes, i, b"TM") {
             if (steps & 0xff) == 0 {
                 rc.check_cancel()?;
             }
             steps = steps.wrapping_add(1);
-            let two = &fmt[i..i + 2];
-            if two.eq_ignore_ascii_case("FM") || two.eq_ignore_ascii_case("TM") {
-                fm = true;
-                i += 2;
-            } else {
-                break;
-            }
+            fm = true;
+            i += 2;
         }
-        let Some((tok, len)) = match_dch_token(&fmt[i..]) else {
+        let Some((tok, len)) = fmt.get(i..).and_then(match_dch_token) else {
             // Modifiers without a following token are emitted literally.
             if i > save_mod {
-                let lit = &fmt[save_mod..i];
-                ensure_dch_room(out.len(), lit.len(), &mut guard)?;
-                out.push_str(lit);
+                if let Some(lit) = fmt.get(save_mod..i) {
+                    ensure_dch_room(out.len(), lit.len(), &mut guard)?;
+                    out.push_str(lit);
+                }
                 continue;
             }
-            let ch = fmt[i..].chars().next().expect("valid utf8");
+            let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
             out.push(ch);
             i += ch.len_utf8();
@@ -492,17 +510,12 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
         i += len;
 
         // Optional ordinal suffix `TH` / `th`
-        let ord_suffix: Option<bool> = if i + 2 <= bytes.len() {
-            let suf = &fmt[i..i + 2];
-            if suf == "TH" {
-                i += 2;
-                Some(true)
-            } else if suf == "th" {
-                i += 2;
-                Some(false)
-            } else {
-                None
-            }
+        let ord_suffix: Option<bool> = if matches_ascii_exact(bytes, i, b"TH") {
+            i += 2;
+            Some(true)
+        } else if matches_ascii_exact(bytes, i, b"th") {
+            i += 2;
+            Some(false)
         } else {
             None
         };
@@ -520,6 +533,8 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
         .saturating_add(if ord_suffix.is_some() { 2 } else { 0 });
         ensure_dch_room(out.len(), max_tok_bytes, &mut guard)?;
 
+        let month_idx = p.month.saturating_sub(1) as usize;
+        let dow_idx = p.dow_sun0();
         let mut numeric_for_ord: Option<i64> = None;
         match tok {
             DchTok::Yyyy => {
@@ -588,44 +603,53 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
                 numeric_for_ord = Some(i64::from(p.month));
             }
             DchTok::MonthUpper => {
-                push_padded_word(
-                    &mut out,
-                    &MONTHS_FULL[(p.month - 1) as usize].to_uppercase(),
-                    fm,
-                );
+                if let Some(m) = MONTHS_FULL.get(month_idx) {
+                    push_padded_word(&mut out, &m.to_uppercase(), fm);
+                }
             }
             DchTok::MonthCap => {
-                push_padded_word(&mut out, MONTHS_FULL[(p.month - 1) as usize], fm);
+                if let Some(m) = MONTHS_FULL.get(month_idx) {
+                    push_padded_word(&mut out, m, fm);
+                }
             }
             DchTok::MonthLower => {
-                push_padded_word(
-                    &mut out,
-                    &MONTHS_FULL[(p.month - 1) as usize].to_lowercase(),
-                    fm,
-                );
+                if let Some(m) = MONTHS_FULL.get(month_idx) {
+                    push_padded_word(&mut out, &m.to_lowercase(), fm);
+                }
             }
             DchTok::MonUpper => {
-                out.push_str(&MONTHS_SHORT[(p.month - 1) as usize].to_uppercase());
+                if let Some(m) = MONTHS_SHORT.get(month_idx) {
+                    out.push_str(&m.to_uppercase());
+                }
             }
-            DchTok::MonCap => out.push_str(MONTHS_SHORT[(p.month - 1) as usize]),
+            DchTok::MonCap => {
+                if let Some(m) = MONTHS_SHORT.get(month_idx) {
+                    out.push_str(m);
+                }
+            }
             DchTok::MonLower => {
-                out.push_str(&MONTHS_SHORT[(p.month - 1) as usize].to_lowercase());
+                if let Some(m) = MONTHS_SHORT.get(month_idx) {
+                    out.push_str(&m.to_lowercase());
+                }
             }
             DchTok::RmUpper => {
-                let r = ROMAN_MONTHS[(p.month - 1) as usize];
-                out.push_str(r);
-                if !fm {
-                    for _ in r.len()..4 {
-                        out.push(' ');
+                if let Some(&r) = ROMAN_MONTHS.get(month_idx) {
+                    out.push_str(r);
+                    if !fm {
+                        for _ in r.len()..4 {
+                            out.push(' ');
+                        }
                     }
                 }
             }
             DchTok::RmLower => {
-                let r = ROMAN_MONTHS[(p.month - 1) as usize].to_lowercase();
-                out.push_str(&r);
-                if !fm {
-                    for _ in r.len()..4 {
-                        out.push(' ');
+                if let Some(&rm) = ROMAN_MONTHS.get(month_idx) {
+                    let r = rm.to_lowercase();
+                    out.push_str(&r);
+                    if !fm {
+                        for _ in r.len()..4 {
+                            out.push(' ');
+                        }
                     }
                 }
             }
@@ -639,20 +663,40 @@ fn format_dch(p: &TemporalParts, fmt: &str, rc: &dyn Resources) -> Result<String
                 numeric_for_ord = Some(i64::from(p.day));
             }
             DchTok::D => {
-                let v = (p.dow_sun0() + 1) as i64;
+                let v = (dow_idx + 1) as i64;
                 push_num(&mut out, v, 1, fm);
                 numeric_for_ord = Some(v);
             }
             DchTok::DayUpper => {
-                push_padded_word(&mut out, &DAYS_FULL[p.dow_sun0()].to_uppercase(), fm);
+                if let Some(d) = DAYS_FULL.get(dow_idx) {
+                    push_padded_word(&mut out, &d.to_uppercase(), fm);
+                }
             }
-            DchTok::DayCap => push_padded_word(&mut out, DAYS_FULL[p.dow_sun0()], fm),
+            DchTok::DayCap => {
+                if let Some(d) = DAYS_FULL.get(dow_idx) {
+                    push_padded_word(&mut out, d, fm);
+                }
+            }
             DchTok::DayLower => {
-                push_padded_word(&mut out, &DAYS_FULL[p.dow_sun0()].to_lowercase(), fm);
+                if let Some(d) = DAYS_FULL.get(dow_idx) {
+                    push_padded_word(&mut out, &d.to_lowercase(), fm);
+                }
             }
-            DchTok::DyUpper => out.push_str(&DAYS_SHORT[p.dow_sun0()].to_uppercase()),
-            DchTok::DyCap => out.push_str(DAYS_SHORT[p.dow_sun0()]),
-            DchTok::DyLower => out.push_str(&DAYS_SHORT[p.dow_sun0()].to_lowercase()),
+            DchTok::DyUpper => {
+                if let Some(d) = DAYS_SHORT.get(dow_idx) {
+                    out.push_str(&d.to_uppercase());
+                }
+            }
+            DchTok::DyCap => {
+                if let Some(d) = DAYS_SHORT.get(dow_idx) {
+                    out.push_str(d);
+                }
+            }
+            DchTok::DyLower => {
+                if let Some(d) = DAYS_SHORT.get(dow_idx) {
+                    out.push_str(&d.to_lowercase());
+                }
+            }
             DchTok::Hh24 => {
                 push_num(&mut out, i64::from(p.hour), 2, fm);
                 numeric_for_ord = Some(i64::from(p.hour));
@@ -781,31 +825,34 @@ fn format_interval_dch(iv: Interval, fmt: &str, rc: &dyn Resources) -> Result<St
     let bytes = fmt.as_bytes();
     let mut i = 0usize;
     let mut steps = 0u64;
-    while i < bytes.len() {
+    while let Some(&b) = bytes.get(i) {
         if (steps & 0xff) == 0 {
             rc.check_cancel()?;
         }
         steps = steps.wrapping_add(1);
-        if bytes[i] == b'"' {
+        if b == b'"' {
             i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
+            while let Some(&qb) = bytes.get(i) {
+                if qb == b'"' {
+                    i += 1;
+                    break;
+                }
                 if (steps & 0xff) == 0 {
                     rc.check_cancel()?;
                 }
                 steps = steps.wrapping_add(1);
-                let ch = fmt[i..].chars().next().expect("valid utf8");
+                let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
                 ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
                 out.push(ch);
                 i += ch.len_utf8();
-            }
-            if i < bytes.len() {
-                i += 1;
             }
             continue;
         }
         let mut fm = false;
         let save = i;
-        while i + 2 <= bytes.len() && fmt[i..i + 2].eq_ignore_ascii_case("FM") {
+        while matches_ascii_ci(bytes, i, b"FM") {
             if (steps & 0xff) == 0 {
                 rc.check_cancel()?;
             }
@@ -813,14 +860,17 @@ fn format_interval_dch(iv: Interval, fmt: &str, rc: &dyn Resources) -> Result<St
             fm = true;
             i += 2;
         }
-        let Some((tok, len)) = match_dch_token(&fmt[i..]) else {
+        let Some((tok, len)) = fmt.get(i..).and_then(match_dch_token) else {
             if i > save {
-                let lit = &fmt[save..i];
-                ensure_dch_room(out.len(), lit.len(), &mut guard)?;
-                out.push_str(lit);
+                if let Some(lit) = fmt.get(save..i) {
+                    ensure_dch_room(out.len(), lit.len(), &mut guard)?;
+                    out.push_str(lit);
+                }
                 continue;
             }
-            let ch = fmt[i..].chars().next().expect("valid utf8");
+            let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             ensure_dch_room(out.len(), ch.len_utf8(), &mut guard)?;
             out.push(ch);
             i += ch.len_utf8();
@@ -903,59 +953,62 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
     let mut si = 0usize;
     let mut steps = 0u64;
     let fbytes = fmt.as_bytes();
+    let ibytes = input.as_bytes();
     let mut fx = false;
     let mut tzh_sign = 1i32;
     let mut tzh_val: Option<i32> = None;
     let mut tzm_val: Option<i32> = None;
 
-    while fi < fbytes.len() {
+    while let Some(&fb) = fbytes.get(fi) {
         if (steps & 0xff) == 0 {
             rc.check_cancel()?;
         }
         steps = steps.wrapping_add(1);
-        if fbytes[fi] == b'"' {
+        if fb == b'"' {
             fi += 1;
-            while fi < fbytes.len() && fbytes[fi] != b'"' {
+            while let Some(&qb) = fbytes.get(fi) {
+                if qb == b'"' {
+                    fi += 1;
+                    break;
+                }
                 if (steps & 0xff) == 0 {
                     rc.check_cancel()?;
                 }
                 steps = steps.wrapping_add(1);
-                let ch = fmt[fi..].chars().next().expect("valid utf8");
+                let Some(ch) = fmt.get(fi..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
                 fi += ch.len_utf8();
-                if si < input.len() && input[si..].starts_with(ch) {
+                if input.get(si..).is_some_and(|s| s.starts_with(ch)) {
                     si += ch.len_utf8();
                 } else if fx {
                     return Err(dt_err("input does not match FX format literal"));
                 }
             }
-            if fi < fbytes.len() {
-                fi += 1;
-            }
             continue;
         }
-        if fi + 2 <= fbytes.len() && fmt[fi..fi + 2].eq_ignore_ascii_case("FX") {
+        if matches_ascii_ci(fbytes, fi, b"FX") {
             fx = true;
             fi += 2;
             continue;
         }
-        if fi + 2 <= fbytes.len()
-            && (fmt[fi..fi + 2].eq_ignore_ascii_case("FM")
-                || fmt[fi..fi + 2].eq_ignore_ascii_case("TM"))
-        {
+        if matches_ascii_ci(fbytes, fi, b"FM") || matches_ascii_ci(fbytes, fi, b"TM") {
             fi += 2;
             continue;
         }
-        let Some((tok, len)) = match_dch_token(&fmt[fi..]) else {
-            let fch = fmt[fi..].chars().next().expect("valid utf8");
+        let Some((tok, len)) = fmt.get(fi..).and_then(match_dch_token) else {
+            let Some(fch) = fmt.get(fi..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             fi += fch.len_utf8();
             if fx {
-                if input[si..].starts_with(fch) {
+                if input.get(si..).is_some_and(|s| s.starts_with(fch)) {
                     si += fch.len_utf8();
                 } else {
                     return Err(dt_err("input does not match FX format string"));
                 }
             } else if fch.is_ascii_whitespace() {
-                while si < input.len() && input.as_bytes()[si].is_ascii_whitespace() {
+                while ibytes.get(si).is_some_and(u8::is_ascii_whitespace) {
                     if (steps & 0xff) == 0 {
                         rc.check_cancel()?;
                     }
@@ -963,15 +1016,16 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                     si += 1;
                 }
             } else if si < input.len() {
-                while si < input.len() && input.as_bytes()[si].is_ascii_whitespace() {
+                while ibytes.get(si).is_some_and(u8::is_ascii_whitespace) {
                     if (steps & 0xff) == 0 {
                         rc.check_cancel()?;
                     }
                     steps = steps.wrapping_add(1);
                     si += 1;
                 }
-                if si < input.len() && !input.as_bytes()[si].is_ascii_alphanumeric() {
-                    let sch = input[si..].chars().next().expect("valid utf8");
+                if ibytes.get(si).is_some_and(|b| !b.is_ascii_alphanumeric())
+                    && let Some(sch) = input.get(si..).and_then(|s| s.chars().next())
+                {
                     si += sch.len_utf8();
                 }
             }
@@ -979,7 +1033,7 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
         };
         fi += len;
         if !fx {
-            while si < input.len() && input.as_bytes()[si].is_ascii_whitespace() {
+            while ibytes.get(si).is_some_and(u8::is_ascii_whitespace) {
                 if (steps & 0xff) == 0 {
                     rc.check_cancel()?;
                 }
@@ -987,7 +1041,8 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                 si += 1;
             }
         }
-        let rest = &input[si..];
+        let rest = input.get(si..).unwrap_or("");
+        let rest_bytes = rest.as_bytes();
         match tok {
             DchTok::Yyyy => {
                 let (v, n) = read_digits(rest, 4).ok_or_else(|| dt_err("invalid YYYY value"))?;
@@ -1016,7 +1071,7 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
             DchTok::MonthUpper | DchTok::MonthCap | DchTok::MonthLower => {
                 let mut hit = None;
                 for (idx, name) in MONTHS_FULL.iter().enumerate() {
-                    if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+                    if matches_ascii_ci(rest_bytes, 0, name.as_bytes()) {
                         hit = Some((idx as u32 + 1, name.len()));
                         break;
                     }
@@ -1028,7 +1083,7 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
             DchTok::MonUpper | DchTok::MonCap | DchTok::MonLower => {
                 let mut hit = None;
                 for (idx, name) in MONTHS_SHORT.iter().enumerate() {
-                    if rest.len() >= name.len() && rest[..name.len()].eq_ignore_ascii_case(name) {
+                    if matches_ascii_ci(rest_bytes, 0, name.as_bytes()) {
                         hit = Some((idx as u32 + 1, name.len()));
                         break;
                     }
@@ -1110,10 +1165,10 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                 si += n;
             }
             DchTok::AmUpper | DchTok::AmLower => {
-                if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("AM") {
+                if matches_ascii_ci(rest_bytes, 0, b"AM") {
                     out.is_pm = Some(false);
                     si += 2;
-                } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("PM") {
+                } else if matches_ascii_ci(rest_bytes, 0, b"PM") {
                     out.is_pm = Some(true);
                     si += 2;
                 } else {
@@ -1121,10 +1176,10 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                 }
             }
             DchTok::AmDotsUpper | DchTok::AmDotsLower => {
-                if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("A.M.") {
+                if matches_ascii_ci(rest_bytes, 0, b"A.M.") {
                     out.is_pm = Some(false);
                     si += 4;
-                } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("P.M.") {
+                } else if matches_ascii_ci(rest_bytes, 0, b"P.M.") {
                     out.is_pm = Some(true);
                     si += 4;
                 } else {
@@ -1132,12 +1187,15 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                 }
             }
             DchTok::Tzh => {
-                let (sign, adv) = match rest.as_bytes().first() {
+                let (sign, adv) = match rest_bytes.first() {
                     Some(b'+') => (1, 1),
                     Some(b'-') => (-1, 1),
                     _ => (1, 0),
                 };
-                let (h, n) = read_digits(&rest[adv..], 2).ok_or_else(|| dt_err("invalid TZH"))?;
+                let (h, n) = rest
+                    .get(adv..)
+                    .and_then(|s| read_digits(s, 2))
+                    .ok_or_else(|| dt_err("invalid TZH"))?;
                 tzh_sign = sign;
                 tzh_val = Some(h);
                 si += adv + n;
@@ -1148,18 +1206,23 @@ fn parse_dch(input: &str, fmt: &str, rc: &dyn Resources) -> Result<ParsedTempora
                 si += n;
             }
             DchTok::Of => {
-                let (sign, adv) = match rest.as_bytes().first() {
+                let (sign, adv) = match rest_bytes.first() {
                     Some(b'+') => (1, 1),
                     Some(b'-') => (-1, 1),
                     _ => return Err(dt_err("invalid OF timezone offset")),
                 };
-                let (h, hn) = read_digits(&rest[adv..], 2).ok_or_else(|| dt_err("invalid OF"))?;
+                let (h, hn) = rest
+                    .get(adv..)
+                    .and_then(|s| read_digits(s, 2))
+                    .ok_or_else(|| dt_err("invalid OF"))?;
                 let mut cur = adv + hn;
                 let mut m = 0i32;
-                if rest.as_bytes().get(cur) == Some(&b':') {
+                if rest_bytes.get(cur) == Some(&b':') {
                     cur += 1;
-                    let (mv, mn) =
-                        read_digits(&rest[cur..], 2).ok_or_else(|| dt_err("invalid OF minutes"))?;
+                    let (mv, mn) = rest
+                        .get(cur..)
+                        .and_then(|s| read_digits(s, 2))
+                        .ok_or_else(|| dt_err("invalid OF minutes"))?;
                     m = mv;
                     cur += mn;
                 }
@@ -1191,11 +1254,11 @@ fn resolve_date(p: &ParsedTemporal) -> Result<Date> {
 }
 
 fn eval_to_date(args: &[Value], rc: &dyn Resources) -> Result<Value> {
-    if args.len() != 2 {
+    let [arg0, arg1] = args else {
         return Err(invalid("TO_DATE requires exactly 2 arguments"));
-    }
-    let (Value::Text(s), Value::Text(fmt)) = (&args[0], &args[1]) else {
-        if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+    };
+    let (Value::Text(s), Value::Text(fmt)) = (arg0, arg1) else {
+        if matches!(arg0, Value::Null) || matches!(arg1, Value::Null) {
             return Ok(Value::Null);
         }
         return Err(invalid("TO_DATE requires text arguments"));
@@ -1205,14 +1268,14 @@ fn eval_to_date(args: &[Value], rc: &dyn Resources) -> Result<Value> {
 }
 
 fn eval_to_timestamp(args: &[Value], rc: &dyn Resources) -> Result<Value> {
-    if args.len() == 1 {
-        if matches!(args[0], Value::Null) {
+    if let [arg0] = args {
+        if matches!(arg0, Value::Null) {
             return Ok(Value::Null);
         }
-        let Some(secs) = args[0].numeric_to_f64() else {
+        let Some(secs) = arg0.numeric_to_f64() else {
             return Err(invalid(format!(
                 "TO_TIMESTAMP(epoch) requires numeric argument, found {:?}",
-                value_data_type(&args[0])
+                value_data_type(arg0)
             )));
         };
         if !secs.is_finite() {
@@ -1225,13 +1288,13 @@ fn eval_to_timestamp(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         let ts = TimestampMicros::from_micros(micros)?;
         return Ok(Value::from_timestamp(ts, true));
     }
-    if args.len() != 2 {
+    let [arg0, arg1] = args else {
         return Err(invalid("TO_TIMESTAMP requires 1 or 2 arguments"));
-    }
-    if matches!(args[0], Value::Null) || matches!(args[1], Value::Null) {
+    };
+    if matches!(arg0, Value::Null) || matches!(arg1, Value::Null) {
         return Ok(Value::Null);
     }
-    let (Value::Text(s), Value::Text(fmt)) = (&args[0], &args[1]) else {
+    let (Value::Text(s), Value::Text(fmt)) = (arg0, arg1) else {
         return Err(invalid("TO_TIMESTAMP(text, text) requires text arguments"));
     };
     let parsed = parse_dch(s, fmt, rc)?;
@@ -1255,7 +1318,13 @@ fn eval_to_timestamp(args: &[Value], rc: &dyn Resources) -> Result<Value> {
         })?;
     let local_ts = TimestampMicros::from_micros(local_us)?;
     let utc_ts = if let Some(off) = parsed.tz_offset_secs {
-        TimestampMicros::from_micros(local_ts.micros() - i64::from(off) * 1_000_000)?
+        let adjusted = local_ts
+            .micros()
+            .checked_sub(i64::from(off) * 1_000_000)
+            .ok_or_else(|| Error::DatetimeFieldOverflow {
+                message: "timestamp out of range".to_owned(),
+            })?;
+        TimestampMicros::from_micros(adjusted)?
     } else {
         rc.time_zone().local_to_utc(local_ts)?
     };

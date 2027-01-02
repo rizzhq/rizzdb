@@ -1814,3 +1814,119 @@ fn between_json_rejection_and_non_utc_tz_comparisons() {
         Value::Bool(false)
     );
 }
+
+#[test]
+fn to_char_to_date_to_timestamp_multibyte_utf8_no_panic() {
+    use rizzdb_core::types::{Date, Decimal, Interval, TimestampMicros};
+
+    let rc = Unmetered { micros: 0 };
+    let d = Value::from_date(Date::from_ymd(2024, 3, 15).unwrap());
+    let ts = Value::from_timestamp(
+        TimestampMicros::parse_pg("2024-03-15 14:30:45.123456").unwrap(),
+        false,
+    );
+    let tstz = Value::from_timestamp(
+        TimestampMicros::parse_pg_tz("2024-03-15 14:30:45+00").unwrap(),
+        true,
+    );
+    let iv = Value::Interval(Interval::new(14, 5, 3_661_000_000));
+
+    // Exact 1-line SQL reproducers that previously panicked on non-char-boundary &str slicing.
+    let num_fmts = [
+        "€",
+        "€€",
+        "€9.99",
+        "9€9",
+        "FM€",
+        "\"€\"99",
+        "😀99.9",
+        "é€😀",
+    ];
+    for fmt in num_fmts {
+        for v in [
+            Value::Int64(1),
+            Value::float(1.5),
+            Value::float(f64::INFINITY),
+            Value::float(f64::NAN),
+            Value::Decimal(Decimal::parse("12.34", 2).unwrap()),
+        ] {
+            let _ = eval_scalar("TO_CHAR", &[v, Value::text(fmt)], &rc);
+        }
+    }
+    // Non-finite float after V multiplier must not stuff "inf" into digit slots.
+    assert_eq!(
+        eval_scalar(
+            "TO_CHAR",
+            &[Value::float(1e305), Value::text("9V99999999")],
+            &rc
+        )
+        .unwrap(),
+        Value::text("Infinity")
+    );
+
+    let dch_fmts = [
+        "€",
+        "€€",
+        "YYYY€",
+        "YYYY€€",
+        "FM€",
+        "TM€",
+        "DD€",
+        "YYYY\"€\"MM\\€DD",
+        "HH24:MI:SS😀",
+    ];
+    for fmt in dch_fmts {
+        for v in [&d, &ts, &tstz, &iv] {
+            let _ = eval_scalar("TO_CHAR", &[v.clone(), Value::text(fmt)], &rc);
+        }
+    }
+
+    let parse_cases = [
+        ("2024", "€"),
+        ("2024", "FX€"),
+        ("€€€", "MONTH"),
+        ("😀", "MON"),
+        ("€", "AM"),
+        ("€€", "A.M."),
+        ("€", "TZH"),
+        ("+€", "OF"),
+        ("2024-€-15", "YYYY-€-DD"),
+        ("2024-€-15", "FXYYYY-€-DD"),
+        ("2024-\"€\"-15", "YYYY-\"€\"-DD"),
+    ];
+    for (inp, fmt) in parse_cases {
+        let _ = eval_scalar("TO_DATE", &[Value::text(inp), Value::text(fmt)], &rc);
+        let _ = eval_scalar("TO_TIMESTAMP", &[Value::text(inp), Value::text(fmt)], &rc);
+    }
+
+    // Deterministic multibyte UTF-8 alphabet sweep across all parser/formatter paths.
+    let pieces = [
+        "€", "😀", "é", "İ", "中", "FM", "FX", "TM", "TH", "th", "EEEE", "MI", "PL", "SG", "PR",
+        "YYYY", "MONTH", "MON", "AM", "A.M.", "OF", "TZH", "\"", "\\", "9", "0", ".", "V", " ",
+        "-", "+", ":",
+    ];
+    let mut state = 0x51a7_9f3c_u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..256 {
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        let len1 = (next_u64() % 6) as usize;
+        let len2 = (next_u64() % 6) as usize;
+        for _ in 0..len1 {
+            s1.push_str(pieces[(next_u64() as usize) % pieces.len()]);
+        }
+        for _ in 0..len2 {
+            s2.push_str(pieces[(next_u64() as usize) % pieces.len()]);
+        }
+        let _ = eval_scalar("TO_CHAR", &[Value::Int64(42), Value::text(&s1)], &rc);
+        let _ = eval_scalar("TO_CHAR", &[d.clone(), Value::text(&s1)], &rc);
+        let _ = eval_scalar("TO_CHAR", &[iv.clone(), Value::text(&s1)], &rc);
+        let _ = eval_scalar("TO_DATE", &[Value::text(&s2), Value::text(&s1)], &rc);
+        let _ = eval_scalar("TO_TIMESTAMP", &[Value::text(&s2), Value::text(&s1)], &rc);
+    }
+}

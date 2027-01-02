@@ -742,7 +742,9 @@ fn render_query(op: &QueryOp, has_fts: bool) -> Option<(String, bool)> {
         QueryOp::AllTypesAndTz { tz_idx } => {
             let tz = TIMEZONES[usize::from(*tz_idx) % TIMEZONES.len()];
             let sql = format!(
-                "SELECT id, mood, tod, dur, ts_tz AT TIME ZONE '{tz}' AS local_ts FROM t1 ORDER BY id ASC"
+                "SELECT id, mood, tod, dur, ts_tz AT TIME ZONE '{tz}' AS local_ts, \
+                 TO_CHAR(val, '€99') AS num_utf8, TO_CHAR(ts_tz, 'YYYY€MM') AS ts_utf8 \
+                 FROM t1 ORDER BY id ASC"
             );
             Some((sql, true))
         }

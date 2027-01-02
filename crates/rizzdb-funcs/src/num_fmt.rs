@@ -1,9 +1,18 @@
 //! PostgreSQL numeric `to_char(number, format)` formatting.
 
+#![deny(clippy::indexing_slicing)]
+
 use rizzdb_core::ctx::Resources;
 use rizzdb_core::{Error, Result, Value};
 
 use super::{MAX_SCALAR_STRING_BYTES, reserve_scalar_bytes};
+
+#[inline]
+fn matches_ascii_ci(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+    bytes
+        .get(i..i.saturating_add(pat.len()))
+        .is_some_and(|slice| slice.eq_ignore_ascii_case(pat))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NumTok {
@@ -93,66 +102,66 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     let mut has_v = false;
     let mut steps = 0u64;
 
-    while i < bytes.len() {
+    while let Some(&b) = bytes.get(i) {
         if (steps & 0xff) == 0 {
             rc.check_cancel()?;
         }
         steps = steps.wrapping_add(1);
-        if bytes[i] == b'"' {
+        if b == b'"' {
             i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
+            while let Some(&qb) = bytes.get(i) {
+                if qb == b'"' {
+                    i += 1;
+                    break;
+                }
                 if (steps & 0xff) == 0 {
                     rc.check_cancel()?;
                 }
                 steps = steps.wrapping_add(1);
-                let ch = fmt[i..].chars().next().expect("valid utf8");
+                let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
                 tokens.push(NumTok::Literal(ch));
                 i += ch.len_utf8();
             }
-            if i < bytes.len() {
-                i += 1;
-            }
             continue;
         }
-        if i + 4 <= bytes.len() && fmt[i..i + 4].eq_ignore_ascii_case("EEEE") {
+        if matches_ascii_ci(bytes, i, b"EEEE") {
             is_sci = true;
             i += 4;
             continue;
         }
-        if i + 2 <= bytes.len() {
-            let two = &fmt[i..i + 2];
-            if two.eq_ignore_ascii_case("FM") {
-                fm = true;
-                i += 2;
-                continue;
-            }
-            if two.eq_ignore_ascii_case("MI") {
-                has_explicit_sign = true;
-                tokens.push(NumTok::SignMi);
-                i += 2;
-                continue;
-            }
-            if two.eq_ignore_ascii_case("PL") {
-                has_explicit_sign = true;
-                tokens.push(NumTok::SignPl);
-                i += 2;
-                continue;
-            }
-            if two.eq_ignore_ascii_case("SG") {
-                has_explicit_sign = true;
-                tokens.push(NumTok::SignSg);
-                i += 2;
-                continue;
-            }
-            if two.eq_ignore_ascii_case("PR") {
-                has_explicit_sign = true;
-                has_pr = true;
-                tokens.push(NumTok::Pr);
-                i += 2;
-                continue;
-            }
+        if matches_ascii_ci(bytes, i, b"FM") {
+            fm = true;
+            i += 2;
+            continue;
         }
-        match bytes[i] {
+        if matches_ascii_ci(bytes, i, b"MI") {
+            has_explicit_sign = true;
+            tokens.push(NumTok::SignMi);
+            i += 2;
+            continue;
+        }
+        if matches_ascii_ci(bytes, i, b"PL") {
+            has_explicit_sign = true;
+            tokens.push(NumTok::SignPl);
+            i += 2;
+            continue;
+        }
+        if matches_ascii_ci(bytes, i, b"SG") {
+            has_explicit_sign = true;
+            tokens.push(NumTok::SignSg);
+            i += 2;
+            continue;
+        }
+        if matches_ascii_ci(bytes, i, b"PR") {
+            has_explicit_sign = true;
+            has_pr = true;
+            tokens.push(NumTok::Pr);
+            i += 2;
+            continue;
+        }
+        match b {
             b'9' => {
                 if has_v {
                     v_mult += 1;
@@ -205,7 +214,9 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
                 i += 1;
             }
             _ => {
-                let ch = fmt[i..].chars().next().expect("valid utf8");
+                let Some(ch) = fmt.get(i..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
                 tokens.push(NumTok::Literal(ch));
                 i += ch.len_utf8();
             }
@@ -242,6 +253,15 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         num_f < 0.0
     };
     let scaled_f = num_f.abs() * 10f64.powi(v_mult);
+    if val.to_decimal().is_none() && !scaled_f.is_finite() {
+        return Ok(if num_f.is_nan() {
+            "NaN".to_owned()
+        } else if is_neg {
+            "-Infinity".to_owned()
+        } else {
+            "Infinity".to_owned()
+        });
+    }
     let (_fmt_guard, formatted_abs) = if let Some(d) = val.to_decimal() {
         let mut units: u128 = d.units().unsigned_abs();
         let sc = i32::from(d.scale()) - v_mult;
@@ -397,7 +417,9 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     let mut int_slots: Vec<Option<char>> = vec![None; int_digits.min(256)];
     let pad_left = int_digits - eff_int.len();
     for (k, ch) in eff_int.chars().enumerate() {
-        int_slots[pad_left + k] = Some(ch);
+        if let Some(slot) = int_slots.get_mut(pad_left + k) {
+            *slot = Some(ch);
+        }
     }
     // Find first `0` token in integer part: positions at or right of it force '0'.
     let mut first_zero_slot = int_digits;
@@ -431,12 +453,17 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     // If value is 0 and no Digit0 forced a '0' and there are integer slots, emit '0' at last slot
     // when `!has_blank_zero` and `!after_dot`.
     if is_zero && !has_blank_zero && int_digits > 0 && first_zero_slot == int_digits && !after_dot {
-        int_slots[int_digits - 1] = Some('0');
+        if let Some(last) = int_slots.last_mut() {
+            *last = Some('0');
+        }
     } else if int_trimmed.is_empty() && after_dot && first_zero_slot == int_digits {
         // PG: `to_char(0.5, '9.99')` -> `'  .50'`, `to_char(0.5, '0.99')` -> `' 0.50'`,
         // `to_char(0.5, 'FM9.99')` -> `'.5'`, `to_char(0.0, 'FM9.99')` -> `'0.'`.
-        if int_digits > 0 && !(is_zero && fm) {
-            int_slots[int_digits - 1] = None;
+        if int_digits > 0
+            && !(is_zero && fm)
+            && let Some(last) = int_slots.last_mut()
+        {
+            *last = None;
         }
     }
 
@@ -470,7 +497,7 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
     }
     let mut fm_frac_len = frac_chars.len();
     if fm {
-        while fm_frac_len > last_req_frac && frac_chars[fm_frac_len - 1] == '0' {
+        while fm_frac_len > last_req_frac && frac_chars.get(fm_frac_len - 1).copied() == Some('0') {
             fm_frac_len -= 1;
         }
     }
@@ -520,7 +547,7 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
         match *t {
             NumTok::Digit9 | NumTok::Digit0 => {
                 if !in_frac {
-                    let ch = int_slots[int_idx];
+                    let ch = int_slots.get(int_idx).copied().flatten();
                     int_idx += 1;
                     if let Some(d) = ch {
                         if !emitted_any_int {
@@ -554,8 +581,10 @@ pub(super) fn eval_to_char_number(val: &Value, fmt: &str, rc: &dyn Resources) ->
                         }
                         emitted_any_int = true;
                     }
-                    if frac_idx < fm_frac_len {
-                        out.push(frac_chars[frac_idx]);
+                    if frac_idx < fm_frac_len
+                        && let Some(&fc) = frac_chars.get(frac_idx)
+                    {
+                        out.push(fc);
                     }
                     frac_idx += 1;
                 }
@@ -659,6 +688,10 @@ fn format_u128_fixed(units: u128, scale: usize) -> String {
         format!("0.{zeros}{s}")
     } else {
         let split = s.len() - scale;
-        format!("{}.{}", &s[..split], &s[split..])
+        if let Some((hi, lo)) = s.split_at_checked(split) {
+            format!("{hi}.{lo}")
+        } else {
+            s
+        }
     }
 }
