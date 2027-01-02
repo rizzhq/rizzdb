@@ -7,6 +7,8 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 
+#[cfg(all(doc, feature = "std"))]
+use super::arbitrator::MemoryArbitrator;
 use ::alloc::boxed::Box;
 use ::alloc::sync::Arc;
 
