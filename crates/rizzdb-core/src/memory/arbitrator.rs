@@ -1025,17 +1025,34 @@ impl FreeSlabPool {
         }
     }
 
-    fn pop(&self, count: &AtomicUsize) -> Option<Slab> {
+    fn pop(
+        &self,
+        count: &AtomicUsize,
+        ledger_bytes: &AtomicU64,
+        slab_bytes: usize,
+    ) -> Option<Slab> {
         let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
         let slab = guard.pop()?;
-        count.store(guard.len(), Ordering::Release);
+        let len = guard.len();
+        count.store(len, Ordering::Release);
+        ledger_bytes.store(
+            (len as u64).saturating_mul(slab_bytes as u64),
+            Ordering::Release,
+        );
         Some(slab)
     }
 
     /// Pushes `slab` into the free-list up to `max_cached`, returning `Some(slab)` when full or
     /// when free-list growth fails under OS OOM so the caller drops the slab **outside** the mutex
     /// (unlock-before-free, infallible drop path).
-    fn push(&self, slab: Slab, max_cached: usize, count: &AtomicUsize) -> Option<Slab> {
+    fn push(
+        &self,
+        slab: Slab,
+        max_cached: usize,
+        count: &AtomicUsize,
+        ledger_bytes: &AtomicU64,
+        slab_bytes: usize,
+    ) -> Option<Slab> {
         if count.load(Ordering::Acquire) >= max_cached {
             return Some(slab);
         }
@@ -1047,16 +1064,53 @@ impl FreeSlabPool {
             return Some(slab);
         }
         guard.push(slab);
-        count.store(guard.len(), Ordering::Release);
+        let len = guard.len();
+        count.store(len, Ordering::Release);
+        ledger_bytes.store(
+            (len as u64).saturating_mul(slab_bytes as u64),
+            Ordering::Release,
+        );
         None
     }
 
     /// Drains all cached free slabs and returns the vector so deallocation runs **outside** the
     /// mutex (`RetryAfterReclaiming`).
-    fn take_all(&self, count: &AtomicUsize) -> Vec<Slab> {
+    fn take_all(&self, count: &AtomicUsize, ledger_bytes: &AtomicU64) -> Vec<Slab> {
         let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
         let drained = core::mem::take(&mut *guard);
         count.store(0, Ordering::Release);
+        ledger_bytes.store(0, Ordering::Release);
+        drained
+    }
+
+    /// Drains excess cached slabs above `max_keep` so deallocation runs **outside** the mutex.
+    fn take_excess(
+        &self,
+        max_keep: usize,
+        count: &AtomicUsize,
+        ledger_bytes: &AtomicU64,
+        slab_bytes: usize,
+    ) -> Vec<Slab> {
+        if count.load(Ordering::Acquire) <= max_keep {
+            return Vec::new();
+        }
+        let mut guard = self.stack.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() <= max_keep {
+            let len = guard.len();
+            count.store(len, Ordering::Release);
+            ledger_bytes.store(
+                (len as u64).saturating_mul(slab_bytes as u64),
+                Ordering::Release,
+            );
+            return Vec::new();
+        }
+        let drained = guard.split_off(max_keep);
+        let len = guard.len();
+        count.store(len, Ordering::Release);
+        ledger_bytes.store(
+            (len as u64).saturating_mul(slab_bytes as u64),
+            Ordering::Release,
+        );
         drained
     }
 }
@@ -1396,7 +1450,11 @@ impl MemoryArbitrator {
     /// Pops a cached slab from the free-list or fallibly allocates a fresh one, retrying once
     /// after trimming the free-list (reclaim-and-retry) so cached backing never causes an avoidable OOM.
     fn pop_or_alloc_slab(&self) -> Result<Slab, OutOfMemory> {
-        if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
+        if let Some(slab) = self.free_pool.pop(
+            &self.free_list_count,
+            &self.ledger.free_list_bytes,
+            self.slab_bytes,
+        ) {
             self.slabs_reused_from_freelist
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
@@ -1405,13 +1463,21 @@ impl MemoryArbitrator {
             self.slabs_allocated_from_os.fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
         }
-        if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
+        if let Some(slab) = self.free_pool.pop(
+            &self.free_list_count,
+            &self.ledger.free_list_bytes,
+            self.slab_bytes,
+        ) {
             self.slabs_reused_from_freelist
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
         }
         let reclaimed = self.trim_free_list();
-        if let Some(slab) = self.free_pool.pop(&self.free_list_count) {
+        if let Some(slab) = self.free_pool.pop(
+            &self.free_list_count,
+            &self.ledger.free_list_bytes,
+            self.slab_bytes,
+        ) {
             self.slabs_reused_from_freelist
                 .fetch_add(1, Ordering::Relaxed);
             return Ok(slab);
@@ -1433,11 +1499,25 @@ impl MemoryArbitrator {
         let max_cached = if self.total_budget_bytes == u64::MAX {
             64
         } else {
-            usize::try_from(self.total_budget_bytes / (self.slab_bytes as u64))
-                .unwrap_or(64)
-                .clamp(4, 4096)
+            // `push_free_slab` runs right before `release_arb_*` so a waiting consumer immediately
+            // recycles the slab instead of hitting the OS allocator; subtract this slab's bytes so
+            // headroom reflects the exact post-return `total_used`.
+            let used_after_return = self
+                .ledger
+                .total_used()
+                .saturating_sub(self.slab_bytes as u64);
+            let headroom = self.total_budget_bytes.saturating_sub(used_after_return);
+            usize::try_from(headroom / (self.slab_bytes as u64))
+                .unwrap_or(4096)
+                .min(4096)
         };
-        let overflow = self.free_pool.push(slab, max_cached, &self.free_list_count);
+        let overflow = self.free_pool.push(
+            slab,
+            max_cached,
+            &self.free_list_count,
+            &self.ledger.free_list_bytes,
+            self.slab_bytes,
+        );
         if let Some(excess) = overflow {
             self.slabs_trimmed_to_os.fetch_add(1, Ordering::Relaxed);
             drop(excess);
@@ -1447,7 +1527,44 @@ impl MemoryArbitrator {
     /// Releases all cached free-list slabs back to the OS allocator outside the free-list mutex
     /// (`RetryAfterReclaiming`), returning the number of bytes freed.
     pub fn trim_free_list(&self) -> usize {
-        let drained = self.free_pool.take_all(&self.free_list_count);
+        let drained = self
+            .free_pool
+            .take_all(&self.free_list_count, &self.ledger.free_list_bytes);
+        let count = drained.len();
+        drop(drained);
+        if count > 0 {
+            self.slabs_trimmed_to_os
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count.saturating_mul(self.slab_bytes)
+    }
+
+    /// Trims excess cached free-list slabs so `total_used + incoming_bytes + free_list_bytes <=
+    /// total_budget_bytes`, returning the number of bytes released back to the OS allocator.
+    #[inline]
+    pub fn trim_free_list_to_budget(&self, incoming_bytes: u64) -> usize {
+        if self.total_budget_bytes == u64::MAX {
+            return 0;
+        }
+        let cur_slabs = self.free_list_count.load(Ordering::Acquire);
+        if cur_slabs == 0 {
+            return 0;
+        }
+        let projected = self.ledger.total_used().saturating_add(incoming_bytes);
+        let max_keep = usize::try_from(
+            self.total_budget_bytes.saturating_sub(projected) / (self.slab_bytes as u64),
+        )
+        .unwrap_or(4096)
+        .min(4096);
+        if cur_slabs <= max_keep {
+            return 0;
+        }
+        let drained = self.free_pool.take_excess(
+            max_keep,
+            &self.free_list_count,
+            &self.ledger.free_list_bytes,
+            self.slab_bytes,
+        );
         let count = drained.len();
         drop(drained);
         if count > 0 {

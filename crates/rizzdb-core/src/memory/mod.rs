@@ -939,16 +939,29 @@ impl MemoryManager {
 
     #[cfg(feature = "std")]
     #[inline]
-    fn trim_free_list_if_soft_exceeded(&self, bytes: u64, already_soft: bool) -> usize {
+    fn trim_free_list_if_pressured(&self, bytes: u64, already_soft: bool) -> usize {
         if already_soft || self.soft_limit_exceeded(bytes) {
             self.arbitrator.trim_free_list()
         } else {
-            0
+            self.arbitrator.trim_free_list_to_budget(bytes)
         }
     }
 
-    /// Attempts to reclaim evictable cache memory (and free-list slabs under soft-limit pressure)
-    /// to satisfy a pending `bytes` reservation in `class` (`ADR-0121`).
+    #[inline]
+    fn free_list_reclaimable(&self, bytes: u64) -> bool {
+        let free_bytes = self.ledger.free_list_bytes();
+        self.total_budget != u64::MAX
+            && free_bytes > 0
+            && self
+                .total_used()
+                .saturating_add(bytes)
+                .saturating_add(free_bytes)
+                > self.total_budget
+    }
+
+    /// Attempts to reclaim evictable cache memory (and free-list slabs under soft-limit or
+    /// `total_budget` pressure) to satisfy a pending `bytes` reservation in `class` (`ADR-0121`,
+    /// `ADR-0139`).
     ///
     /// Returns `false` without evicting caches if `bytes` cannot fit within `class`'s own share
     /// (preventing over-share rejected requests from wiping warm caches). Returns `true` if a
@@ -970,13 +983,18 @@ impl MemoryManager {
         let cache_reclaimable = self.total_budget != u64::MAX
             && self.used(MemoryClass::Cache) > 0
             && self.total_used().saturating_add(bytes) > self.total_budget;
-        if soft_exceeded || class == MemoryClass::Cache || cache_reclaimable {
+        let free_list_reclaimable = self.free_list_reclaimable(bytes);
+        if soft_exceeded
+            || class == MemoryClass::Cache
+            || cache_reclaimable
+            || free_list_reclaimable
+        {
             #[cfg(feature = "std")]
-            let mut trimmed = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
+            let mut trimmed = self.trim_free_list_if_pressured(bytes, soft_exceeded);
             #[cfg(not(feature = "std"))]
             let trimmed = 0usize;
             let had_hook = self.has_reclaim_hook();
-            if had_hook {
+            if had_hook && (soft_exceeded || class == MemoryClass::Cache || cache_reclaimable) {
                 self.reclaim_with_pressure(if soft_exceeded || cache_reclaimable {
                     bytes
                 } else {
@@ -985,10 +1003,12 @@ impl MemoryManager {
                 #[cfg(feature = "std")]
                 {
                     trimmed = trimmed
-                        .saturating_add(self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded));
+                        .saturating_add(self.trim_free_list_if_pressured(bytes, soft_exceeded));
                 }
             }
-            return had_hook || trimmed > 0;
+            return (had_hook
+                && (soft_exceeded || class == MemoryClass::Cache || cache_reclaimable))
+                || trimmed > 0;
         }
         false
     }
@@ -996,7 +1016,7 @@ impl MemoryManager {
     /// Serializes cache reclamation and invokes `retry` while still holding `reclaim_owner` and
     /// transient pressure on [`Self::arbitrator`], preventing concurrent cache inserts from
     /// stealing reclaimed headroom between cache eviction and the caller's retry (`ADR-0113`,
-    /// `ADR-0121`).
+    /// `ADR-0121`, `ADR-0139`).
     pub fn with_reclaim_retry<F>(&self, class: MemoryClass, bytes: u64, mut retry: F) -> bool
     where
         F: FnMut() -> bool,
@@ -1017,19 +1037,32 @@ impl MemoryManager {
         let cache_reclaimable = self.total_budget != u64::MAX
             && self.used(MemoryClass::Cache) > 0
             && self.total_used().saturating_add(bytes) > self.total_budget;
-        if !(soft_exceeded || class == MemoryClass::Cache || cache_reclaimable) {
+        let free_list_reclaimable = self.free_list_reclaimable(bytes);
+        if !(soft_exceeded
+            || class == MemoryClass::Cache
+            || cache_reclaimable
+            || free_list_reclaimable)
+        {
             return false;
         }
         #[cfg(not(feature = "std"))]
         {
-            let _ = (&mut retry, soft_exceeded, cache_reclaimable);
+            let _ = (
+                &mut retry,
+                soft_exceeded,
+                cache_reclaimable,
+                free_list_reclaimable,
+            );
             false
         }
         #[cfg(feature = "std")]
         {
-            let trimmed = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
+            let trimmed = self.trim_free_list_if_pressured(bytes, soft_exceeded);
+            if trimmed > 0 && retry() {
+                return true;
+            }
             let Some(hook) = self.ledger.reclaim_hook.get() else {
-                return trimmed > 0 && retry();
+                return false;
             };
             let needed = if class == MemoryClass::Cache {
                 let work_reserve = if self.total_budget == u64::MAX {
@@ -1102,8 +1135,9 @@ impl MemoryManager {
                     hook();
                 }
                 // Slabs evicted by `hook()` return to `arbitrator.free_pool` (still heap-allocated);
-                // trim them back to the OS allocator before re-checking `soft_process_limit`.
-                let _ = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
+                // trim them back to the OS allocator so `total_used + free_list_bytes <= total_budget`
+                // and `soft_process_limit` hold before retrying.
+                let _ = self.trim_free_list_if_pressured(bytes, soft_exceeded);
                 #[cfg(feature = "testing")]
                 let trips_before_attempt = self.ledger.oom_failpoint.trips();
                 if retry() {
@@ -1296,6 +1330,10 @@ impl MemoryManager {
     /// [`MemoryGuard::try_grow`] (`ADR-0113`).
     pub fn reserve_mandatory(self: &Arc<Self>, class: MemoryClass, bytes: u64) -> MemoryGuard {
         self.add_bytes(class, bytes);
+        #[cfg(feature = "std")]
+        if bytes > 0 {
+            let _ = self.arbitrator.trim_free_list_to_budget(0);
+        }
         if class == MemoryClass::Cache {
             self.reclaim_if_pressured();
         }
@@ -1678,6 +1716,10 @@ impl MemoryGuard {
             return;
         }
         self.manager.add_bytes(self.class, delta);
+        #[cfg(feature = "std")]
+        {
+            let _ = self.manager.arbitrator.trim_free_list_to_budget(0);
+        }
         self.bytes = self.bytes.saturating_add(delta);
         if self.class == MemoryClass::Cache {
             self.manager.reclaim_if_pressured();
@@ -2586,6 +2628,99 @@ mod tests {
         assert_eq!(arb.snapshot().free_list_slabs, 0);
         drop(work);
         let _ = arb.trim_free_list();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn free_slab_pool_enforces_total_budget_without_soft_process_limit() {
+        let slab = DEFAULT_SLAB_BYTES as u64;
+        let budget = 8 * slab;
+        let shares = MemoryShares::from_budget(budget)
+            .with_cache(6 * slab)
+            .with_query(8 * slab);
+        let mgr = MemoryManager::with_shares(budget, shares);
+        let arb = mgr.arbitrator();
+        assert_eq!(mgr.soft_process_limit(), 0);
+
+        // Warm cache claims 6 slabs (75% of total_budget) and evicts them into `free_pool`.
+        let held_slabs: Arc<std::sync::Mutex<Vec<Slab>>> = Arc::new(std::sync::Mutex::new(
+            (0..6)
+                .map(|_| arb.try_claim_cache_slab().expect("cache slab"))
+                .collect(),
+        ));
+        {
+            let held = Arc::clone(&held_slabs);
+            let arb_hook = Arc::clone(arb);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                let evicted: Vec<Slab> = held.lock().unwrap().drain(..).collect();
+                for s in evicted {
+                    arb_hook.return_cache_slab(s);
+                }
+            }));
+        }
+
+        // Request 7 slabs of non-slab Query memory with `soft_process_limit == 0`:
+        // must evict warm cache AND trim `free_pool` so `total_used + free_list_bytes <= budget`.
+        let q1 = mgr
+            .try_reserve(MemoryClass::Query, 7 * slab)
+            .expect("non-slab claim must trim evicted slabs from free_pool");
+        let snap = arb.snapshot();
+        assert!(
+            mgr.total_used().saturating_add(snap.free_list_bytes) <= budget,
+            "physical bytes {} + free_list {} exceeded total_budget {}",
+            mgr.total_used(),
+            snap.free_list_bytes,
+            budget
+        );
+        assert!(snap.free_list_slabs <= 1);
+        drop(q1);
+
+        // Even with NO reclaim hook and pre-populated free_pool slabs, growing a non-slab
+        // reservation trims excess free-list slabs instead of overshooting `total_budget`.
+        let mgr2 = MemoryManager::with_shares(budget, shares);
+        let arb2 = mgr2.arbitrator();
+        let slabs: Vec<Slab> = (0..6)
+            .map(|_| arb2.try_claim_cache_slab().expect("slab"))
+            .collect();
+        for s in slabs {
+            arb2.return_cache_slab(s);
+        }
+        assert_eq!(arb2.snapshot().free_list_slabs, 6);
+        let q2 = mgr2
+            .try_reserve(MemoryClass::Query, 6 * slab)
+            .expect("try_reserve must trim free_pool even without reclaim_hook");
+        let snap2 = arb2.snapshot();
+        assert!(
+            mgr2.total_used().saturating_add(snap2.free_list_bytes) <= budget,
+            "physical bytes {} + free_list {} exceeded total_budget {}",
+            mgr2.total_used(),
+            snap2.free_list_bytes,
+            budget
+        );
+        assert_eq!(snap2.free_list_slabs, 2);
+        drop(q2);
+
+        // Sub-4-slab budget never caches slabs above `total_budget`.
+        let tiny_budget = 2 * slab;
+        let tiny_mgr = MemoryManager::with_shares(
+            tiny_budget,
+            MemoryShares::from_budget(tiny_budget)
+                .with_cache(tiny_budget)
+                .with_query(tiny_budget),
+        );
+        let tiny_arb = tiny_mgr.arbitrator();
+        let s1 = tiny_arb.try_claim_cache_slab().expect("tiny s1");
+        let g = tiny_mgr
+            .try_reserve(MemoryClass::Query, slab)
+            .expect("tiny query");
+        tiny_arb.return_cache_slab(s1);
+        assert!(
+            tiny_mgr
+                .total_used()
+                .saturating_add(tiny_arb.snapshot().free_list_bytes)
+                <= tiny_budget
+        );
+        drop(g);
     }
 
     #[cfg(feature = "std")]

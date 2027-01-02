@@ -126,6 +126,11 @@ pub(crate) struct SharedMemoryLedger {
     pub(super) soft_process_limit: AtomicU64,
     pub(super) pending_cache_shed: AtomicU64,
     pub(super) pending_pressure_bytes: AtomicU64,
+    /// Physical heap bytes currently retained inside `MemoryArbitrator`'s recycled `FreeSlabPool`.
+    /// Counted alongside `total_used` in `try_claim_mgr_bounded` so non-slab allocations trim
+    /// excess free-list slabs before growing against `total_budget`, preventing ~2x physical RAM
+    /// overshoot even when `soft_process_limit == 0`.
+    pub(super) free_list_bytes: AtomicU64,
     #[cfg(feature = "std")]
     // lock: leaf mutex (tracks active reclaimer ThreadId for same-thread non-reentrancy and cross-thread serialization; released before calling reclaim_hook)
     pub(super) reclaim_owner: ReclaimOwnerMutex,
@@ -168,6 +173,7 @@ impl SharedMemoryLedger {
             soft_process_limit: AtomicU64::new(0),
             pending_cache_shed: AtomicU64::new(0),
             pending_pressure_bytes: AtomicU64::new(0),
+            free_list_bytes: AtomicU64::new(0),
             #[cfg(feature = "std")]
             reclaim_owner,
             #[cfg(feature = "std")]
@@ -360,7 +366,7 @@ impl SharedMemoryLedger {
             }
         };
 
-        let after_total = match self.cas_total_used(delta, bytes) {
+        let after_total = match self.cas_total_used(delta, bytes, true) {
             Some(after) => after,
             None => {
                 slot.fetch_sub(delta, Ordering::Relaxed);
@@ -383,7 +389,12 @@ impl SharedMemoryLedger {
     }
 
     #[inline]
-    fn cas_total_used(&self, delta: i64, bytes: u64) -> Option<i64> {
+    pub(super) fn free_list_bytes(&self) -> u64 {
+        self.free_list_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn cas_total_used(&self, delta: i64, bytes: u64, include_free_list: bool) -> Option<i64> {
         if self.total_budget == u64::MAX {
             return Some(
                 self.total_used
@@ -393,7 +404,16 @@ impl SharedMemoryLedger {
         }
         let mut cur = self.total_used.load(Ordering::Relaxed);
         loop {
-            if clamp_non_neg(cur).saturating_add(bytes) > self.total_budget {
+            let free_bytes = if include_free_list {
+                self.free_list_bytes.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if clamp_non_neg(cur)
+                .saturating_add(bytes)
+                .saturating_add(free_bytes)
+                > self.total_budget
+            {
                 return None;
             }
             let next = cur.checked_add(delta)?;
@@ -455,7 +475,7 @@ impl SharedMemoryLedger {
                 }
             }
         };
-        let Some(after_total) = self.cas_total_used(delta, bytes) else {
+        let Some(after_total) = self.cas_total_used(delta, bytes, false) else {
             slot.fetch_sub(delta, Ordering::Relaxed);
             return Err(PreclaimError::BudgetExhausted);
         };
@@ -521,7 +541,7 @@ impl SharedMemoryLedger {
         let Ok(delta) = i64::try_from(bytes) else {
             return Err(PreclaimError::BudgetExhausted);
         };
-        let Some(after_total) = self.cas_total_used(delta, bytes) else {
+        let Some(after_total) = self.cas_total_used(delta, bytes, false) else {
             return Err(PreclaimError::BudgetExhausted);
         };
         let after_nc = self
