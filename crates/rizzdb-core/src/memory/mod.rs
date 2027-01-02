@@ -971,16 +971,10 @@ impl MemoryManager {
             && self.used(MemoryClass::Cache) > 0
             && self.total_used().saturating_add(bytes) > self.total_budget;
         if soft_exceeded || class == MemoryClass::Cache || cache_reclaimable {
-            let mut trimmed = {
-                #[cfg(feature = "std")]
-                {
-                    self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded)
-                }
-                #[cfg(not(feature = "std"))]
-                {
-                    0usize
-                }
-            };
+            #[cfg(feature = "std")]
+            let mut trimmed = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
+            #[cfg(not(feature = "std"))]
+            let trimmed = 0usize;
             let had_hook = self.has_reclaim_hook();
             if had_hook {
                 self.reclaim_with_pressure(if soft_exceeded || cache_reclaimable {

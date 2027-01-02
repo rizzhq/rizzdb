@@ -1457,7 +1457,7 @@ impl MemoryArbitrator {
         count.saturating_mul(self.slab_bytes)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(super) fn free_list_slabs_atomic(&self) -> usize {
         self.free_list_count.load(Ordering::Acquire)
     }
