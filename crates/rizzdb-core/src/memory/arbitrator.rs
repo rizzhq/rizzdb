@@ -1457,6 +1457,11 @@ impl MemoryArbitrator {
         count.saturating_mul(self.slab_bytes)
     }
 
+    #[cfg(test)]
+    pub(super) fn free_list_slabs_atomic(&self) -> usize {
+        self.free_list_count.load(Ordering::Acquire)
+    }
+
     /// Claims one physical 128 KiB cache slab atomically within `cache_target_bytes`,
     /// `MemoryClass::Cache`, and `total_budget_bytes` without inflating `total_used` on rejection.
     pub fn try_claim_cache_slab(&self) -> Result<Slab, OutOfMemory> {
@@ -1624,6 +1629,9 @@ impl MemoryArbitrator {
             let cache_before = self.ledger.used(MemoryClass::Cache);
             self.ledger.reclaims.fetch_add(1, Ordering::Relaxed);
             hook();
+            if soft_exceeded || self.ledger.soft_limit_exceeded(sz) {
+                let _ = self.trim_free_list();
+            }
             match self.ledger.preclaim_arb_non_cache(sz) {
                 Ok(pair) => return Ok(pair),
                 Err(PreclaimError::InjectedFailure) => return Err(OutOfMemory),

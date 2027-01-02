@@ -882,6 +882,10 @@ impl MemoryManager {
     /// `ADR-0121`).
     pub fn reclaim_for_soft_limit(&self, needed_bytes: u64) {
         self.reclaim_with_pressure(needed_bytes);
+        #[cfg(feature = "std")]
+        {
+            let _ = self.arbitrator.trim_free_list();
+        }
     }
 
     /// Directly sheds up to `shed_bytes` from evictable caches via the registered reclaim hook,
@@ -929,6 +933,17 @@ impl MemoryManager {
             };
             self.ledger.reclaims.fetch_add(1, Ordering::Relaxed);
             hook();
+            let _ = self.arbitrator.trim_free_list();
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[inline]
+    fn trim_free_list_if_soft_exceeded(&self, bytes: u64, already_soft: bool) -> usize {
+        if already_soft || self.soft_limit_exceeded(bytes) {
+            self.arbitrator.trim_free_list()
+        } else {
+            0
         }
     }
 
@@ -956,12 +971,10 @@ impl MemoryManager {
             && self.used(MemoryClass::Cache) > 0
             && self.total_used().saturating_add(bytes) > self.total_budget;
         if soft_exceeded || class == MemoryClass::Cache || cache_reclaimable {
-            let trimmed = {
+            let mut trimmed = {
                 #[cfg(feature = "std")]
-                if soft_exceeded {
-                    self.arbitrator.trim_free_list()
-                } else {
-                    0
+                {
+                    self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded)
                 }
                 #[cfg(not(feature = "std"))]
                 {
@@ -975,6 +988,11 @@ impl MemoryManager {
                 } else {
                     0
                 });
+                #[cfg(feature = "std")]
+                {
+                    trimmed = trimmed
+                        .saturating_add(self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded));
+                }
             }
             return had_hook || trimmed > 0;
         }
@@ -1015,11 +1033,7 @@ impl MemoryManager {
         }
         #[cfg(feature = "std")]
         {
-            let trimmed = if soft_exceeded {
-                self.arbitrator.trim_free_list()
-            } else {
-                0
-            };
+            let trimmed = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
             let Some(hook) = self.ledger.reclaim_hook.get() else {
                 return trimmed > 0 && retry();
             };
@@ -1093,6 +1107,9 @@ impl MemoryManager {
                     };
                     hook();
                 }
+                // Slabs evicted by `hook()` return to `arbitrator.free_pool` (still heap-allocated);
+                // trim them back to the OS allocator before re-checking `soft_process_limit`.
+                let _ = self.trim_free_list_if_soft_exceeded(bytes, soft_exceeded);
                 #[cfg(feature = "testing")]
                 let trips_before_attempt = self.ledger.oom_failpoint.trips();
                 if retry() {
@@ -2507,6 +2524,74 @@ mod tests {
         assert_eq!(mgr.total_used(), 0);
         assert_eq!(mgr.slab_non_cache_used(), 0);
         assert_eq!(arb.snapshot().total_used_bytes, 0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn soft_process_limit_trims_free_pool_after_reclaim_hook() {
+        let slab = DEFAULT_SLAB_BYTES as u64;
+        let budget = 8 * slab;
+        let shares = MemoryShares::from_budget(budget)
+            .with_cache(4 * slab)
+            .with_query(4 * slab);
+        let mgr = MemoryManager::with_shares(budget, shares);
+        let arb = mgr.arbitrator();
+
+        // Simulate a warm slab cache holding 2 physical slabs; when evicted, slabs return to
+        // `arb.free_pool` and stay heap-allocated until `trim_free_list()` releases them.
+        let held_slabs: Arc<std::sync::Mutex<Vec<Slab>>> = Arc::new(std::sync::Mutex::new(vec![
+            arb.try_claim_cache_slab().expect("slab 1"),
+            arb.try_claim_cache_slab().expect("slab 2"),
+        ]));
+        let held_count = Arc::new(AtomicU64::new(2));
+        assert_eq!(arb.snapshot().free_list_slabs, 0);
+
+        {
+            let count = Arc::clone(&held_count);
+            let arb_hook = Arc::clone(arb);
+            mgr.set_process_allocated_hook(Arc::new(move || {
+                let cache_n = count.load(Ordering::Acquire);
+                let free_n = arb_hook.free_list_slabs_atomic() as u64;
+                (cache_n + free_n) * slab
+            }));
+        }
+        {
+            let held = Arc::clone(&held_slabs);
+            let count = Arc::clone(&held_count);
+            let arb_hook = Arc::clone(arb);
+            mgr.set_reclaim_hook(Arc::new(move || {
+                let evicted: Vec<Slab> = held.lock().unwrap().drain(..).collect();
+                count.store(0, Ordering::Release);
+                for s in evicted {
+                    arb_hook.return_cache_slab(s);
+                }
+            }));
+        }
+
+        // Soft limit equals the 2 currently warm cache slabs; any additional 1-slab claim must
+        // evict the cache slabs AND trim `free_pool` before retrying admission.
+        mgr.set_soft_process_limit(2 * slab);
+
+        let guard = mgr
+            .try_reserve(MemoryClass::Query, slab)
+            .expect("try_reserve must trim post-hook free_pool under soft_process_limit");
+        assert_eq!(arb.snapshot().free_list_slabs, 0);
+        assert!(arb.snapshot().slabs_trimmed_to_os >= 2);
+        drop(guard);
+
+        // Repeat the same scenario for `MemoryArbitrator::try_claim_work_slab`.
+        {
+            let mut h = held_slabs.lock().unwrap();
+            h.push(arb.try_claim_cache_slab().expect("slab 3"));
+            h.push(arb.try_claim_cache_slab().expect("slab 4"));
+            held_count.store(2, Ordering::Release);
+        }
+        let work = arb
+            .try_claim_work_slab()
+            .expect("try_claim_work_slab must trim post-hook free_pool under soft_process_limit");
+        assert_eq!(arb.snapshot().free_list_slabs, 0);
+        drop(work);
+        let _ = arb.trim_free_list();
     }
 
     #[cfg(feature = "std")]
