@@ -988,4 +988,63 @@ fn staged_alter_sequence_preserves_non_transactional_advances() {
             "rolling back RESTART savepoint must re-enable commit-time rebase"
         );
     }
+
+    // 5. Multiple non-restarting ALTER SEQUENCE ops after a local nextval must keep tracking
+    // local advances so a concurrent nextval still fails with WriteConflict (no duplicate/rewind).
+    {
+        let mut tx_a = e.begin();
+        let mut alt1 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt1.increment = 5;
+        tx_a.alter_sequence(alt1).unwrap();
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 18);
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 23);
+
+        // Second & third metadata-only ALTERs absorb and preserve the local advance.
+        let mut alt2 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt2.max_value = 10_000;
+        tx_a.alter_sequence(alt2).unwrap();
+        let mut alt3 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt3.cache = 8;
+        tx_a.alter_sequence(alt3).unwrap();
+        assert_eq!(tx_a.sequence_def(&seq_name).unwrap().last_value, 23);
+
+        let tx_b = e.begin();
+        assert_eq!(tx_b.advance_sequence(&seq_name).unwrap(), 14);
+        tx_b.commit().unwrap();
+
+        assert!(
+            matches!(tx_a.commit(), Err(Error::WriteConflict { .. })),
+            "multi-ALTER sequence with absorbed local advance must conflict with concurrent nextval"
+        );
+    }
+    // Verify tx_b's committed value (14) was preserved monotonically.
+    {
+        let tx = e.begin();
+        assert_eq!(tx.advance_sequence(&seq_name).unwrap(), 15);
+    }
+
+    // 6. Without concurrent advances, multiple non-restarting ALTERs after a local advance
+    // preserve the local value monotonically across commit.
+    {
+        let mut tx_a = e.begin();
+        let mut alt1 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt1.increment = 5;
+        tx_a.alter_sequence(alt1).unwrap();
+        assert_eq!(tx_a.advance_sequence(&seq_name).unwrap(), 20);
+        let mut alt2 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt2.max_value = 20_000;
+        tx_a.alter_sequence(alt2).unwrap();
+        let mut alt3 = (*tx_a.sequence_def(&seq_name).unwrap()).clone();
+        alt3.cache = 1;
+        tx_a.alter_sequence(alt3).unwrap();
+        tx_a.commit().unwrap();
+    }
+    {
+        let tx = e.begin();
+        assert_eq!(
+            tx.advance_sequence(&seq_name).unwrap(),
+            25,
+            "absorbed local advance must survive subsequent metadata-only ALTERs"
+        );
+    }
 }

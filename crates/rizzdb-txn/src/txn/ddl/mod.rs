@@ -105,6 +105,11 @@ pub(crate) struct StagedCatalog {
     /// from the live committed catalog; commit-time rebase checks for concurrent `value_only`
     /// advances strictly after this version.
     pub(crate) staged_seq_seeded_ver: BTreeMap<rizzdb_core::SequenceId, CatalogVersion>,
+    /// Existing sequences whose transaction-local `nextval`/`setval` override was absorbed into a
+    /// subsequent non-restarting `AlterSequence` (explicit `ALTER SEQUENCE` or implicit metadata
+    /// remap on `ALTER TABLE RENAME`/rewrite); must still trigger `WriteConflict` if a concurrent
+    /// session also advanced the sequence before commit.
+    pub(crate) staged_seq_locally_advanced: BTreeSet<rizzdb_core::SequenceId>,
     /// External FK parent tables resolved at the exact step each `VALIDATE CONSTRAINT` op ran
     /// (immune to subsequent `RENAME CONSTRAINT` / `RENAME TABLE` / `RENAME COLUMN` in the same
     /// transaction).
@@ -164,6 +169,8 @@ pub(crate) struct DdlUndoMark {
     added_restarted_seq: Option<rizzdb_core::SequenceId>,
     /// Previous `staged_seq_seeded_ver` entry overwritten by this DDL op (restored on undo).
     prev_seq_seeded_ver: Option<(rizzdb_core::SequenceId, Option<CatalogVersion>)>,
+    /// Sequence newly added to `staged_seq_locally_advanced` by this DDL op (removed on undo).
+    added_locally_advanced_seq: Option<rizzdb_core::SequenceId>,
 }
 
 impl<'e> Txn<'e> {
@@ -326,6 +333,11 @@ impl<'e> Txn<'e> {
                 new_seeded.insert(sid.remap_staged(base_s).ok_or_else(overflow)?, ver);
             }
             staged.staged_seq_seeded_ver = new_seeded;
+            let mut new_locally_adv = BTreeSet::new();
+            for sid in std::mem::take(&mut staged.staged_seq_locally_advanced) {
+                new_locally_adv.insert(sid.remap_staged(base_s).ok_or_else(overflow)?);
+            }
+            staged.staged_seq_locally_advanced = new_locally_adv;
             for t in &mut staged.validated_fk_parents {
                 *t = t.remap_staged(base_t).ok_or_else(overflow)?;
             }
@@ -555,6 +567,7 @@ impl<'e> Txn<'e> {
                 )),
                 staged_seq_restarted: BTreeSet::new(),
                 staged_seq_seeded_ver: BTreeMap::new(),
+                staged_seq_locally_advanced: BTreeSet::new(),
                 validated_fk_parents: Vec::new(),
             }));
         }
@@ -602,6 +615,7 @@ impl<'e> Txn<'e> {
             removed_seq_overrides: Vec::new(),
             added_restarted_seq: None,
             prev_seq_seeded_ver: None,
+            added_locally_advanced_seq: None,
         }
     }
 
@@ -674,6 +688,9 @@ impl<'e> Txn<'e> {
         if let Some(sid) = mark.added_restarted_seq {
             s.staged_seq_restarted.remove(&sid);
         }
+        if let Some(sid) = mark.added_locally_advanced_seq {
+            s.staged_seq_locally_advanced.remove(&sid);
+        }
         if let Some((sid, prev_ver)) = mark.prev_seq_seeded_ver {
             match prev_ver {
                 Some(v) => {
@@ -740,7 +757,9 @@ pub(super) fn finalize_staged_sequence_ops(
         if !catalog.sequence_had_value_only_advance_since(def.id, since) {
             continue;
         }
-        if local_override_ids.contains(&def.id) {
+        if local_override_ids.contains(&def.id)
+            || staged.staged_seq_locally_advanced.contains(&def.id)
+        {
             // Both this transaction (post-ALTER) and a concurrent session advanced the same
             // sequence; abort with SQLSTATE 40001 rather than silently dropping either advance.
             return Err(Error::WriteConflict {

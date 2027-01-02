@@ -372,9 +372,9 @@ impl<'e> Txn<'e> {
                         created_lsm_tables.push(def.id);
                     }
                     for idx_def in indexes {
-                        if let Err(e) = table.sink.index_added(idx_def, def, cat_ts) {
+                        if table.sink.index_added(idx_def, def, cat_ts).is_err() {
                             engine.close.poison();
-                            return (Err(e), Some(trace));
+                            return (Err(Error::CommitOutcomeUnknown), Some(trace));
                         }
                         table.sink.index_backfilled(idx_def.id);
                         table.sink.set_index_complete(idx_def.id);
@@ -410,11 +410,13 @@ impl<'e> Txn<'e> {
                     let is_created = staged.created_tables.contains(&idx_def.table);
                     match &idx_def.kind {
                         IndexKind::Ordered { .. } => {
-                            if let Err(e) =
-                                table_handle.sink.index_added(idx_def, &table_def, cat_ts)
+                            if table_handle
+                                .sink
+                                .index_added(idx_def, &table_def, cat_ts)
+                                .is_err()
                             {
                                 engine.close.poison();
-                                return (Err(e), Some(trace));
+                                return (Err(Error::CommitOutcomeUnknown), Some(trace));
                             }
                             if is_created {
                                 table_handle.sink.index_backfilled(idx_def.id);
