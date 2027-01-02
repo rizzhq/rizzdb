@@ -10,7 +10,7 @@ Usage:
   scripts/setup-devbox.py --with-cache    # also install zstd and hydrate CI-warmed Cargo cache
   scripts/setup-devbox.py --check         # exit 0 if all prerequisites are present, 1 otherwise
   scripts/setup-devbox.py --dry-run       # print commands without executing
-  scripts/setup-devbox.py --with-lints    # also install ruff and shellcheck-py
+  scripts/setup-devbox.py --with-lints    # also install pinned ruff
   scripts/setup-devbox.py --with-kani     # also install and set up kani-verifier (CBMC)
 """
 
@@ -46,7 +46,7 @@ COMPAT_PYTHON_MODULES: tuple[str, ...] = (
     "alembic",
     "pytest",
 )
-LINT_PYTHON_PACKAGES: tuple[str, ...] = ("ruff==0.16.9", "shellcheck-py")
+LINT_PYTHON_PACKAGES: tuple[str, ...] = ("ruff==0.16.9",)
 
 
 def missing_items(
@@ -211,7 +211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--with-lints",
         action="store_true",
-        help="Also install script lint tools (ruff==0.16.9, shellcheck-py).",
+        help="Also install pinned script lint tools (ruff==0.16.9).",
     )
     p.add_argument(
         "--with-cache",

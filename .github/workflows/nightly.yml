@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   # Build the shared `release-checked` nextest archive and `rizzdb-server` binary once so
-  # `full`/`lsm-tiny`/`storage-column` and `pg-drivers`/`blackbox`/`pg-compat`/`orm-compat` avoid
+  # `full`/`lsm-tiny`/`storage-column` and `blackbox`/`pg-compat`/`orm-compat` avoid
   # duplicate compilation.
   build-artifacts:
     runs-on: ubuntu-latest
@@ -222,24 +222,6 @@ jobs:
           --first-seed "$(( (GITHUB_RUN_NUMBER - 1) * 10 + 1 ))"
           --seeds 10
           --ops 100000
-
-  # Real PostgreSQL drivers (psycopg v3, tokio-postgres, sqlx) over TCP and TLS against
-  # the shared `rizzdb-server` binary.
-  pg-drivers:
-    needs: [build-artifacts]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          name: rizzdb-server-bin
-          path: target/release-checked
-      - run: chmod +x target/release-checked/rizzdb-server
-      - name: Install psycopg v3
-        run: python3 -m pip install --quiet "psycopg[binary]>=3.2" "psycopg_pool>=3.2"
-      - name: Run psycopg, tokio-postgres, and sqlx E2E tests
-        run: python3 scripts/test-pg-drivers.py --server-bin target/release-checked/rizzdb-server
 
   # Black-box scenarios a real server process needs (fd exhaustion, RSS bounds, SIGKILL during
   # DDL, bit flips on disk, a full file system) against the shared `rizzdb-server` binary.

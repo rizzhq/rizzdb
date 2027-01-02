@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""Lints the repository's scripts: `bash -n` and `shellcheck` on every `scripts/**/*.sh`
-(skipped when none is left), and no tracked shell file beyond the listed entry shims;
-`ruff check`, `ruff format --check`, and a byte-compile (into a temporary directory, nothing
-written beside the sources) on every `scripts/**/*.py`, the bench gateway's included; then every
-`*_test.py` unit test under `scripts/tests/`. A missing tool is an error, never a silent skip.
-Run it when `scripts/` changes (CI: `.github/workflows/scripts.yml`).
+"""Lints the repository's scripts and GitHub Actions workflows:
+- rejects any tracked `*.sh` shell scripts (policy: write scripts in Python, or Rust in `tools/xtask`),
+- runs `ruff check`, `ruff format --check`, and byte-compilation on every `scripts/**/*.py`,
+- validates YAML syntax on `.github/workflows/` and `.github/actions/`, plus inline Python heredocs,
+- runs every `*_test.py` unit test under `scripts/tests/`.
 
-CHECK_SCRIPTS_SKIP_SHELLCHECK=1 runs everything but `shellcheck` and ends with the line
-`shellcheck: SKIPPED`; it is the only way to pass without the tool, and a claim resting on
-such a run says "shellcheck not run".
+Run it when `scripts/` or `.github/` changes (CI: `.github/workflows/scripts.yml`).
 """
 
 from __future__ import annotations
@@ -26,11 +23,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALL = "pip install ruff shellcheck-py"
-# The only shell files the repository may track: entry points something outside the repository
-# executes by path. Each only starts a program and stays short.
-SHELL_SHIMS: set[str] = set()
-SHIM_MAX_LINES = 40
+INSTALL = "pip install ruff==0.16.9"
 SLOW_SCRIPT_TEST_SECONDS = 1.0
 HEREDOC_START_RE = re.compile(r"\bpython3\b[^\n]*<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*$")
 
@@ -53,47 +46,46 @@ def extract_workflow_python_heredocs(workflows_dir: Path) -> list[tuple[Path, in
                 i += 1
                 continue
             marker = m.group(2)
-            start_line = i + 2  # 1-indexed first line of the Python body
-            i += 1
+            start_line = i + 2
             body: list[str] = []
+            i += 1
             while i < len(lines) and lines[i].strip() != marker:
                 body.append(lines[i])
                 i += 1
-            if i < len(lines):
-                blocks.append((wf, start_line, textwrap.dedent("\n".join(body)) + "\n"))
+            blocks.append((wf, start_line, textwrap.dedent("\n".join(body)) + "\n"))
             i += 1
     return blocks
 
 
 def check_workflow_python(workflows_dir: Path, cache_dir: str) -> tuple[int, bool]:
-    """Lint (`ruff check`) and byte-compile (`py_compile`) all inline Python heredocs under
+    """Syntax-check and `ruff check` every inline Python heredoc embedded in workflows under
     `workflows_dir`. Returns `(block_count, ok)`."""
     blocks = extract_workflow_python_heredocs(workflows_dir)
     if not blocks:
         return 0, True
     ok = True
-    staged: list[Path] = []
-    stage_dir = Path(cache_dir) / "workflow_python"
-    stage_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[Path] = []
     for idx, (wf, start_line, src) in enumerate(blocks):
-        out = stage_dir / f"{wf.stem}_line{start_line}_{idx}.py"
-        out.write_text(src, encoding="utf-8")
-        staged.append(out)
+        tmp_py = Path(cache_dir) / f"wf_{idx}_{wf.stem}_L{start_line}.py"
+        tmp_py.write_text(src, encoding="utf-8")
+        extracted.append(tmp_py)
         try:
             py_compile.compile(
-                str(out), cfile=os.path.join(cache_dir, f"wf_{idx}.pyc"), doraise=True
+                str(tmp_py),
+                cfile=os.path.join(cache_dir, f"wf_{idx}.pyc"),
+                dfile=f"{wf.name}:{start_line}",
+                doraise=True,
             )
         except py_compile.PyCompileError as e:
             print(e.msg, file=sys.stderr)
             print(
-                f"check-scripts: workflow inline Python py_compile failed: {wf.name}:{start_line}",
+                f"check-scripts: workflow inline Python syntax error: {wf.name}:{start_line}",
                 file=sys.stderr,
             )
             ok = False
     if (
         subprocess.run(
-            ["ruff", "check", "--no-cache", "--config", str(ROOT / "ruff.toml"), *map(str, staged)],
-            check=False,
+            ["ruff", "check", "--no-cache", *map(str, extracted)], check=False
         ).returncode
         != 0
     ):
@@ -169,14 +161,11 @@ def rel(p: Path) -> str:
 
 
 def main() -> int:
-    skip_shellcheck = os.environ.get("CHECK_SCRIPTS_SKIP_SHELLCHECK", "0") == "1"
     failed = False
     py = sys.executable
-    need("bash")
     need("ruff")
 
-    # Policy: keep repository scripts in Python (or tools/xtask for Rust source checks),
-    # with no new shell scripts beyond the listed entry shims.
+    # Policy: keep repository scripts in Python (or tools/xtask for Rust source checks); zero *.sh.
     tracked = subprocess.run(
         ["git", "-C", str(ROOT), "ls-files", "--", "*.sh"],
         check=False,
@@ -187,29 +176,12 @@ def main() -> int:
         print("check-scripts: git ls-files failed", file=sys.stderr)
         failed = True
     for name in tracked.stdout.split():
-        if name not in SHELL_SHIMS:
-            print(
-                f"check-scripts: {name}: a new shell script; write it in Python, or in tools/xtask "
-                "if it reads Rust sources",
-                file=sys.stderr,
-            )
-            failed = True
-        elif len((ROOT / name).read_text(encoding="utf-8").splitlines()) > SHIM_MAX_LINES:
-            print(
-                f"check-scripts: {name}: a shim has at most {SHIM_MAX_LINES} lines", file=sys.stderr
-            )
-            failed = True
-    shell_files = sorted(p for p in (ROOT / "scripts").rglob("*.sh") if p.is_file())
-    if shell_files:
-        if not skip_shellcheck:
-            need("shellcheck")
-        for f in shell_files:
-            if subprocess.run(["bash", "-n", str(f)], check=False).returncode != 0:
-                print(f"check-scripts: bash -n failed: {rel(f)}", file=sys.stderr)
-                failed = True
-        print(f"check-scripts: bash -n on {len(shell_files)} scripts")
-    else:
-        print("check-scripts: no shell scripts under scripts/; bash -n and shellcheck skipped")
+        print(
+            f"check-scripts: {name}: shell scripts are disallowed; write it in Python, or in "
+            "tools/xtask if it reads Rust sources",
+            file=sys.stderr,
+        )
+        failed = True
 
     # Every Python file under scripts/, at any depth, so a new directory is linted too.
     python_files = sorted(p for p in (ROOT / "scripts").rglob("*.py") if p.is_file())
@@ -266,14 +238,18 @@ def main() -> int:
         def run_test(script: Path) -> tuple[Path, int, float, str, str]:
             t0 = time.monotonic()
             proc = subprocess.run(
-                [py, str(script)], env=env, capture_output=True, text=True, check=False
+                [py, str(script)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
             return script, proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
 
-        test_files = sorted((ROOT / "scripts" / "tests").glob("*_test.py"))
-        workers = max(1, min(len(test_files), os.cpu_count() or 2))
+        test_scripts = sorted((ROOT / "scripts/tests").glob("*_test.py"))
+        workers = max(1, min(len(test_scripts), os.cpu_count() or 4))
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(run_test, test_files))
+            results = list(pool.map(run_test, test_scripts))
 
         slow: list[tuple[str, float]] = []
         for script, rc, elapsed, out, err in results:
@@ -297,26 +273,12 @@ def main() -> int:
                 f"({items}) — prefer in-process unit tests (docs/internals/testing.md)"
             )
 
-    if skip_shellcheck:
-        if failed:
-            print("check-scripts: failed", file=sys.stderr)
-            print("shellcheck: SKIPPED")
-            return 1
-        print("check-scripts: ok")
-        print("shellcheck: SKIPPED")
-        return 0
-    if (
-        shell_files
-        and subprocess.run(["shellcheck", *map(str, shell_files)], check=False).returncode != 0
-    ):
-        print("check-scripts: shellcheck failed", file=sys.stderr)
-        failed = True
     if failed:
         print("check-scripts: failed", file=sys.stderr)
         return 1
-    print(f"check-scripts: ok (shellcheck on {len(shell_files)} scripts)")
+    print("check-scripts: ok")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

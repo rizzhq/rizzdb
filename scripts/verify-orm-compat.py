@@ -28,25 +28,30 @@ import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Self
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.harness import LiveServer, build_debug_server, default_server_bin, free_port, wait_port
+
 ALL_SUITES = (
     "sqlalchemy-upstream",
     "sqlalchemy-orm",
     "alembic",
     "drizzle",
     "sqlx",
+    "tokio-postgres",
     "pgx",
     "psql",
     "psycopg",
+    "tls-auth-metrics",
 )
 
 
@@ -58,62 +63,6 @@ class SuiteResult:
     failed: int = 0
     duration_s: float = 0.0
     notes: list[str] = field(default_factory=list)
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def wait_port(host: str, port: int, timeout_s: float = 15.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.2):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError(f"rizzdb-server did not listen on {host}:{port} within {timeout_s}s")
-
-
-class LiveServer:
-    """Context manager running an isolated `rizzdb-server` instance on a free loopback port."""
-
-    def __init__(self, server_bin: Path) -> None:
-        self.server_bin = server_bin
-        self._tmp: tempfile.TemporaryDirectory[str] | None = None
-        self._proc: subprocess.Popen[str] | None = None
-        self.port: int = 0
-
-    def __enter__(self) -> Self:
-        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-orm-srv-")
-        self.port = free_port()
-        self._proc = subprocess.Popen(
-            [
-                str(self.server_bin),
-                "--data",
-                self._tmp.name,
-                "--listen",
-                f"127.0.0.1:{self.port}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        wait_port("127.0.0.1", self.port)
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        if self._proc is not None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        if self._tmp is not None:
-            self._tmp.cleanup()
 
 
 def run_sqlalchemy_upstream(server_bin: Path) -> SuiteResult:
@@ -1488,14 +1437,6 @@ def run_psycopg(server_bin: Path) -> SuiteResult:
     return res
 
 
-def default_server_bin(root: Path = ROOT) -> Path:
-    for rel in ("target/debug/rizzdb-server", "target/release/rizzdb-server"):
-        cand = root / rel
-        if cand.is_file():
-            return cand
-    return root / "target" / "release" / "rizzdb-server"
-
-
 def run_alembic(server_bin: Path) -> SuiteResult:
     """Run the frozen Alembic held-out migration workflow (`tests/held_out/alembic/`)."""
     res = SuiteResult(name="alembic")
@@ -1749,15 +1690,370 @@ def run_pgx(server_bin: Path) -> SuiteResult:
     return res
 
 
-def build_debug_server() -> Path | None:
-    """Build debug `rizzdb-server` so local runs never test a stale binary."""
-    cmd = ["cargo", "build", "-p", "rizzdb-server", "--bin", "rizzdb-server"]
-    print(f"verify-orm-compat: building rizzdb-server: {' '.join(cmd)}", file=sys.stderr)
-    res = subprocess.run(cmd, cwd=ROOT, check=False)
-    if res.returncode != 0:
-        print("verify-orm-compat: rizzdb-server build failed", file=sys.stderr)
-        return None
-    return ROOT / "target" / "debug" / "rizzdb-server"
+def _generate_test_certs(cert_dir: Path) -> tuple[Path, Path, Path]:
+    ca_key, ca_cert = cert_dir / "ca.key", cert_dir / "ca.crt"
+    srv_key, srv_csr, srv_cert = (
+        cert_dir / "server.key",
+        cert_dir / "server.csr",
+        cert_dir / "server.crt",
+    )
+    ext_file = cert_dir / "server.ext"
+    ext_file.write_text(
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage=digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_cert),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=RizzDB Test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-subj",
+            "/CN=localhost",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_cert),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_cert),
+            "-days",
+            "1",
+            "-extfile",
+            str(ext_file),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return ca_cert, srv_cert, srv_key
+
+
+def run_tls_auth_metrics(server_bin: Path) -> SuiteResult:
+    """Verify --require-tls, sslmode=verify-full, password auth, poolers, BACKUP TO, and /metrics."""
+    res = SuiteResult(name="tls-auth-metrics")
+    t0 = time.monotonic()
+    if shutil.which("openssl") is None:
+        res.skipped = 1
+        res.notes.append("skipped: openssl not found on PATH")
+        res.duration_s = time.monotonic() - t0
+        return res
+    try:
+        import psycopg
+        from psycopg_pool import ConnectionPool
+    except ImportError as exc:
+        res.skipped = 1
+        res.notes.append(f"skipped: missing dependency ({exc})")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="rizzdb-tls-e2e-") as td:
+        root = Path(td)
+        cert_dir, backup_dir = root / "certs", root / "backup"
+        cert_dir.mkdir()
+        backup_dir.mkdir()
+        ca_cert, srv_cert, srv_key = _generate_test_certs(cert_dir)
+        metrics_port = free_port()
+        extra = (
+            "--user",
+            "rizz",
+            "--tls-cert",
+            str(srv_cert),
+            "--tls-key",
+            str(srv_key),
+            "--require-tls",
+            "--backup-root",
+            str(backup_dir),
+            "--allow-maintenance",
+            "--metrics-listen",
+            f"127.0.0.1:{metrics_port}",
+            "--idle-in-txn-timeout-secs",
+            "10",
+        )
+        try:
+            with LiveServer(
+                server_bin, extra_args=extra, env={"RIZZDB_PASSWORD": "secret-password"}
+            ) as srv:
+                wait_port("127.0.0.1", metrics_port, label="metrics")
+                # 1. Plaintext rejected under --require-tls.
+                try:
+                    with psycopg.connect(
+                        host="127.0.0.1",
+                        port=srv.port,
+                        user="rizz",
+                        password="secret-password",
+                        dbname="rizzdb",
+                        sslmode="disable",
+                    ):
+                        raise AssertionError("plaintext connection should have been rejected")
+                except psycopg.OperationalError as exc:
+                    assert "TLS" in str(exc) or "required" in str(exc), f"unexpected error: {exc}"
+                res.passed += 1
+
+                # 2. Wrong password rejected over TLS verify-full.
+                try:
+                    with psycopg.connect(
+                        host="localhost",
+                        port=srv.port,
+                        user="rizz",
+                        password="wrong-password",
+                        dbname="rizzdb",
+                        sslmode="verify-full",
+                        sslrootcert=str(ca_cert),
+                    ):
+                        raise AssertionError("wrong password should have been rejected")
+                except psycopg.OperationalError as exc:
+                    assert "password authentication failed" in str(exc), f"unexpected error: {exc}"
+                res.passed += 1
+
+                # 3. Valid TLS verify-full: prepared binary/text, IF NOT EXISTS, BACKUP TO, rollback recovery.
+                conninfo = (
+                    f"host=localhost port={srv.port} user=rizz password=secret-password dbname=rizzdb "
+                    f"sslmode=verify-full sslrootcert={ca_cert} application_name=pool-e2e"
+                )
+                with psycopg.connect(conninfo, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        ddl = (
+                            "CREATE TABLE IF NOT EXISTS order_lines ("
+                            "id INT PRIMARY KEY, cat TEXT NOT NULL, qty INT NOT NULL, "
+                            "unit_price INT NOT NULL, discount FLOAT, paid BOOL NOT NULL)"
+                        )
+                        cur.execute(ddl)
+                        cur.execute(ddl)
+                        cur.execute("CREATE INDEX IF NOT EXISTS idx_ol_cat ON order_lines (cat)")
+                        cur.execute("CREATE INDEX IF NOT EXISTS idx_ol_cat ON order_lines (cat)")
+                        for row in (
+                            (1, "books", 2, 500, 0.1, True),
+                            (2, "books", 3, 200, None, True),
+                            (3, "games", 1, 1200, 0.25, False),
+                        ):
+                            cur.execute(
+                                "INSERT INTO order_lines VALUES (%s,%s,%s,%s,%s,%s)",
+                                row,
+                                prepare=True,
+                            )
+                        cur.execute(
+                            "SELECT id, cat, discount, paid FROM order_lines WHERE id = %s",
+                            (2,),
+                            prepare=True,
+                            binary=True,
+                        )
+                        assert cur.fetchone() == (2, "books", None, True)
+                        cur.execute(f"BACKUP TO '{backup_dir}'")
+                        report = cur.fetchone()
+                        assert report is not None and len(report) == 4 and report[3] > 0
+                    conn.autocommit = False
+                    with conn.cursor() as cur:
+                        try:
+                            cur.execute("SELECT * FROM does_not_exist")
+                            raise AssertionError("expected error on missing table")
+                        except psycopg.Error:
+                            conn.rollback()
+                        cur.execute("SELECT COUNT(*) FROM order_lines")
+                        assert cur.fetchone() == (3,)
+                    conn.commit()
+                res.passed += 1
+
+                # 4. ConnectionPool reset (DISCARD ALL), RESET ALL, DEALLOCATE ALL, LISTEN 0A000, streaming.
+                with ConnectionPool(
+                    conninfo=conninfo,
+                    min_size=2,
+                    max_size=4,
+                    reset=lambda c: c.execute("DISCARD ALL"),
+                    kwargs={"autocommit": True},
+                ) as pool:
+                    with pool.connection() as conn:
+                        assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+                        conn.execute("SET application_name = 'worker-a'")
+                        conn.execute("RESET ALL")
+                        assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+                        conn.execute("SET application_name = 'dirty'")
+                        conn.execute("DEALLOCATE ALL")
+                        for sql in ("LISTEN ch", "UNLISTEN *"):
+                            try:
+                                conn.execute(sql)
+                                raise AssertionError(f"{sql} should fail with 0A000")
+                            except psycopg.errors.FeatureNotSupported:
+                                pass
+                        conn.execute(
+                            "CREATE TABLE stream_t (id INT PRIMARY KEY, payload TEXT NOT NULL)"
+                        )
+                        payload = "x" * 256
+                        vals = ",".join(f"({i}, '{payload}')" for i in range(1, 1501))
+                        conn.execute(f"INSERT INTO stream_t VALUES {vals}")
+                    with pool.connection() as conn:
+                        assert conn.execute("SHOW application_name").fetchone() == ("pool-e2e",)
+                        assert (
+                            sum(1 for _ in conn.execute("SELECT id, payload FROM stream_t")) == 1500
+                        )
+                res.passed += 1
+
+                # 5. Prometheus /metrics reports expected counters including 2 auth failures.
+                with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/metrics") as resp:
+                    assert resp.status == 200
+                    body = resp.read().decode("utf-8")
+                    for metric in (
+                        "rizzdb_wal_appended_bytes_total",
+                        "rizzdb_wal_retained_bytes",
+                        "rizzdb_gc_passes_total",
+                        "rizzdb_server_queries_total",
+                        "rizzdb_server_auth_failures_total 2",
+                    ):
+                        assert metric in body, f"missing metric: {metric}"
+                res.passed += 1
+        except Exception as exc:  # noqa: BLE001
+            res.failed += 1
+            res.notes.append(f"tls-auth-metrics failed: {exc}")
+    res.duration_s = time.monotonic() - t0
+    return res
+
+
+TOKIO_PG_CARGO_TOML = """\
+[package]
+name = "rizzdb-tokio-pg-e2e"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio-postgres = "0.7"
+"""
+
+TOKIO_PG_MAIN_RS = r"""
+use tokio_postgres::NoTls;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let port: u16 = std::env::args().nth(1).expect("port arg").parse()?;
+    let conn_str = format!("host=127.0.0.1 port={port} user=rizz password=secret-password dbname=rizzdb");
+    let (mut client, connection) = tokio_postgres::connect(&conn_str, NoTls).await?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("tokio-postgres connection error: {e}");
+        }
+    });
+    client.batch_execute(
+        "CREATE TABLE IF NOT EXISTS rust_items (\
+            id INT PRIMARY KEY, name TEXT NOT NULL, qty INT NOT NULL, \
+            price INT NOT NULL, rating FLOAT, active BOOL NOT NULL)"
+    ).await?;
+    let ins = client.prepare("INSERT INTO rust_items VALUES ($1, $2, $3, $4, $5, $6)").await?;
+    client.execute(&ins, &[&1_i32, &"keyboard", &2_i32, &8000_i32, &Some(4.8_f64), &true]).await?;
+    client.execute(&ins, &[&2_i32, &"mouse", &3_i32, &2500_i32, &None::<f64>, &false]).await?;
+    let sel = client.prepare("SELECT id, name, rating, active FROM rust_items WHERE id = $1").await?;
+    let row = client.query_one(&sel, &[&1_i32]).await?;
+    assert_eq!((row.get::<_, i32>(0), row.get::<_, String>(1), row.get::<_, Option<f64>>(2), row.get::<_, bool>(3)),
+               (1, "keyboard".to_string(), Some(4.8), true));
+    let row2 = client.query_one(&sel, &[&2_i32]).await?;
+    assert_eq!((row2.get::<_, Option<f64>>(2), row2.get::<_, bool>(3)), (None, false));
+    {
+        let tx = client.transaction().await?;
+        tx.execute(&ins, &[&99_i32, &"ghost", &1_i32, &100_i32, &None::<f64>, &false]).await?;
+        tx.rollback().await?;
+    }
+    assert!(client.query_opt(&sel, &[&99_i32]).await?.is_none());
+    {
+        let tx = client.transaction().await?;
+        assert!(tx.query("SELECT * FROM missing_tbl", &[]).await.is_err());
+        tx.rollback().await?;
+    }
+    let agg_row = client.query_one("SELECT SUM(qty * price) FROM rust_items", &[]).await?;
+    assert_eq!(agg_row.get::<_, i64>(0), 2 * 8000 + 3 * 2500);
+    println!("TOKIO_PG_PASSED=5");
+    Ok(())
+}
+"""
+
+
+def run_tokio_postgres(server_bin: Path) -> SuiteResult:
+    """Verify Rust `tokio-postgres` against `--password-file` auth, binary Extended Query, and txns."""
+    res = SuiteResult(name="tokio-postgres")
+    t0 = time.monotonic()
+    if shutil.which("cargo") is None:
+        res.skipped = 1
+        res.notes.append("skipped: cargo not found on PATH")
+        res.duration_s = time.monotonic() - t0
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="rizzdb-tokio-pg-") as td:
+        root = Path(td)
+        pw_file = root / "server.pw"
+        pw_file.write_text("secret-password\n", encoding="utf-8")
+        proj = root / "harness"
+        (proj / "src").mkdir(parents=True)
+        (proj / "Cargo.toml").write_text(TOKIO_PG_CARGO_TOML, encoding="utf-8")
+        (proj / "src" / "main.rs").write_text(TOKIO_PG_MAIN_RS, encoding="utf-8")
+        env = os.environ.copy()
+        env.pop("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", None)
+        with LiveServer(
+            server_bin, extra_args=("--user", "rizz", "--password-file", str(pw_file))
+        ) as srv:
+            run = subprocess.run(
+                ["cargo", "run", "--quiet", "--", str(srv.port)],
+                cwd=proj,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=240,
+                check=False,
+            )
+            if run.returncode != 0:
+                res.failed = 1
+                res.notes.append(f"tokio-postgres failed:\n{run.stderr[-800:]}")
+            else:
+                m = re.search(r"TOKIO_PG_PASSED=(\d+)", run.stdout)
+                res.passed = int(m.group(1)) if m else 0
+                if res.passed == 0:
+                    res.failed = 1
+                    res.notes.append(f"unexpected tokio-postgres output: {run.stdout}")
+    res.duration_s = time.monotonic() - t0
+    return res
 
 
 def main() -> int:
@@ -1801,7 +2097,7 @@ def main() -> int:
         if args.no_build:
             args.server_bin = default_server_bin()
         else:
-            built = build_debug_server()
+            built = build_debug_server(caller="verify-orm-compat")
             if built is None:
                 return 2
             args.server_bin = built
@@ -1834,12 +2130,16 @@ def main() -> int:
             results.append(run_drizzle(args.server_bin, args.node_modules))
         elif suite == "sqlx":
             results.append(run_sqlx(args.server_bin))
+        elif suite == "tokio-postgres":
+            results.append(run_tokio_postgres(args.server_bin))
         elif suite == "pgx":
             results.append(run_pgx(args.server_bin))
         elif suite == "psql":
             results.append(run_psql(args.server_bin))
         elif suite == "psycopg":
             results.append(run_psycopg(args.server_bin))
+        elif suite == "tls-auth-metrics":
+            results.append(run_tls_auth_metrics(args.server_bin))
 
     if args.require_all:
         for r in results:

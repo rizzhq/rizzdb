@@ -53,10 +53,9 @@ class Skip(Exception):
     """The host cannot run the scenario (not a failure)."""
 
 
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.harness import free_port, port_open
 
 
 def wait_until(cond, timeout: float, what: str, step: float = 0.05):
@@ -67,14 +66,6 @@ def wait_until(cond, timeout: float, what: str, step: float = 0.05):
             return got
         time.sleep(step)
     raise AssertionError(f"timed out after {timeout:.0f} s waiting for {what}")
-
-
-def port_open(port: int) -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-            return True
-    except OSError:
-        return False
 
 
 class Server:

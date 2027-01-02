@@ -58,7 +58,7 @@ flowchart TB
 | **`sql_oracle_harness`** ([`sql_oracle.rs`](../../crates/rizzdb-query/tests/diff/sql_oracle.rs)) | Seed-driven differential sweeps across storage layouts, checkpoints, `ALTER TABLE`, indexes, compaction, and adversarial SQL |
 | **SQLancer & 4-way SQLsmith** ([`sqlancer_oracles.py`](../../scripts/sqlancer_oracles.py)) | *NoREC*, *TLP*, *DQE*, and *4-way compositional SQLsmith* comparing (1) optimized indexed plans, (2) unoptimized/no-index plans, (3) tight-memory forced spill, and (4) live PG 19 over `pgwire` |
 | **Hermitage / Elle & `pg_isolation`** | MVCC Snapshot Isolation anomalies and concurrent DDL/DML schedules against PG semantics |
-| **Drivers & ORMs** ([`test-pg-drivers.py`](../../scripts/test-pg-drivers.py), [`verify-orm-compat.py`](../../scripts/verify-orm-compat.py), [`verify-blackbox.py`](../../scripts/verify-blackbox.py)) | `psql`, `psycopg`, `sqlx`, SQLAlchemy, Alembic, Go `pgx/v5`, Drizzle, frozen held-out corpora ([`held_out/alembic`](../../tests/held_out/alembic), [`held_out/pgx`](../../tests/held_out/pgx), [`held_out_saas_analytics.sql`](../../tests/pg_regress/held_out_saas_analytics.sql)), and black-box fault handling |
+| **Drivers & ORMs** ([`verify-orm-compat.py`](../../scripts/verify-orm-compat.py), [`verify-blackbox.py`](../../scripts/verify-blackbox.py)) | `psql`, `psycopg`, `tokio-postgres`, `sqlx`, TLS/auth/metrics, SQLAlchemy, Alembic, Go `pgx/v5`, Drizzle, frozen held-out corpora ([`held_out/alembic`](../../tests/held_out/alembic), [`held_out/pgx`](../../tests/held_out/pgx), [`held_out_saas_analytics.sql`](../../tests/pg_regress/held_out_saas_analytics.sql)), and black-box fault handling |
 
 ### Memory, Spill, Failpoints, Fuzzing & Static Guardrails
 

@@ -28,6 +28,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -35,26 +36,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import harness as _harness
 
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+free_port = _harness.free_port
 
 
 def wait_port(port: int, proc: subprocess.Popen[bytes], timeout_s: float = 15.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        rc = proc.poll()
-        if rc is not None:
-            raise RuntimeError(f"rizzdb-server exited prematurely with status {rc}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return
-        except OSError:
-            time.sleep(0.005)
-    raise RuntimeError(f"timed out after {timeout_s:.1f}s waiting for rizzdb-server on port {port}")
+    _harness.wait_port(
+        "127.0.0.1", port, timeout_s=timeout_s, label="rizzdb-server", proc=proc, poll_s=0.005
+    )
 
 
 class PgWireClient:

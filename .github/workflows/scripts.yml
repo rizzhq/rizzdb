@@ -1,7 +1,7 @@
 name: Scripts
 
-# Script lint and unit tests: runs when `scripts/` (or this file) changes on `main`,
-# or started by hand. `shellcheck` is preinstalled on `ubuntu-latest`.
+# Script lint and unit tests: runs when `scripts/`, `.github/workflows/`, or `.github/actions/`
+# changes on `main`, or started by hand.
 on:
   push:
     branches: [main]
@@ -9,6 +9,7 @@ on:
       - "ruff.toml"
       - "scripts/**"
       - ".github/workflows/**"
+      - ".github/actions/**"
   workflow_dispatch:
 
 concurrency:
@@ -28,5 +29,4 @@ jobs:
       # ruff the lint was last run with locally (`ruff --version`); raise both together.
       - run: pipx install ruff==0.16.9
       - run: ruff --version
-      - run: shellcheck --version
       - run: scripts/check-scripts.py

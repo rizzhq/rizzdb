@@ -32,17 +32,13 @@ import json
 import math
 import os
 import random
-import shutil
-import signal
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 ALL_SUITES = ("pg-regress", "tlp-4way", "isolation", "pgwire", "sqlsmith", "negative-diff")
@@ -55,6 +51,7 @@ import pg_isolation_runner
 import pg_regress_runner
 import pg_rulings
 import sqlancer_oracles
+from lib import harness as _harness
 
 
 @dataclass
@@ -77,189 +74,24 @@ class SuiteResult:
         self.failures.append(msg)
 
 
-def find_pg_bin(explicit: Path | None = None) -> Path:
-    """Locate a directory containing `initdb` and `postgres`."""
-    if explicit is not None:
-        if (explicit / "postgres").is_file() and (explicit / "initdb").is_file():
-            return explicit
-        raise RuntimeError(f"--pg-bin {explicit} does not contain initdb and postgres")
-    pg_root = Path("/usr/lib/postgresql")
-    if pg_root.is_dir():
-
-        def _major_key(p: Path) -> tuple[int, str]:
-            name = p.parent.name
-            return (int(name) if name.isdigit() else -1, name)
-
-        for candidate in sorted(pg_root.glob("*/bin"), key=_major_key, reverse=True):
-            if (candidate / "postgres").is_file() and (candidate / "initdb").is_file():
-                return candidate
-    for bin_name in ("postgres", "initdb"):
-        found = shutil.which(bin_name)
-        if found is None:
-            raise RuntimeError(
-                "Could not find PostgreSQL binaries (`initdb`, `postgres`) under "
-                "/usr/lib/postgresql/*/bin or PATH"
-            )
-    pg_path = Path(shutil.which("postgres") or "").resolve().parent
-    if (pg_path / "initdb").is_file():
-        return pg_path
-    raise RuntimeError("`initdb` and `postgres` were not found in the same directory")
-
-
-def default_server_bin(root: Path = ROOT) -> Path:
-    for rel in ("target/debug/rizzdb-server", "target/release/rizzdb-server"):
-        p = root / rel
-        if p.is_file():
-            return p
-    return root / "target/debug/rizzdb-server"
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+find_pg_bin = _harness.find_pg_bin
+default_server_bin = _harness.default_server_bin
+free_port = _harness.free_port
+LivePostgres = _harness.LivePostgres
 
 
 def wait_port(host: str, port: int, label: str, timeout_s: float = 15.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=0.2):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError(f"{label} did not listen on {host}:{port} within {timeout_s}s")
+    _harness.wait_port(host, port, timeout_s=timeout_s, label=label)
 
 
-class LivePostgres:
-    """Isolated temporary PostgreSQL instance shut down rapidly with SIGINT."""
-
-    def __init__(self, pg_bin: Path) -> None:
-        self.pg_bin = pg_bin
-        self._tmp: tempfile.TemporaryDirectory[str] | None = None
-        self._proc: subprocess.Popen[str] | None = None
-        self._stderr_f: Any = None
-        self.port: int = 0
-
-    def __enter__(self) -> Self:
-        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-pg-compat-pg-")
-        root = Path(self._tmp.name)
-        data_dir = root / "data"
-        sock_dir = root / "sock"
-        sock_dir.mkdir()
-        self.port = free_port()
-        subprocess.run(
-            [
-                str(self.pg_bin / "initdb"),
-                "-D",
-                str(data_dir),
-                "-U",
-                "postgres",
-                "-A",
-                "trust",
-                "--encoding=UTF8",
-                "--locale=C",
-                "--no-sync",
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self._stderr_f = (root / "stderr.log").open("w", encoding="utf-8")
-        self._proc = subprocess.Popen(
-            [
-                str(self.pg_bin / "postgres"),
-                "-D",
-                str(data_dir),
-                "-h",
-                "127.0.0.1",
-                "-p",
-                str(self.port),
-                "-k",
-                str(sock_dir),
-                "-F",
-                "-c",
-                "synchronous_commit=off",
-                "-c",
-                "full_page_writes=off",
-                "-c",
-                "log_min_messages=ERROR",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=self._stderr_f,
-            text=True,
-        )
-        wait_port("127.0.0.1", self.port, "PostgreSQL")
-        return self
-
-    def dsn(self) -> str:
-        return f"host=127.0.0.1 port={self.port} user=postgres dbname=postgres"
-
-    def __exit__(self, *_exc: object) -> None:
-        if self._proc is not None:
-            self._proc.send_signal(signal.SIGINT)
-            try:
-                self._proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        if self._stderr_f is not None:
-            self._stderr_f.close()
-        if self._tmp is not None:
-            self._tmp.cleanup()
-
-
-class LiveRizzDB:
-    """Isolated temporary `rizzdb-server` instance on a free loopback port."""
+class LiveRizzDB(_harness.LiveServer):
+    """Isolated temporary `rizzdb-server` instance for `verify-pg-compat`."""
 
     def __init__(self, server_bin: Path, *, extra_args: tuple[str, ...] = ()) -> None:
-        self.server_bin = server_bin
-        self.extra_args = extra_args
-        self._tmp: tempfile.TemporaryDirectory[str] | None = None
-        self._proc: subprocess.Popen[str] | None = None
-        self._stderr_f: Any = None
-        self.port: int = 0
+        super().__init__(server_bin, extra_args=extra_args, prefix="rizzdb-pg-compat-srv-")
 
-    def __enter__(self) -> Self:
-        self._tmp = tempfile.TemporaryDirectory(prefix="rizzdb-pg-compat-srv-")
-        root = Path(self._tmp.name)
-        self.port = free_port()
-        self._stderr_f = (root / "stderr.log").open("w", encoding="utf-8")
-        self._proc = subprocess.Popen(
-            [
-                str(self.server_bin),
-                "--data",
-                str(root / "db"),
-                "--listen",
-                f"127.0.0.1:{self.port}",
-                *self.extra_args,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=self._stderr_f,
-            text=True,
-        )
-        wait_port("127.0.0.1", self.port, "rizzdb-server")
-        return self
-
-    def dsn(self) -> str:
-        return f"host=127.0.0.1 port={self.port} user=postgres dbname=postgres"
-
-    def is_alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
-
-    def __exit__(self, *_exc: object) -> None:
-        if self._proc is not None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5)
-        if self._stderr_f is not None:
-            self._stderr_f.close()
-        if self._tmp is not None:
-            self._tmp.cleanup()
+    def dsn(self, *, user: str = "postgres", dbname: str = "postgres") -> str:
+        return super().dsn(user=user, dbname=dbname)
 
 
 _DEC_CTX = decimal.Context(prec=50)
