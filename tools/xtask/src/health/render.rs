@@ -1,7 +1,10 @@
 //! Markdown and JSON formatters for `cargo xtask health`.
 
 use super::clones::fmt_commas;
-use super::{CORE_CRATES, FullReport, ORACLE_HEADERS, ORACLE_KEYS, SUBSYSTEMS, SubsystemReport};
+use super::{
+    CORE_CRATES, CRATE_DEFAULTS, FILE_OVERRIDES, FullReport, PREFIX_OVERRIDES, SUBSYSTEMS,
+    SubsystemReport,
+};
 use serde_json::{Value as JsonValue, json};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -33,11 +36,11 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
     );
     let _ = writeln!(
         out,
-        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS | Oracle gaps | Det-Struct |"
+        "| Subsystem | Prod LOC | Files (>1.5k) | Max file | fn p95 (>100) | Cog p95 (>25) | Dup intra/cross % | VFS | Det-Struct |"
     );
     let _ = writeln!(
         out,
-        "| --- | ---: | :---: | --- | :---: | :---: | :---: | :---: | :---: | :---: |"
+        "| --- | ---: | :---: | --- | :---: | :---: | :---: | :---: | :---: |"
     );
     for r in &rows {
         let max_name = Path::new(&r.max_file_rel)
@@ -46,7 +49,7 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
             .unwrap_or("-");
         let _ = writeln!(
             out,
-            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | {} | **{:.1}** |",
+            "| `{}` {} | {} | {} ({}) | {} `{}` | {} ({}) | {} ({}) | {:.1}% / {:.1}% | {} | **{:.1}** |",
             r.slug,
             r.title,
             fmt_commas(r.prod_loc),
@@ -61,7 +64,6 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
             r.dup_intra_pct,
             r.dup_cross_pct,
             r.direct_vfs_handles,
-            r.oracle_gaps,
             r.det_struct,
         );
     }
@@ -73,10 +75,9 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
         let tot_fns100: usize = rows.iter().map(|r| r.fns_gt_100).sum();
         let tot_high_cog: usize = rows.iter().map(|r| r.fns_high_cog).sum();
         let tot_vfs: usize = rows.iter().map(|r| r.direct_vfs_handles).sum();
-        let tot_gaps: usize = rows.iter().map(|r| r.oracle_gaps).sum();
         let _ = writeln!(
             out,
-            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | **{}** | — |",
+            "| **TOTAL ({} core crates)** | **{}** | **{} ({})** | — | **— ({})** | **— ({})** | — | **{}** | — |",
             CORE_CRATES.len(),
             fmt_commas(tot_loc),
             tot_files,
@@ -84,21 +85,8 @@ pub(super) fn format_markdown(report: &FullReport, filter: Option<&str>) -> Resu
             tot_fns100,
             tot_high_cog,
             tot_vfs,
-            tot_gaps,
         );
 
-        let _ = writeln!(
-            out,
-            "\n### Oracle Coverage Matrix (`Y` verified, `.` applicable gap, `-` N/A)\n"
-        );
-        let _ = writeln!(out, "| Subsystem | {} |", ORACLE_HEADERS.join(" | "));
-        let _ = writeln!(
-            out,
-            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
-        );
-        for r in &rows {
-            let _ = writeln!(out, "| `{}` | {} |", r.slug, r.oracles.join(" | "));
-        }
         if !report.top_clone_pairs.is_empty() {
             let _ = writeln!(
                 out,
@@ -140,10 +128,6 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
         .subsystems
         .iter()
         .map(|r| {
-            let mut oracles = serde_json::Map::new();
-            for (k, v) in ORACLE_KEYS.iter().zip(r.oracles.iter()) {
-                oracles.insert((*k).to_owned(), json!(v));
-            }
             json!({
                 "slug": r.slug,
                 "title": r.title,
@@ -165,8 +149,6 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
                 "unsafe": r.unsafe_cnt,
                 "disallowed_allows": r.disallowed_allows,
                 "direct_vfs_handles": r.direct_vfs_handles,
-                "oracles": oracles,
-                "oracle_gaps": r.oracle_gaps,
                 "det_struct": r.det_struct,
             })
         })
@@ -176,8 +158,25 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
         .iter()
         .map(|(a, b, c)| json!({"file_a": a, "file_b": b, "shared_shingles": c}))
         .collect();
+    let crate_defaults: serde_json::Map<String, JsonValue> = CRATE_DEFAULTS
+        .iter()
+        .map(|&(k, v)| (k.to_owned(), json!(v)))
+        .collect();
+    let prefix_overrides: Vec<JsonValue> = PREFIX_OVERRIDES
+        .iter()
+        .map(|&(p, s)| json!([p, s]))
+        .collect();
+    let file_overrides: serde_json::Map<String, JsonValue> = FILE_OVERRIDES
+        .iter()
+        .map(|&(p, s)| (p.to_owned(), json!(s)))
+        .collect();
     let payload = json!({
         "core_crates": CORE_CRATES.len(),
+        "classification": {
+            "crate_defaults": crate_defaults,
+            "prefix_overrides": prefix_overrides,
+            "file_overrides": file_overrides,
+        },
         "subsystems": subs,
         "top_clone_pairs": pairs,
         "totals": {
@@ -191,7 +190,6 @@ pub(super) fn format_json(report: &FullReport) -> Result<String, String> {
             "unsafe": report.subsystems.iter().map(|r| r.unsafe_cnt).sum::<usize>(),
             "disallowed_allows": report.subsystems.iter().map(|r| r.disallowed_allows).sum::<usize>(),
             "direct_vfs_handles": report.subsystems.iter().map(|r| r.direct_vfs_handles).sum::<usize>(),
-            "oracle_gaps": report.subsystems.iter().map(|r| r.oracle_gaps).sum::<usize>(),
         },
     });
     serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize: {e}"))

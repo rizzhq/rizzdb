@@ -26,7 +26,7 @@ mod trait_rules;
 pub(crate) use deps_rules::{edge_lines, edge_violates, hidden_calls, lock_reexports};
 pub(crate) use doc_rules::{
     broken_links, living_spec_content_lines, markdown_syntax_errors, unlinked_adr_refs,
-    unlinked_source_refs, user_doc_leaks,
+    user_doc_leaks,
 };
 pub(crate) use error_rules::{
     error_classifier_wildcards, error_string_matching, result_string_errors,

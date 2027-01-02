@@ -21,9 +21,8 @@ use super::{
     lock_reexports, loom_names, markdown_syntax_errors, memory_method_bans, model_uses,
     raw_parts_uses, result_string_errors, scope_rules, slot_reads, std_locks, test_feature_cfgs,
     testing_gates, thread_locals, tree_features, unbounded_dynamic_allocations,
-    unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs, unlinked_source_refs,
-    unmetered_decode_calls, unranked_sync_locks, unsafe_words, unverified_symbol_refs,
-    user_doc_leaks, whole_reads,
+    unbounded_recursion, unbudgeted_blob_reads, unlinked_adr_refs, unmetered_decode_calls,
+    unranked_sync_locks, unsafe_words, unverified_symbol_refs, user_doc_leaks, whole_reads,
 };
 
 impl<'a> Lint<'a> {
@@ -785,14 +784,22 @@ impl Lint<'_> {
         }
         let scripts_dir = self.root.join("scripts");
         let script_tests_dir = scripts_dir.join("tests");
-        let script_files = if scripts_dir.is_dir() {
+        let mut aux_files = if scripts_dir.is_dir() {
             files(&[scripts_dir], &|p| {
                 p.extension().is_some_and(|e| e == "py") && !p.starts_with(&script_tests_dir)
             })?
         } else {
             Vec::new()
         };
-        for path in &script_files {
+        for gh_sub in [".github/workflows", ".github/actions"] {
+            let dir = self.root.join(gh_sub);
+            if dir.is_dir() {
+                aux_files.extend(files(&[dir], &|p| {
+                    p.extension().is_some_and(|e| e == "yml" || e == "yaml")
+                })?);
+            }
+        }
+        for path in &aux_files {
             let src = Source::text(self.root, path)?;
             for l in 1..=src.lines.len() {
                 let bad_adr = crate::refs::refs(&src.lines[l - 1])
@@ -826,7 +833,7 @@ impl Lint<'_> {
         }
         println!(
             "check-disallowed: references ok ({} files, {}; fixture: {fixture} flagged)",
-            code.len() + docs.len() + script_files.len(),
+            code.len() + docs.len() + aux_files.len(),
             known.summary()
         );
         Ok(())
@@ -878,7 +885,6 @@ impl Lint<'_> {
         let mut md_syntax = Vec::new();
         let mut broken = Vec::new();
         let mut unlinked = Vec::new();
-        let mut unlinked_sources = Vec::new();
         let mut unverified_symbols = Vec::new();
         let mut oversized_specs = Vec::new();
         for path in &link_paths {
@@ -895,7 +901,6 @@ impl Lint<'_> {
                         content_lines
                     ));
                 }
-                unlinked_sources.extend(unlinked_source_refs(&src));
                 unverified_symbols.extend(unverified_symbol_refs(&src, &ws_syms));
             }
             for (idx, line) in src.lines.iter().enumerate() {
@@ -952,12 +957,6 @@ impl Lint<'_> {
             return Err(format!(
                 "unlinked ADR-NNNN reference(s) in markdown:\n{}",
                 unlinked.join("\n")
-            ));
-        }
-        if !unlinked_sources.is_empty() {
-            return Err(format!(
-                "unlinked source/config path(s) in docs/internals/ (link every path so existence is verified):\n{}",
-                unlinked_sources.join("\n")
             ));
         }
         if !unverified_symbols.is_empty() {

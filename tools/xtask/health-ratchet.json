@@ -1,70 +1,45 @@
 {
   "det_struct_tolerance": 0.2,
   "subsystems": {
-    "core": {
+    "crates-and-errors": {
       "big_files": 0,
-      "det_struct": 7.0,
+      "det_struct": 6.4,
       "direct_vfs_handles": 0
     },
-    "exec-core": {
+    "indexes-and-segments": {
       "big_files": 0,
-      "det_struct": 5.5,
+      "det_struct": 6.7,
+      "direct_vfs_handles": 3
+    },
+    "memory-and-io": {
+      "big_files": 0,
+      "det_struct": 7.6,
       "direct_vfs_handles": 0
     },
-    "exec-subq": {
-      "big_files": 0,
-      "det_struct": 6.5,
-      "direct_vfs_handles": 0
-    },
-    "index-fmt": {
-      "big_files": 0,
-      "det_struct": 6.5,
-      "direct_vfs_handles": 2
-    },
-    "log": {
-      "big_files": 0,
-      "det_struct": 7.7,
-      "direct_vfs_handles": 0
-    },
-    "query": {
-      "big_files": 0,
-      "det_struct": 7.4,
-      "direct_vfs_handles": 0
-    },
-    "seg-orch": {
-      "big_files": 0,
-      "det_struct": 6.9,
-      "direct_vfs_handles": 1
-    },
-    "server-ops": {
-      "big_files": 0,
-      "det_struct": 8.1,
-      "direct_vfs_handles": 0
-    },
-    "sql": {
-      "big_files": 0,
-      "det_struct": 5.6,
-      "direct_vfs_handles": 0
-    },
-    "storage": {
-      "big_files": 2,
-      "det_struct": 6.9,
-      "direct_vfs_handles": 4
-    },
-    "sync": {
-      "big_files": 0,
-      "det_struct": 8.2,
-      "direct_vfs_handles": 0
-    },
-    "txn-core": {
+    "mvcc-and-transactions": {
       "big_files": 0,
       "det_struct": 6.9,
       "direct_vfs_handles": 3
     },
-    "wire-copy": {
+    "query-execution": {
       "big_files": 0,
-      "det_struct": 7.1,
+      "det_struct": 5.7,
       "direct_vfs_handles": 0
+    },
+    "server-and-security": {
+      "big_files": 0,
+      "det_struct": 7.4,
+      "direct_vfs_handles": 0
+    },
+    "sql-and-types": {
+      "big_files": 0,
+      "det_struct": 5.9,
+      "direct_vfs_handles": 0
+    },
+    "storage-and-wal": {
+      "big_files": 2,
+      "det_struct": 7.0,
+      "direct_vfs_handles": 4
     }
   }
 }

@@ -156,28 +156,33 @@ acc
     let c = "pub fn unique_tiny(x: i32) -> i32 { x + 1 }\n";
 
     let files = vec![
-        analyze_source("crates/rizzdb-txn/src/bitmap_segments.rs", "seg-orch", &a).unwrap(),
-        analyze_source("crates/rizzdb-txn/src/fts.rs", "seg-orch", &b).unwrap(),
-        analyze_source("crates/rizzdb-exec/src/subquery.rs", "exec-subq", &b).unwrap(),
-        analyze_source("crates/rizzdb-sync/src/cell.rs", "sync", c).unwrap(),
+        analyze_source(
+            "crates/rizzdb-txn/src/bitmap_segments.rs",
+            "indexes-and-segments",
+            &a,
+        )
+        .unwrap(),
+        analyze_source("crates/rizzdb-txn/src/fts.rs", "indexes-and-segments", &b).unwrap(),
+        analyze_source("crates/rizzdb-exec/src/subquery.rs", "query-execution", &b).unwrap(),
+        analyze_source("crates/rizzdb-sync/src/cell.rs", "mvcc-and-transactions", c).unwrap(),
     ];
     let (dups, top_pairs) = compute_clones(&files, 15);
-    let (seg_intra, seg_cross) = dups["seg-orch"];
-    let (subq_intra, subq_cross) = dups["exec-subq"];
-    let (sync_intra, sync_cross) = dups["sync"];
+    let (seg_intra, seg_cross) = dups["indexes-and-segments"];
+    let (exec_intra, exec_cross) = dups["query-execution"];
+    let (mvcc_intra, mvcc_cross) = dups["mvcc-and-transactions"];
 
     assert!(seg_intra > 80.0, "seg_intra={seg_intra}");
     assert!(seg_cross > 80.0, "seg_cross={seg_cross}");
-    assert_eq!(subq_intra, 0.0);
-    assert!(subq_cross > 80.0, "subq_cross={subq_cross}");
-    assert_eq!((sync_intra, sync_cross), (0.0, 0.0));
+    assert_eq!(exec_intra, 0.0);
+    assert!(exec_cross > 80.0, "exec_cross={exec_cross}");
+    assert_eq!((mvcc_intra, mvcc_cross), (0.0, 0.0));
     assert!(!top_pairs.is_empty());
 }
 
 #[test]
 fn det_struct_score_is_monotonic_and_bounded() {
-    let clean = compute_det_struct_score(1500, 0.0, 600, 80, 40, 8, 0, 0.0, 0.0, 0, 0);
-    let messy = compute_det_struct_score(12000, 0.85, 3500, 200, 160, 45, 30, 35.0, 5.0, 30, 3);
+    let clean = compute_det_struct_score(1500, 0.0, 600, 80, 40, 8, 0, 0.0, 0.0, 0);
+    let messy = compute_det_struct_score(12000, 0.85, 3500, 200, 160, 45, 30, 35.0, 5.0, 30);
     assert_eq!(clean, 10.0);
     assert!(messy < 4.0, "messy={messy}");
     assert!(messy >= 0.0);
@@ -211,8 +216,6 @@ fn sample_report(
             unsafe_cnt: 0,
             disallowed_allows: 0,
             direct_vfs_handles,
-            oracles: ["-"; 7],
-            oracle_gaps: 0,
             det_struct,
             top_files: Vec::new(),
             top_fns_loc: Vec::new(),
@@ -224,11 +227,11 @@ fn sample_report(
 
 #[test]
 fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
-    let base_report = sample_report("seg-orch", 6.2, 1, 3);
+    let base_report = sample_report("indexes-and-segments", 6.2, 1, 3);
     let raw = format_ratchet(&base_report, DET_STRUCT_TOLERANCE).unwrap();
     let ratchet = parse_ratchet(&raw).unwrap();
     assert_eq!(
-        ratchet.subsystems["seg-orch"],
+        ratchet.subsystems["indexes-and-segments"],
         RatchetEntry {
             det_struct: 6.2,
             big_files: 1,
@@ -237,23 +240,26 @@ fn ratchet_allows_improvements_and_tolerance_and_rejects_regressions() {
     );
 
     // Improvement and exact -0.2 tolerance boundary pass.
-    evaluate_ratchet(&sample_report("seg-orch", 6.8, 0, 2), &ratchet).unwrap();
-    evaluate_ratchet(&sample_report("seg-orch", 6.0, 1, 3), &ratchet).unwrap();
+    evaluate_ratchet(&sample_report("indexes-and-segments", 6.8, 0, 2), &ratchet).unwrap();
+    evaluate_ratchet(&sample_report("indexes-and-segments", 6.0, 1, 3), &ratchet).unwrap();
 
     // Drop beyond tolerance (>0.2) fails.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 5.9, 1, 3), &ratchet).unwrap_err();
+    let err =
+        evaluate_ratchet(&sample_report("indexes-and-segments", 5.9, 1, 3), &ratchet).unwrap_err();
     assert!(err.contains("Det-Struct regressed"), "err={err}");
 
     // Any new >1.5k LOC file fails even when Det-Struct is within tolerance.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 6.1, 2, 3), &ratchet).unwrap_err();
+    let err =
+        evaluate_ratchet(&sample_report("indexes-and-segments", 6.1, 2, 3), &ratchet).unwrap_err();
     assert!(err.contains("files >1500 LOC grew: 1 -> 2"), "err={err}");
 
     // Any growth in direct VFS handles fails.
-    let err = evaluate_ratchet(&sample_report("seg-orch", 6.2, 1, 4), &ratchet).unwrap_err();
+    let err =
+        evaluate_ratchet(&sample_report("indexes-and-segments", 6.2, 1, 4), &ratchet).unwrap_err();
     assert!(err.contains("direct VFS handles grew: 3 -> 4"), "err={err}");
 
     // Missing or stale subsystem slug fails.
-    let err = evaluate_ratchet(&sample_report("sql", 6.2, 1, 0), &ratchet).unwrap_err();
+    let err = evaluate_ratchet(&sample_report("sql-and-types", 6.2, 1, 0), &ratchet).unwrap_err();
     assert!(err.contains("missing from"), "err={err}");
     assert!(err.contains("does not match any subsystem"), "err={err}");
 }
@@ -263,7 +269,7 @@ fn parse_ratchet_rejects_invalid_values() {
     let bad_score = r#"{
       "det_struct_tolerance": 0.2,
       "subsystems": {
-        "core": { "big_files": 0, "det_struct": 11.0, "direct_vfs_handles": 0 }
+        "crates-and-errors": { "big_files": 0, "det_struct": 11.0, "direct_vfs_handles": 0 }
       }
     }"#;
     let err = parse_ratchet(bad_score).unwrap_err();
@@ -288,22 +294,46 @@ fn live_repo_has_full_coverage_valid_oracles_and_ratchet_entries() {
 }
 
 #[test]
-fn exec_subq_classifies_window_and_subquery_dirs_by_prefix() {
+fn classify_subsystem_maps_living_spec_boundaries() {
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-core/src/memory/alloc.rs"),
+        Some("memory-and-io")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-lsm/src/slab_cache/shard.rs"),
+        Some("memory-and-io")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-log/src/vfs/io_uring.rs"),
+        Some("memory-and-io")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-log/src/wal/writer.rs"),
+        Some("storage-and-wal")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-core/src/types/decimal.rs"),
+        Some("sql-and-types")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-core/src/error.rs"),
+        Some("crates-and-errors")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-txn/src/seg_store/build.rs"),
+        Some("indexes-and-segments")
+    );
+    assert_eq!(
+        classify_subsystem("crates/rizzdb-txn/src/txn/mod.rs"),
+        Some("mvcc-and-transactions")
+    );
     assert_eq!(
         classify_subsystem("crates/rizzdb-exec/src/window/spilled.rs"),
-        Some("exec-subq")
+        Some("query-execution")
     );
     assert_eq!(
-        classify_subsystem("crates/rizzdb-exec/src/window/spilled_frames.rs"),
-        Some("exec-subq")
-    );
-    assert_eq!(
-        classify_subsystem("crates/rizzdb-exec/src/subquery/future_helper.rs"),
-        Some("exec-subq")
-    );
-    assert_eq!(
-        classify_subsystem("crates/rizzdb-exec/src/join/hash.rs"),
-        Some("exec-core")
+        classify_subsystem("crates/rizzdb-server/src/wire/codec.rs"),
+        Some("server-and-security")
     );
 }
 

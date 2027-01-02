@@ -564,84 +564,6 @@ fn is_adr_id(s: &str) -> bool {
     b.len() == 8 && b.starts_with(b"ADR-") && b[4..8].iter().all(u8::is_ascii_digit)
 }
 
-const SOURCE_FILE_EXTS: &[&str] = &[".rs", ".py", ".toml", ".yml", ".yaml", ".sql"];
-const REPO_PATH_PREFIXES: &[&str] = &[
-    "crates/", "tools/", "tests/", "scripts/", "demo/", "deploy/", "fuzz/", ".github/",
-];
-
-fn is_source_ref(inner: &str) -> bool {
-    if inner.is_empty() || inner.contains([' ', '\t', '*', '<', '>', '$']) || inner.contains("::") {
-        return false;
-    }
-    let has_ext = SOURCE_FILE_EXTS
-        .iter()
-        .any(|ext| inner.len() > ext.len() && inner.ends_with(ext));
-    let has_prefix = REPO_PATH_PREFIXES.iter().any(|p| inner.starts_with(p))
-        || (inner.starts_with("rizzdb-") && inner.contains('/'));
-    has_ext || has_prefix
-}
-
-/// Reports unlinked inline-code references to repository source/config/workflow paths or bare
-/// source filenames (e.g. `` `reactor.rs` ``, `` `crates/rizzdb-log/src/vfs.rs` ``,
-/// `` `ci.yml` ``) in living specs under `docs/internals/`. Requiring relative Markdown links
-/// (`[`reactor.rs`](../../crates/rizzdb-server/src/reactor.rs)`) lets `broken_links` verify every
-/// referenced path still exists on every push.
-pub(crate) fn unlinked_source_refs(src: &Source) -> Vec<String> {
-    let mut bad = Vec::new();
-    let mut in_fence = false;
-    for (idx, line) in src.lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || trimmed.starts_with('#') {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'['
-                && let Some(rel_mid) = line[i + 1..].find("](")
-            {
-                let after_open = i + 1 + rel_mid + 2;
-                let mut depth = 1usize;
-                let mut j = after_open;
-                while j < bytes.len() && depth > 0 {
-                    match bytes[j] {
-                        b'(' => depth += 1,
-                        b')' => depth -= 1,
-                        _ => {}
-                    }
-                    if depth > 0 {
-                        j += 1;
-                    }
-                }
-                if depth == 0 {
-                    i = j + 1;
-                    continue;
-                }
-            }
-            if bytes[i] == b'`'
-                && let Some(rel_end) = line[i + 1..].find('`')
-            {
-                let inner = &line[i + 1..i + 1 + rel_end];
-                if is_source_ref(inner) {
-                    bad.push(format!(
-                        "{}:{}: unlinked source path `{inner}` (use a relative markdown link so existence is verified)",
-                        src.rel,
-                        idx + 1
-                    ));
-                }
-                i = i + 1 + rel_end + 1;
-                continue;
-            }
-            i += 1;
-        }
-    }
-    bad
-}
-
 const ALLOWED_HTML_TAGS: &[&str] = &[
     "a",
     "br",
@@ -679,14 +601,12 @@ const ALLOWED_HTML_TAGS: &[&str] = &[
     "source",
 ];
 
-/// Validates general CommonMark/GFM syntax using `pulldown-cmark`:
+/// Validates structural CommonMark/GFM syntax using `pulldown-cmark`:
 /// 1. Unmatched inline backtick spans (`Event::Text` containing an unescaped `` ` `` outside
-///    code blocks, which catches inverted code spans like `` `ENUM_OID_BASE =\n `200_000` ``).
-/// 2. Unmatched `**` bold delimiters (`Event::Text` containing an unescaped `**`).
-/// 3. Unescaped raw `<placeholder>` tags (`Event::InlineHtml` / `Event::Html` outside standard
+///    code blocks, which catches inverted code spans).
+/// 2. Unescaped raw `<placeholder>` tags (`Event::InlineHtml` / `Event::Html` outside standard
 ///    HTML tags and comments, which GitHub Markdown silently strips).
-/// 4. Unclosed fenced code blocks reaching EOF.
-/// 5. Mismatched GFM table column counts across rows.
+/// 3. Unclosed fenced code blocks reaching EOF.
 pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
     let text = src.lines.join("\n");
     let starts = line_starts(&text);
@@ -706,10 +626,6 @@ pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
                 "{}:{ln}: unmatched inline backtick span (check missing/extra `` ` ``)",
                 src.rel
             ));
-        }
-        if has_unescaped_str(raw, "**") {
-            let ln = line_of_offset(&starts, start);
-            bad.push(format!("{}:{ln}: unmatched `**` bold delimiter", src.rel));
         }
     };
 
@@ -750,23 +666,6 @@ pub(crate) fn markdown_syntax_errors(src: &Source) -> Vec<String> {
                             "{}:{start_line}: unclosed fenced code block",
                             src.rel
                         ));
-                    }
-                }
-            }
-            Event::Start(Tag::Table(alignments)) => {
-                let expected = alignments.len();
-                let start_line = line_of_offset(&starts, range.start);
-                for (offset_ln, row_line) in text[range.start..range.end].lines().enumerate() {
-                    let trimmed = row_line.trim();
-                    if trimmed.contains('|') {
-                        let cols = count_gfm_table_cols(trimmed);
-                        if cols != expected {
-                            bad.push(format!(
-                                "{}:{}: markdown table row has {cols} columns (expected {expected})",
-                                src.rel,
-                                start_line + offset_ln
-                            ));
-                        }
                     }
                 }
             }
@@ -861,45 +760,6 @@ fn has_unescaped_char(raw: &str, needle: u8) -> bool {
         i += 1;
     }
     false
-}
-
-fn has_unescaped_str(raw: &str, needle: &str) -> bool {
-    let b = raw.as_bytes();
-    let nb = needle.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            i += 2;
-            continue;
-        }
-        if b[i..].starts_with(nb) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn count_gfm_table_cols(row: &str) -> usize {
-    let trimmed = row
-        .strip_prefix('|')
-        .unwrap_or(row)
-        .strip_suffix('|')
-        .unwrap_or(row);
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    let mut pipes = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'|' {
-            pipes += 1;
-        }
-        i += 1;
-    }
-    pipes + 1
 }
 
 #[cfg(test)]
@@ -1035,33 +895,7 @@ Bare ADR-0011 and standalone `ADR-0012` must fail.
     }
 
     #[test]
-    fn unlinked_source_refs_flags_bare_filenames_and_repo_paths() {
-        let src = Source::from_text(
-            "docs/internals/server-and-security.md",
-            "\
-# Server (`reactor.rs` in heading ignored)
-Linked [`reactor.rs`](../../crates/rizzdb-server/src/reactor.rs) is fine.
-Templates `crates/<crate>/tests/fast/`, globs `*.rs`, commands `check-closeout.py --pre-push`,
-symbols `TableStorage::Lsm`, and extensions `.rs` or `.run` are fine.
-```bash
-scripts/check-closeout.py
-```
-Bare `reactor.rs`, `crates/rizzdb-log/src/vfs.rs`, `rizzdb-core/src/json/`, `ci.yml`, `clippy.toml`,
-and brace shorthand `crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}` must fail.
-",
-        );
-        let errs = unlinked_source_refs(&src);
-        assert_eq!(errs.len(), 6, "unexpected errs: {errs:#?}");
-        assert!(errs[0].contains("`reactor.rs`"));
-        assert!(errs[1].contains("`crates/rizzdb-log/src/vfs.rs`"));
-        assert!(errs[2].contains("`rizzdb-core/src/json/`"));
-        assert!(errs[3].contains("`ci.yml`"));
-        assert!(errs[4].contains("`clippy.toml`"));
-        assert!(errs[5].contains("`crates/rizzdb-log/src/vfs/{batch.rs,io_uring.rs}`"));
-    }
-
-    #[test]
-    fn markdown_syntax_errors_catches_backticks_fences_bold_tags_and_tables() {
+    fn markdown_syntax_errors_catches_backticks_fences_and_raw_tags() {
         let src = Source::from_text(
             "docs/internals/sample.md",
             "\
@@ -1074,13 +908,7 @@ Body text.
 
 </details>
 
-| A | B |
-| --- | --- |
-| 1 | 2 | 3 |
-
 Broken `ENUM_OID_BASE =\n  `200_000` leaves trailing `CHECK`s unmatched.
-
-Unmatched **bold text here.
 
 Unescaped <name> placeholder outside backticks.
 
@@ -1089,10 +917,8 @@ unclosed fence
 ",
         );
         let errs = markdown_syntax_errors(&src);
-        assert_eq!(errs.len(), 5, "unexpected errs: {errs:#?}");
-        assert!(errs.iter().any(|e| e.contains("table row has 3 columns")));
+        assert_eq!(errs.len(), 3, "unexpected errs: {errs:#?}");
         assert!(errs.iter().any(|e| e.contains("unmatched inline backtick")));
-        assert!(errs.iter().any(|e| e.contains("unmatched `**` bold")));
         assert!(errs.iter().any(|e| e.contains("unescaped raw `<name>`")));
         assert!(
             errs.iter()

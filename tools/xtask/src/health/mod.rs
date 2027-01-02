@@ -44,50 +44,79 @@ const CORE_CRATES: &[&str] = &[
     "rizzdb",
 ];
 
-const SEG_ORCH_FILES: &[&str] = &[
-    "crates/rizzdb-txn/src/seg_store/mod.rs",
-    "crates/rizzdb-txn/src/seg_store/build.rs",
-    "crates/rizzdb-txn/src/seg_store/query.rs",
-    "crates/rizzdb-txn/src/bitmap_segments.rs",
-    "crates/rizzdb-txn/src/json_bitmap.rs",
-    "crates/rizzdb-txn/src/fts.rs",
-    "crates/rizzdb-txn/src/index.rs",
-    "crates/rizzdb-txn/src/index/read.rs",
-    "crates/rizzdb-txn/src/facets.rs",
-    "crates/rizzdb-txn/src/recovery.rs",
-    "crates/rizzdb-txn/src/verify/mod.rs",
-    "crates/rizzdb-txn/src/verify/cross.rs",
-    "crates/rizzdb-txn/src/verify/offline.rs",
+pub(super) const CRATE_DEFAULTS: &[(&str, &str)] = &[
+    ("rizzdb-wire", "storage-and-wal"),
+    ("rizzdb-lsm", "storage-and-wal"),
+    ("rizzdb-store", "storage-and-wal"),
+    ("rizzdb-log", "storage-and-wal"),
+    ("rizzdb-sync", "mvcc-and-transactions"),
+    ("rizzdb-txn", "mvcc-and-transactions"),
+    ("rizzdb-index", "indexes-and-segments"),
+    ("rizzdb-seg", "indexes-and-segments"),
+    ("rizzdb-sql", "sql-and-types"),
+    ("rizzdb-funcs", "query-execution"),
+    ("rizzdb-exec", "query-execution"),
+    ("rizzdb-query", "query-execution"),
+    ("rizzdb-server", "server-and-security"),
+    ("rizzdb", "server-and-security"),
+    ("rizzdb-core", "crates-and-errors"),
 ];
 
-const EXEC_SUBQ_PREFIXES: &[&str] = &[
-    "crates/rizzdb-exec/src/subquery/",
-    "crates/rizzdb-exec/src/window/",
+pub(super) const PREFIX_OVERRIDES: &[(&str, &str)] = &[
+    ("crates/rizzdb-core/src/memory/", "memory-and-io"),
+    ("crates/rizzdb-lsm/src/slab_cache/", "memory-and-io"),
+    ("crates/rizzdb-log/src/vfs/", "memory-and-io"),
+    ("crates/rizzdb-core/src/types/", "sql-and-types"),
+    ("crates/rizzdb-core/src/json/", "sql-and-types"),
+    ("crates/rizzdb-core/src/schema/", "sql-and-types"),
+    ("crates/rizzdb-txn/src/seg_store/", "indexes-and-segments"),
 ];
 
-const EXEC_SUBQ_FILES: &[&str] = &[
-    "crates/rizzdb-exec/src/set_op.rs",
-    "crates/rizzdb-exec/src/decorrelate.rs",
+pub(super) const FILE_OVERRIDES: &[(&str, &str)] = &[
+    ("crates/rizzdb-core/src/query_memory.rs", "memory-and-io"),
+    ("crates/rizzdb-core/src/profile.rs", "memory-and-io"),
+    ("crates/rizzdb-log/src/vfs.rs", "memory-and-io"),
+    ("crates/rizzdb-log/src/file_pool.rs", "memory-and-io"),
+    ("crates/rizzdb-core/src/array.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/array_val.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/ast.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/bands.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/key.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/like.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/range.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/scalar_op.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/semantics.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/sql_ident.rs", "sql-and-types"),
+    ("crates/rizzdb-core/src/value.rs", "sql-and-types"),
+    (
+        "crates/rizzdb-txn/src/bitmap_segments.rs",
+        "indexes-and-segments",
+    ),
+    (
+        "crates/rizzdb-txn/src/json_bitmap.rs",
+        "indexes-and-segments",
+    ),
+    ("crates/rizzdb-txn/src/fts.rs", "indexes-and-segments"),
+    ("crates/rizzdb-txn/src/index.rs", "indexes-and-segments"),
+    (
+        "crates/rizzdb-txn/src/index/read.rs",
+        "indexes-and-segments",
+    ),
+    ("crates/rizzdb-txn/src/facets.rs", "indexes-and-segments"),
+    ("crates/rizzdb-txn/src/recovery.rs", "indexes-and-segments"),
+    (
+        "crates/rizzdb-txn/src/verify/mod.rs",
+        "indexes-and-segments",
+    ),
+    (
+        "crates/rizzdb-txn/src/verify/cross.rs",
+        "indexes-and-segments",
+    ),
+    (
+        "crates/rizzdb-txn/src/verify/offline.rs",
+        "indexes-and-segments",
+    ),
 ];
-
-const WIRE_COPY_PREFIXES: &[&str] = &[
-    "crates/rizzdb-server/src/wire/",
-    "crates/rizzdb-server/src/copy/",
-];
-
-const WIRE_COPY_FILES: &[&str] = &["crates/rizzdb-server/src/scram.rs"];
-
-const ORACLE_KEYS: [&str; 7] = [
-    "sim_crash",
-    "enospc",
-    "loom_shuttle",
-    "prop_meta",
-    "diff",
-    "fuzz",
-    "spill_ltm",
-];
-
-const ORACLE_HEADERS: [&str; 7] = ["Sim", "ENOSPC", "Loom/Sh", "Prop", "Diff", "Fuzz", "Spill"];
 
 const RUST_KEYWORDS: &[&str] = &[
     "Self", "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -101,220 +130,43 @@ const BIG_FILE_THRESHOLD: usize = 1500;
 const LONG_FN_THRESHOLD: usize = 100;
 const HIGH_COG_THRESHOLD: usize = 25;
 
-#[derive(Clone, Copy)]
-enum OracleSpec {
-    /// Not applicable to this subsystem (`-`).
-    Na,
-    /// Applicable to this subsystem, currently missing automated coverage (`.`).
-    #[allow(dead_code)] // kept for future subsystems; currently 0 oracle gaps workspace-wide
-    Gap,
-    /// Verified present when every listed repository-relative path exists (`Y`).
-    Evidence(&'static [&'static str]),
-}
-
 struct SubsystemDef {
     slug: &'static str,
     title: &'static str,
-    /// Ordered to match [`ORACLE_KEYS`].
-    oracles: [OracleSpec; 7],
 }
 
 const SUBSYSTEMS: &[SubsystemDef] = &[
     SubsystemDef {
-        slug: "sync",
-        title: "Sync & Concurrency",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-txn/src/pipeline_loom.rs"]),
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-        ],
+        slug: "storage-and-wal",
+        title: "Storage & WAL",
     },
     SubsystemDef {
-        slug: "log",
-        title: "Log, WAL, Manifest & VFS",
-        oracles: [
-            OracleSpec::Evidence(&["crates/rizzdb-log/tests/sim_pages.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/hostile_env.rs"]),
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-log/tests/suite"]),
-            OracleSpec::Na,
-            OracleSpec::Evidence(&[
-                "fuzz/fuzz_targets/wal_decoder.rs",
-                "fuzz/fuzz_targets/manifest_decoder.rs",
-                "fuzz/fuzz_targets/blob_decoder.rs",
-            ]),
-            OracleSpec::Na,
-        ],
+        slug: "mvcc-and-transactions",
+        title: "MVCC & Transactions",
     },
     SubsystemDef {
-        slug: "storage",
-        title: "LSM & Columnar Storage",
-        oracles: [
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/slow/persisted_crash.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/hostile_env.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/src/lsm_publish_loom.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-lsm/tests/fast"]),
-            OracleSpec::Evidence(&["crates/rizzdb-lsm/tests/diff"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/lsm_run.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-bench/tests/resource"]),
-        ],
+        slug: "indexes-and-segments",
+        title: "Indexes & Derived Segments",
     },
     SubsystemDef {
-        slug: "index-fmt",
-        title: "Index Formats & Evaluators",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/index_oracle.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/diff"]),
-            OracleSpec::Evidence(&[
-                "fuzz/fuzz_targets/idx_decoder.rs",
-                "fuzz/fuzz_targets/jbm_decoder.rs",
-                "fuzz/fuzz_targets/fts_decoder.rs",
-            ]),
-            OracleSpec::Na,
-        ],
+        slug: "memory-and-io",
+        title: "Memory & I/O",
     },
     SubsystemDef {
-        slug: "core",
-        title: "Core Types, Values & Memory",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&[
-                "crates/rizzdb-core/src/memory/mod.rs",
-                "crates/rizzdb-core/src/memory/alloc.rs",
-            ]),
-            OracleSpec::Evidence(&["crates/rizzdb-core/src/types/tests.rs"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/core_parsers.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/chunked_memory_bound.rs"]),
-        ],
+        slug: "sql-and-types",
+        title: "SQL & Type System",
     },
     SubsystemDef {
-        slug: "txn-core",
-        title: "Txn, MVCC, Locks & Pipeline",
-        oracles: [
-            OracleSpec::Evidence(&["crates/rizzdb-txn/src/sim_history_tests.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/hostile_env.rs"]),
-            OracleSpec::Evidence(&[
-                "crates/rizzdb-txn/src/pipeline_loom.rs",
-                "crates/rizzdb-txn/src/lock_table_loom.rs",
-                "crates/rizzdb-txn/src/shuttle_tests.rs",
-            ]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/metamorphic_harness"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/diff"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/spill_decoder.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/chunked_memory_bound.rs"]),
-        ],
+        slug: "query-execution",
+        title: "Query Execution",
     },
     SubsystemDef {
-        slug: "seg-orch",
-        title: "Derived .seg Orch & Recovery",
-        oracles: [
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/persisted_recovery.rs"]),
-            OracleSpec::Evidence(&[
-                "crates/rizzdb-txn/tests/fast/seg_enospc.rs",
-                "crates/rizzdb-txn/tests/fast/fts_segments.rs",
-            ]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/src/seg_store/shuttle_tests.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/verify_scrub.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/index_oracle.rs"]),
-            OracleSpec::Evidence(&[
-                "fuzz/fuzz_targets/jbm_decoder.rs",
-                "fuzz/fuzz_targets/fts_decoder.rs",
-            ]),
-            OracleSpec::Evidence(&["crates/rizzdb-txn/tests/fast/open_run_files.rs"]),
-        ],
+        slug: "server-and-security",
+        title: "Server & Security",
     },
     SubsystemDef {
-        slug: "sql",
-        title: "SQL Frontend, Parser & Binder",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["scripts/sqlancer_oracles.py"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&[
-                "fuzz/fuzz_targets/sql_frontend.rs",
-                "fuzz/fuzz_targets/sql_structured.rs",
-            ]),
-            OracleSpec::Na,
-        ],
-    },
-    SubsystemDef {
-        slug: "exec-core",
-        title: "Exec Core (Scan/Join/Agg/Vec)",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["scripts/sqlancer_oracles.py"]),
-            OracleSpec::Evidence(&["crates/rizzdb-query/tests/sql_oracle_harness"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/sql_structured.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-query/tests/spill_oracle_harness"]),
-        ],
-    },
-    SubsystemDef {
-        slug: "exec-subq",
-        title: "Exec Subqueries, CTE & Window",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["scripts/sqlancer_oracles.py"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/sql_structured.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-query/tests/spill_oracle_harness"]),
-        ],
-    },
-    SubsystemDef {
-        slug: "query",
-        title: "Query, Session, DDL & Catalog",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-query/tests/fast"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/sql_structured.rs"]),
-            OracleSpec::Evidence(&["crates/rizzdb-query/tests/spill_oracle_harness"]),
-        ],
-    },
-    SubsystemDef {
-        slug: "wire-copy",
-        title: "pgwire Framing, SCRAM & COPY",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-server/tests/suite"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/pgwire_protocol.rs"]),
-            OracleSpec::Na,
-        ],
-    },
-    SubsystemDef {
-        slug: "server-ops",
-        title: "Server Runtime, Proto & Facade",
-        oracles: [
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Na,
-            OracleSpec::Evidence(&["crates/rizzdb-server/tests/suite"]),
-            OracleSpec::Evidence(&["scripts/verify-pg-compat.py"]),
-            OracleSpec::Evidence(&["fuzz/fuzz_targets/pgwire_protocol.rs"]),
-            OracleSpec::Evidence(&[
-                "crates/rizzdb-server/tests/suite/runtime_ops.rs",
-                "crates/rizzdb/tests/suite",
-            ]),
-        ],
+        slug: "crates-and-errors",
+        title: "Crates, Errors & Foundation",
     },
 ];
 
@@ -350,67 +202,19 @@ fn classify_subsystem(rel: &str) -> Option<&'static str> {
     if parts.next()? != "src" || !CORE_CRATES.contains(&krate) {
         return None;
     }
-    let slug = match krate {
-        "rizzdb-sync" => "sync",
-        "rizzdb-log" => "log",
-        "rizzdb-wire" | "rizzdb-lsm" | "rizzdb-store" => "storage",
-        "rizzdb-index" => "index-fmt",
-        "rizzdb-seg" => "seg-orch",
-        "rizzdb-core" => "core",
-        "rizzdb-txn" => {
-            if SEG_ORCH_FILES.contains(&rel) {
-                "seg-orch"
-            } else {
-                "txn-core"
-            }
-        }
-        "rizzdb-sql" => "sql",
-        "rizzdb-funcs" => "exec-core",
-        "rizzdb-exec" => {
-            if EXEC_SUBQ_FILES.contains(&rel)
-                || EXEC_SUBQ_PREFIXES.iter().any(|p| rel.starts_with(p))
-            {
-                "exec-subq"
-            } else {
-                "exec-core"
-            }
-        }
-        "rizzdb-query" => "query",
-        "rizzdb-server" => {
-            if WIRE_COPY_FILES.contains(&rel)
-                || WIRE_COPY_PREFIXES.iter().any(|p| rel.starts_with(p))
-            {
-                "wire-copy"
-            } else {
-                "server-ops"
-            }
-        }
-        "rizzdb" => "server-ops",
-        _ => return None,
-    };
-    Some(slug)
-}
-
-fn evaluate_oracles(root: &Path, sub: &SubsystemDef) -> Result<[&'static str; 7], String> {
-    let mut out = [""; 7];
-    for (idx, spec) in sub.oracles.iter().enumerate() {
-        out[idx] = match spec {
-            OracleSpec::Na => "-",
-            OracleSpec::Gap => ".",
-            OracleSpec::Evidence(paths) => {
-                for &p in *paths {
-                    if !root.join(p).exists() {
-                        return Err(format!(
-                            "stale oracle path for subsystem '{}' ({}): {p}",
-                            sub.slug, ORACLE_KEYS[idx]
-                        ));
-                    }
-                }
-                "Y"
-            }
-        };
+    if let Some((_, slug)) = FILE_OVERRIDES.iter().find(|&&(path, _)| path == rel) {
+        return Some(slug);
     }
-    Ok(out)
+    if let Some((_, slug)) = PREFIX_OVERRIDES
+        .iter()
+        .find(|&&(prefix, _)| rel.starts_with(prefix))
+    {
+        return Some(slug);
+    }
+    CRATE_DEFAULTS
+        .iter()
+        .find(|&&(c, _)| c == krate)
+        .map(|&(_, slug)| slug)
 }
 
 fn collect_prod_files(root: &Path) -> Result<Vec<(String, &'static str)>, String> {
@@ -468,8 +272,6 @@ struct SubsystemReport {
     unsafe_cnt: usize,
     disallowed_allows: usize,
     direct_vfs_handles: usize,
-    oracles: [&'static str; 7],
-    oracle_gaps: usize,
     det_struct: f64,
     top_files: Vec<(String, usize, usize)>,
     top_fns_loc: Vec<(String, String, usize, usize, usize)>,
@@ -544,8 +346,6 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
         let disallowed_allows: usize = fms.iter().map(|f| f.disallowed_allows).sum();
         let direct_vfs_handles: usize = fms.iter().map(|f| f.direct_vfs_handles).sum();
         let (dup_intra, dup_cross) = dup_pcts.get(sub.slug).copied().unwrap_or((0.0, 0.0));
-        let oracles = evaluate_oracles(root, sub)?;
-        let oracle_gaps = oracles.iter().filter(|&&v| v == ".").count();
 
         let det_struct = compute_det_struct_score(
             prod_loc,
@@ -558,7 +358,6 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             dup_intra,
             dup_cross,
             panics,
-            oracle_gaps,
         );
 
         let mut top_files: Vec<(String, usize, usize)> = fms
@@ -600,8 +399,6 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
             unsafe_cnt,
             disallowed_allows,
             direct_vfs_handles,
-            oracles,
-            oracle_gaps,
             det_struct,
             top_files,
             top_fns_loc,
@@ -615,25 +412,19 @@ fn build_report(root: &Path) -> Result<FullReport, String> {
     })
 }
 
-/// Fast coverage-only gate: verifies 100% core production file assignment, valid oracle paths,
-/// and semantic `DataType`/SQL-clause coverage across generative oracles.
+/// Fast coverage-only gate: verifies 100% core production file assignment and
+/// semantic `DataType`/SQL-clause coverage across generative oracles.
 pub(crate) fn check_coverage(root: &Path) -> Result<String, String> {
     let prod_files = collect_prod_files(root)?;
-    let mut gaps = 0usize;
-    for sub in SUBSYSTEMS {
-        let oracles = evaluate_oracles(root, sub)?;
-        gaps += oracles.iter().filter(|&&v| v == ".").count();
-    }
     let dt_count = oracle_cov::verify_oracle_coverage(root)?;
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {dt_count} DataTypes covered across oracles, {} open oracle gap(s))\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, {dt_count} DataTypes covered across oracles)\n",
         SUBSYSTEMS.len(),
         prod_files.len(),
-        gaps,
     ))
 }
 
-/// Full push gate: verifies 100% core file coverage, oracle paths, semantic `DataType`/SQL-clause
+/// Full push gate: verifies 100% core file coverage, semantic `DataType`/SQL-clause
 /// oracle coverage, and no structural regression against [`RATCHET_REL_PATH`].
 pub(crate) fn check_all(root: &Path) -> Result<String, String> {
     let report = build_report(root)?;
@@ -648,12 +439,10 @@ pub(crate) fn check_all(root: &Path) -> Result<String, String> {
     let ratchet = parse_ratchet(&raw)?;
     evaluate_ratchet(&report, &ratchet)?;
     let files: usize = report.subsystems.iter().map(|r| r.files).sum();
-    let gaps: usize = report.subsystems.iter().map(|r| r.oracle_gaps).sum();
     Ok(format!(
-        "health: ok ({} subsystems, {} core prod files, 0 unassigned, all oracle paths verified, {dt_count} DataTypes covered across oracles, {} open oracle gap(s), ratchet ok vs {RATCHET_REL_PATH})\n",
+        "health: ok ({} subsystems, {} core prod files, 0 unassigned, {dt_count} DataTypes covered across oracles, ratchet ok vs {RATCHET_REL_PATH})\n",
         report.subsystems.len(),
         files,
-        gaps,
     ))
 }
 

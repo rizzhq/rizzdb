@@ -665,7 +665,8 @@ pub(super) fn analyze_source(
         code_lines.push(is_code_line(line));
     }
 
-    let count_vfs = subsystem != "log" && rel != "crates/rizzdb-lsm/src/files.rs";
+    let count_vfs =
+        !rel.starts_with("crates/rizzdb-log/") && rel != "crates/rizzdb-lsm/src/files.rs";
     let mut visitor = FileAstVisitor {
         code_lines: &code_lines,
         count_vfs,

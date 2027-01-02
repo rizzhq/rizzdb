@@ -178,7 +178,6 @@ pub(super) fn compute_det_struct_score(
     dup_intra_pct: f64,
     dup_cross_pct: f64,
     panics: usize,
-    oracle_gaps: usize,
 ) -> f64 {
     let mut score = 10.0;
     // 1. File modularity (max -2.5)
@@ -202,8 +201,6 @@ pub(super) fn compute_det_struct_score(
         0.0
     };
     score -= (0.18 * (1.0 + density).log2()).min(1.0);
-    // 5. Applicable oracle blind spots (max -1.5)
-    score -= (0.50 * oracle_gaps as f64).min(1.5);
     (score.clamp(0.0, 10.0) * 10.0).round() / 10.0
 }
 
